@@ -1,0 +1,15 @@
+[Unit]
+Description=Virtax local ARM64 worker and console
+Documentation=file:%h/infrastructure/virtax/README.md
+
+[Service]
+Type=exec
+ExecStart=%h/infrastructure/virtax/bin/virtax-worker local --home %h/infrastructure/virtax --port 7412
+ExecStop=%h/infrastructure/virtax/bin/vx-local _stop-guests
+WorkingDirectory=%h/infrastructure/virtax
+UMask=0077
+TimeoutStopSec=180
+Environment=TOKIO_WORKER_THREADS=4
+
+[Install]
+WantedBy=default.target

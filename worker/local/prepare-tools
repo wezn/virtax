@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Optional for Ubuntu 24.04. Keep the extra ARM build tools in this checkout.
+set -euo pipefail
+umask 077
+cd "$(dirname "$(realpath "$0")")/../.."
+[[ $EUID != 0 && $(uname -m) == aarch64 ]] || {
+    echo "Run as an ordinary ARM64 user." >&2
+    exit 1
+}
+tools=$PWD/target/arm64-tools
+mkdir -p target
+stage=$(mktemp -d "$PWD/target/.tools.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cd "$stage"
+apt-get download golang-1.22-go golang-1.22-src erofs-utils
+for package in *.deb; do dpkg-deb --extract "$package" tools; done
+
+archive=bpf-linker-aarch64-unknown-linux-musl.tar.zst
+digest=248e25f5c6a7242b054bd8f705470abb7a5a79b2b7c07df347c5d7049b783452
+curl --fail --location --silent --show-error --retry 3 --proto '=https' \
+    "https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/$archive" -o "$archive"
+echo "$digest  $archive" | sha256sum --check
+tar --zstd -xf "$archive" -C tools/usr/bin bpf-linker
+tools/usr/bin/bpf-linker --version
+tools/usr/lib/go-1.22/bin/go version
+if [[ -d $tools ]]; then mv "$tools" old; fi
+mv tools "$tools"
+echo "Ready for worker/local/build."

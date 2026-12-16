@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Install into the current user's private directory. The unit is started
+# manually and is not enabled on login.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+cd "$here/../.."
+home=$HOME/infrastructure/virtax
+bin=$home/bin
+unit_dir=$HOME/.config/systemd/user
+unit=$unit_dir/virtax-local.service
+link=$HOME/.local/bin/vx-local
+out=target/release
+spa=console/spa/dist/arm64
+fail() { echo "$*" >&2; exit 1; }
+[[ $EUID != 0 && $(uname -m) == aarch64 && $(uname -s) == Linux ]] || fail "Run as an ordinary ARM64 Linux user."
+[[ -c /dev/kvm && -c /dev/net/tun && -c /dev/vhost-net ]] || fail "KVM, TUN/TAP and vhost-net are required."
+[[ -d /sys/module/kvm ]] || fail "KVM is not ready."
+getent group kvm >/dev/null || fail "The kvm group is missing."
+[[ ! -L "$home" && ! -L "$unit" ]] || fail "Refusing to install through a symlink."
+if [[ -e "$home" ]]; then
+    [[ -f "$home/.installed-by-virtax-local" && -O "$home" ]] || fail "The target directory already exists and belongs to another installation."
+fi
+if [[ -e "$unit" ]]; then
+    grep -qF 'ExecStart=%h/infrastructure/virtax/bin/virtax-worker local ' "$unit" || fail "A different virtax-local service already exists."
+fi
+if [[ -e "$link" || -L "$link" ]]; then
+    [[ -L "$link" && $(readlink "$link") == "$bin/vx-local" ]] || fail "The vx-local command already exists elsewhere."
+fi
+if systemctl --user is-active --quiet virtax-local; then
+    fail "Stop the local service before upgrading. Stop or snapshot running guests first."
+fi
+case ${1:-} in
+    --prebuilt) ;;
+    "") "$here/build" ;;
+    *) fail "Usage: worker/local/install [--prebuilt]" ;;
+esac
+[[ -s "$spa/local.html" && -d "$spa/assets" ]] || fail "Build the ARM64 console first."
+kernel=/boot/vmlinuz-$(uname -r)
+sudo -n test -r "$kernel" || fail "Noninteractive sudo is required to read the installed kernel and start isolated networks."
+mkdir -p "$home" "$unit_dir" "$HOME/.local/bin"
+chmod 700 "$home"
+touch "$home/.installed-by-virtax-local"
+exec 9>"$home/worker.lock"
+flock -n 9 || fail "The local worker is still active."
+stage=$(mktemp -d "$home/.install.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage/bin" "$stage/guest" "$stage/console"
+for name in virtax-vmm virtax-worker vx; do
+    strip -o "$stage/bin/$name" "$out/$name"
+    chmod 700 "$stage/bin/$name"
+done
+install -m700 "$here/vx-local" "$here/gateway.py" "$stage/bin"
+if [[ -f /usr/local/cuda/include/cublas_v2.h ]]; then
+    g++ -std=c++17 -fPIC -shared -O2 -I/usr/local/cuda/include -L/usr/local/cuda/lib64 \
+        -Wl,-rpath,/usr/local/cuda/lib64 "$here/gpu.cc" -o "$stage/bin/libvirtax-gpu.so" -lcudart -lcublas
+fi
+# Drop the root read to an ordinary, operator-owned file.
+# shellcheck disable=SC2024
+sudo -n /usr/bin/cat "$kernel" > "$stage/kernel"
+if gzip -t "$stage/kernel" 2>/dev/null; then
+    gzip -dc "$stage/kernel" > "$stage/guest/Image"
+else
+    mv "$stage/kernel" "$stage/guest/Image"
+fi
+[[ $(dd if="$stage/guest/Image" bs=1 skip=56 count=4 status=none) == ARMd ]] || fail "Expected a gzip or uncompressed ARM64 Linux Image."
+"$here/prepare-guest" "$out" "$stage/guest/initramfs.cpio"
+uname -r > "$stage/guest/version"
+cp -r "$spa/assets" "$stage/console/"
+cp "$spa/local.html" "$stage/console/index.html"
+for area in bin guest console; do
+    if [[ -d "$home/$area" ]]; then mv "$home/$area" "$stage/previous-$area"; fi
+    mv "$stage/$area" "$home/$area"
+done
+install -m600 "$here/README.md" "$home/README.md"
+install -m600 "$here/virtax-local.service" "$unit"
+if [[ ! -L "$link" ]]; then ln -s "$bin/vx-local" "$link"; fi
+systemctl --user daemon-reload
+echo "Installed in $home. Start with systemctl --user start virtax-local."

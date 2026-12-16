@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Build the worker, client, VMM, guest and ARM64 console without installing a
+# kernel module. Toolchain versions are pinned in the repository.
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")/../.."
+if [[ $(uname -m) != aarch64 || $EUID == 0 ]]; then
+    echo "Build as an ordinary user on Linux ARM64" >&2
+    exit 1
+fi
+tools=$PWD/target/arm64-tools/usr
+if [[ -d $tools ]]; then
+    export PATH="$tools/bin:$tools/lib/go-1.22/bin:$PATH"
+fi
+if ! command -v go >/dev/null || ! command -v bpf-linker >/dev/null; then
+    echo "Go and bpf-linker are required. On Ubuntu 24.04, run worker/local/prepare-tools." >&2
+    exit 1
+fi
+(cd worker/images && GOTOOLCHAIN=local go mod download)
+export CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-off}
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-2}
+cargo build --locked --release -j "${JOBS:-6}" -p virtax-worker -p virtax-vmm \
+    -p virtax-init --features virtax-init/guest -p virtax-cli
+cd console/spa
+if command -v bun >/dev/null; then
+    bun install --frozen-lockfile
+    bun run build:arm64
+else
+    npm install --no-audit --no-fund --package-lock=false
+    npm run build:arm64
+fi

@@ -1,6 +1,8 @@
 ![Virtax](.github/assets/virtax-logo-light.png#gh-light-mode-only)
 ![Virtax](.github/assets/virtax-logo-dark.png#gh-dark-mode-only)
 
+> **ARM64 fork** · [Install and use Virtax Local on Linux ARM64](worker/local/README.md) for single-host KVM, OCI images, persistent disks, private networking, live snapshots and the local dashboard. The upstream cluster instructions follow below.
+
 <p align="center">
   Virtax is a source-available, fully integrated, and performance focused virtualization platform, built to be built on.<br>
   Fast microVMs, orchestration across nodes, storage and network management, all under a unified, easy to use API.

@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Exercise installed ARM64 binaries in a temporary, empty catalog."""
+
+import argparse
+import json
+import os
+import secrets
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from contextlib import suppress
+from pathlib import Path
+
+
+class Worker:
+    def __init__(self, home):
+        self.home = home
+        self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.url = (home / "url").read_text() + "/api/v1/"
+        self.token = (home / "token").read_text()
+
+    def api(self, path="inventory", body=None, *, delete=False, auth=True, expect=200):
+        headers = {"Content-Type": "application/json"}
+        if auth:
+            headers["Authorization"] = "Bearer " + self.token
+        request = urllib.request.Request(
+            self.url + path,
+            data=None if body is None else json.dumps(body).encode(),
+            method="DELETE" if delete else None,
+            headers=headers,
+        )
+        try:
+            with self.http.open(request, timeout=120) as answer:
+                status, reply = answer.status, json.load(answer)
+        except urllib.error.HTTPError as error:
+            status, reply = error.code, error.read().decode()
+        if status != expect:
+            raise RuntimeError(f"{path} returned {status} ({reply})")
+        return reply
+
+    def vx(self, *args, data=None):
+        return subprocess.run(
+            [self.home / "bin/vx", *args],
+            check=True,
+            timeout=45,
+            input=data,
+            env={**os.environ, "VIRTAX_LOCAL_SOCKET": str(self.home / "control.sock")},
+            stdout=subprocess.PIPE,
+        ).stdout
+
+    def run(self, vm, cmd):
+        result = self.api(f"machines/{vm}/exec", {"command": ["/bin/sh", "-ec", cmd], "timeout": 6})
+        if result["code"] != 0:
+            raise RuntimeError(f"{vm} failed ({result})")
+        return result["stdout"].strip()
+
+    def remove_machine(self, vm):
+        self.vx("machine", "stop", vm)
+        self.vx("machine", "remove", vm, "--disks", "all")
+
+    def cleanup(self):
+        # This catalog belongs exclusively to this test.
+        inventory = self.api()
+        for vm in inventory["machines"]:
+            ident = "machines/" + vm["name"]
+            with suppress(Exception):
+                self.api(ident + "/force-stop", {})
+                self.api(ident, delete=True)
+        for network in inventory["networks"]:
+            with suppress(Exception):
+                self.api("networks/" + network["name"], delete=True)
+
+    def console(self, gpu):
+        """Optional end-to-end check using a local headless Chromium."""
+        from playwright.sync_api import expect, sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=True, executable_path=os.environ.get("VIRTAX_TEST_CHROMIUM")
+            )
+            page = browser.new_page(viewport={"width": 1280, "height": 850})
+            page.set_default_timeout(10000)
+            errors = []
+            page.on("pageerror", lambda _: errors.append("uncaught script error"))
+            page.on(
+                "console", lambda msg: errors.append("console error") if msg.type == "error" else None
+            )
+
+            def button(label):
+                return page.get_by_role("button", name=label, exact=True)
+
+            try:
+                page.goto((self.home / "open.html").as_uri())
+                expect(page.get_by_role("heading", name="Machines", exact=True)).to_be_visible()
+                assert page.evaluate("location.hash === ''")
+                page.get_by_role("table").get_by_role("button", name="source", exact=True).click()
+                button("Shell").click()
+                output = page.locator(".xterm-rows")
+                expect(output).to_contain_text("#")
+                page.locator(".xterm-screen").click()
+                page.keyboard.type("uname -m; df /data")
+                page.keyboard.press("Enter")
+                expect(output).to_contain_text("aarch64")
+                expect(output).to_contain_text("/dev/vdb")
+                button("Logs").click()
+                expect(page.get_by_text("ready", exact=False)).to_be_visible()
+                if gpu:
+                    button("GPU").click()
+                    button("Test GPU").click()
+                    expect(page.get_by_text("cuBLAS SGEMM", exact=False)).to_be_visible()
+                button("Overview").click()
+                page.set_viewport_size({"width": 390, "height": 830})
+                assert page.evaluate("document.documentElement.scrollWidth <= 390")
+                page.set_viewport_size({"width": 1280, "height": 850})
+                page.get_by_role("navigation").get_by_text("Disks").click()
+                page.get_by_role("table").get_by_role("button", name="scratch", exact=True).click()
+                expect(button("Delete")).to_be_disabled()
+                button("Disconnect").click()
+                expect(page.get_by_text("Access token", exact=True)).to_be_visible()
+                assert page.evaluate("!sessionStorage.getItem('virtax-local-token')")
+                assert not errors, errors
+            finally:
+                browser.close()
+        print("Verified the console, shell, logs, mobile width and logout.", flush=True)
+
+    def test(self, gpu, internet, cycles, console, cpus):
+        self.api(auth=False, expect=401)
+        self.api("disks", {"name": "../escape", "size_mib": 64}, expect=400)
+        self.api("networks", {"name": "first", "gpu": gpu, "internet": internet})
+        self.vx("network", "create", "--name", "other")
+        self.api("disks", {"name": "scratch", "size_mib": 128})
+        self.api(
+            "machines",
+            {
+                "name": "source",
+                "image": "docker.io/library/alpine:3.22",
+                "network": "first",
+                "data": "scratch",
+                "cpus": cpus,
+                "memory_mib": 512,
+                "disk_mib": 512,
+                "command": [
+                    "/bin/sh",
+                    "-c",
+                    """trap 'exit 0' TERM INT; echo ready; while :; do sleep 600 & wait "$!"; done""",
+                ],
+            },
+        )
+        self.api("disks/scratch", delete=True, expect=400)
+        self.api("networks/first", delete=True, expect=400)
+        assert b"ready" in self.vx("machine", "logs", "source")
+        assert self.run("source", "uname -m; nproc") == f"aarch64\n{cpus}"
+        if console:
+            self.console(gpu)
+        if internet:
+            assert self.run("source", "cat /etc/resolv.conf") == "nameserver 10.0.2.3"
+            assert "Example Domain" in self.run("source", "wget -T 5 -qO- https://example.com/")
+            print("Verified guest DNS and outbound HTTPS.", flush=True)
+        src = self.api()["machines"][0]
+        assert src["phase"] == "running" and src["image"]["digest"].startswith("sha256:")
+        blob = secrets.token_bytes(131087)
+        self.vx("machine", "fs", "write", "source", "/data/rand", data=blob)
+        self.run("source", "echo persistent >/persist; echo volatile >/tmp/ram; sync")
+        self.vx("machine", "stop", "source")
+        self.vx("machine", "start", "source")
+        assert self.run("source", "test ! -f /tmp/ram; cat /persist") == "persistent"
+        assert self.vx("machine", "fs", "read", "source", "/data/rand") == blob
+        print("Verified OCI boot, file transfer, shutdown, restart and both volumes.", flush=True)
+        for i in range(cycles):
+            token = secrets.token_hex(16)
+            boot = self.run(
+                "source",
+                f"echo {token} >/tmp/ram; echo {token} >/data/state; cat /proc/sys/kernel/random/boot_id",
+            )
+            if i % 2:
+                self.api("machines/source/pause", {})
+            self.api("machines/source/capture", {"name": "point"})
+            assert self.api()["machines"][0]["phase"] == ("paused" if i % 2 else "running")
+            if i % 2:
+                self.api("machines/source/resume", {})
+            self.run("source", "echo changed >/tmp/ram; echo changed >/data/state")
+            self.api("points/point/clone", {"name": "copy"})
+            result = self.run(
+                "copy",
+                "sleep 0.03; cat /tmp/ram /data/state /proc/sys/kernel/random/boot_id; hostname; date +%s; nproc",
+            )
+            assert result.splitlines()[:4] == [token, token, boot, "copy"]
+            assert abs(time.time() - int(result.splitlines()[4])) < 5
+            assert int(result.splitlines()[5]) == cpus
+            self.run("copy", f"ping -c1 -W1 {src['address']} >/dev/null; echo separate >/data/state")
+            assert self.run("source", "cat /data/state") == "changed"
+            if gpu:
+                body = json.dumps({"a": [[1, 2, 3], [4, 5, 6]], "b": [[7], [8], [9]]})
+                info = json.loads(
+                    self.run(
+                        "copy",
+                        f"""wget -qO- --post-data='{body}' http://$VIRTAX_GATEWAY:7413/v1/matmul""",
+                    )
+                )
+                assert info["result"] == [[50], [122]] and info["backend"] == "cuBLAS SGEMM"
+                print("Verified cuBLAS on", info["device"], flush=True)
+            self.remove_machine("copy")
+            if i == 0:
+                self.vx("disk", "copy", "point.point.boot", "--name", "fresh")
+                self.vx(
+                    "machine",
+                    "create",
+                    "fresh",
+                    "--point",
+                    "point",
+                    "--name",
+                    "island",
+                    "--net",
+                    "eth0=other",
+                )
+                info = json.loads(self.run("island", "wget -qO- http://$VIRTAX_GATEWAY:7413/health"))
+                assert not info["gpu"] and not info["internet"] and info["network"] == "other"
+                assert "10.0.2.3" not in self.run(
+                    "island", "test ! -e /etc/resolv.conf || cat /etc/resolv.conf"
+                )
+                assert (
+                    self.run(
+                        "island",
+                        f"if ping -c1 -W1 {src['address']} >/dev/null; then echo leak; else echo isolated; fi",
+                    )
+                    == "isolated"
+                )
+                self.remove_machine("island")
+            self.api("points/point", delete=True)
+            print(
+                f"Verified clone {i + 1}/{cycles} including memory, clock, timers and private network.",
+                flush=True,
+            )
+        self.remove_machine("source")
+        assert not self.api()["machines"] and not self.api()["disks"] and not self.api()["points"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--home", type=Path, default=Path.home() / "infrastructure/virtax")
+    parser.add_argument("--gpu", action="store_true")
+    parser.add_argument(
+        "--console", action="store_true", help="test the UI with Playwright and Chromium"
+    )
+    parser.add_argument("--internet", action="store_true", help="test outbound DNS and HTTPS")
+    parser.add_argument("--cycles", type=int, default=2)
+    parser.add_argument("--cpus", type=int, choices=range(1, 9), default=2)
+    args = parser.parse_args()
+    if args.cycles < 1 or not __debug__:
+        parser.error("use a positive cycle count and enable Python assertions")
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="virtax-test-") as directory:
+        home = Path(directory)
+        parts = ["bin", "guest", "console"]
+        if args.internet:
+            parts.append("slirp")
+        for part in parts:
+            (home / part).symlink_to(args.home.resolve() / part, target_is_directory=True)
+        process = subprocess.Popen([home / "bin/virtax-worker", "local", "--home", home, "--port", "0"])
+        worker = None
+        try:
+            for _ in range(100):
+                if process.poll() is not None:
+                    raise RuntimeError("worker exited during startup")
+                if (home / "control.sock").exists():
+                    break
+                time.sleep(0.05)
+            worker = Worker(home)
+            worker.test(args.gpu, args.internet, args.cycles, args.console, args.cpus)
+        finally:
+            if worker is not None:
+                with suppress(Exception):
+                    worker.cleanup()
+            process.terminate()
+            process.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,5 +1,9 @@
 # Experimental ARM64 direct boot
 
+For persistent disks, networking, snapshots and the dashboard, follow the
+[Virtax Local ARM64 guide](../../local/README.md). The program here is the
+original stand-alone boot experiment.
+
 This workspace binary uses the Virtax MMIO bus and serial port with an ARM64
 KVM boot implementation. It runs one vCPU, a GICv3, 512 MiB RAM and a
 BusyBox initramfs. The console opens a guest root shell. Use trusted local
