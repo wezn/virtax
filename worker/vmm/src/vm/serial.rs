@@ -1,3 +1,7 @@
+#[cfg(target_arch = "aarch64")]
+#[path = "serial/pl011.rs"]
+mod pl011;
+
 use std::io;
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -31,11 +35,24 @@ impl io::Write for Out {
     }
 }
 
-pub struct Port(Serial<Raise, NoEvents, Out>);
+pub struct Port(
+    Serial<Raise, NoEvents, Out>,
+    #[cfg(target_arch = "aarch64")] Option<pl011::Pl011>,
+);
 
 impl Port {
     pub fn new(interrupt: EventFd, out: UnboundedSender<Vec<u8>>) -> Self {
-        Self(Serial::new(Raise(interrupt), Out(out)))
+        Self(
+            Serial::new(Raise(interrupt), Out(out)),
+            #[cfg(target_arch = "aarch64")]
+            None,
+        )
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn with_pl011(mut self) -> Self {
+        self.1 = Some(pl011::Pl011::default());
+        self
     }
 
     pub fn restore(
@@ -58,7 +75,11 @@ impl Port {
         };
         let serial = Serial::from_state(&state, Raise(interrupt), NoEvents, Out(out))
             .map_err(|error| anyhow::anyhow!("the serial port cannot be restored: {error:?}"))?;
-        Ok(Self(serial))
+        Ok(Self(
+            serial,
+            #[cfg(target_arch = "aarch64")]
+            pl011::Pl011::restore(&saved.pl011)?,
+        ))
     }
 
     pub fn save(&self) -> saved::Serial {
@@ -74,6 +95,10 @@ impl Port {
             modem_status: u32::from(state.modem_status),
             scratch: u32::from(state.scratch),
             in_buffer: state.in_buffer,
+            #[cfg(target_arch = "aarch64")]
+            pl011: self.1.as_ref().map_or_else(Vec::new, pl011::Pl011::save),
+            #[cfg(target_arch = "x86_64")]
+            pl011: Vec::new(),
         }
     }
 
@@ -90,12 +115,22 @@ impl Port {
 
 impl Device for Port {
     fn read(&mut self, offset: u64, data: &mut [u8]) {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(uart) = &mut self.1 {
+            super::bus::write_le(data, u64::from(uart.read(&mut self.0, offset)));
+            return;
+        }
         if let (Some(byte), Ok(offset)) = (data.first_mut(), u8::try_from(offset)) {
             *byte = self.0.read(offset);
         }
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(uart) = &mut self.1 {
+            uart.write(&mut self.0, offset, super::bus::read_le(data) as u32);
+            return;
+        }
         if let (Some(byte), Ok(offset)) = (data.first(), u8::try_from(offset))
             && let Err(error) = self.0.write(offset, *byte)
         {

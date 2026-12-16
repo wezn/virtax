@@ -281,6 +281,7 @@ pub fn save_chips(vm: &VmFd) -> anyhow::Result<saved::Chips> {
         clock: bytes(&clock),
         irqchips,
         arm_interrupts: Vec::new(),
+        arm_flash: None,
     })
 }
 

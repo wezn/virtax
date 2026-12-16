@@ -51,6 +51,13 @@ message Chips {
   bytes clock = 1;
   repeated bytes irqchips = 2;
   repeated ArmInterrupt arm_interrupts = 3;
+  ArmFlash arm_flash = 4;
+}
+
+message ArmFlash {
+  map<uint32, bytes> pages = 1;
+  uint32 mode = 2;
+  uint32 remaining = 3;
 }
 
 message ArmInterrupt {
@@ -70,6 +77,7 @@ message Serial {
   uint32 modem_status = 8;
   uint32 scratch = 9;
   bytes in_buffer = 10;
+  repeated uint32 pl011 = 11;
 }
 
 message Legacy {

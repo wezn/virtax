@@ -17,7 +17,7 @@ const NAME_MAX: usize = 255;
 pub struct Mapping(MmapRegion);
 
 impl Mapping {
-    fn private(file: &File, at: u64, bytes: u64) -> io::Result<Self> {
+    pub(crate) fn private(file: &File, at: u64, bytes: u64) -> io::Result<Self> {
         let size = usize::try_from(bytes).map_err(io::Error::other)?;
         let region = MmapRegion::build(
             Some(FileOffset::new(file.try_clone()?, at)),

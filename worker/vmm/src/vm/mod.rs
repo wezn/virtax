@@ -553,7 +553,7 @@ impl Built {
                 .map(|id| vm.create_vcpu(u64::from(id)))
                 .collect::<Result<Vec<_>, _>>()?;
             arch::initialize(&vm, &vcpus)?;
-            let host = arch::Host::new(&vm, room.cpus)?;
+            let host = arch::Host::new(&vm, room.cpus, &fittings.boot)?;
             (vcpus, host)
         };
         #[cfg(target_arch = "aarch64")]
@@ -568,11 +568,19 @@ impl Built {
         memory::register(&vm, &guest)?;
         steps.mark("memory");
         let routes = Arc::new(Routes::new(vm.clone())?);
+        #[cfg(target_arch = "aarch64")]
+        let mut readonly_assets = 0..0;
         let assets = match assets {
             Some(mapping) => {
                 let at = arch::assets(size, room);
                 let slot = u32::try_from(guest.iter().count())?;
                 let bytes = mapping.bytes();
+                #[cfg(target_arch = "aarch64")]
+                {
+                    arch::enable_cache_exits(&vm)?;
+                    readonly_assets =
+                        at..at.checked_add(bytes).context("assets address overflow")?;
+                }
                 let shown = memory::show_readonly(&vm, slot, mapping, at)?;
                 Some((shown, virtio::pmem::Pmem::new(at, bytes)))
             }
@@ -582,6 +590,12 @@ impl Built {
         let interrupt = EventFd::new(EFD_NONBLOCK)?;
         vm.register_irqfd(&interrupt, arch::SERIAL_INTERRUPT)?;
         let port = serial::Port::new(interrupt.try_clone()?, out.clone());
+        #[cfg(target_arch = "aarch64")]
+        let port = if matches!(fittings.boot, crate::fitting::Boot::Firmware { .. }) {
+            port.with_pl011()
+        } else {
+            port
+        };
         let serial = Arc::new(Mutex::new(port));
 
         let windows = Arc::new(Windows(arch::windows(size, room)));
@@ -700,6 +714,8 @@ impl Built {
             clock.clone(),
             &endings,
         );
+        #[cfg(target_arch = "aarch64")]
+        host.register_flash(&mut mmio);
         arch::firmware_devices(&mut ports, &fittings.boot);
         mmio.insert(
             arch::HOTPLUG,
@@ -714,6 +730,8 @@ impl Built {
         let buses = Arc::new(Buses {
             ports,
             memory: mmio,
+            #[cfg(target_arch = "aarch64")]
+            readonly_assets,
         });
 
         steps.mark("devices");
@@ -1025,7 +1043,7 @@ impl Vm {
             Beginning::Boot => {
                 let shape = Shape::of_machine(setup.machine)?;
                 let mut built = Built::make(setup, shape, false)?;
-                comeback::booted(&built.guest)?;
+                comeback::start(&built.guest, &built.fittings.boot, comeback::Why::Booted)?;
                 let entry = arch::boot(
                     &built.guest,
                     built.shape.size,
@@ -1044,7 +1062,7 @@ impl Vm {
                 let shape = Shape::of_state(state)?;
                 fits(state, shape.room.cpus, setup.memory)?;
                 let mut built = Built::make(setup, shape, false)?;
-                comeback::carried(&built.guest)?;
+                comeback::start(&built.guest, &built.fittings.boot, comeback::Why::Carried)?;
                 built.set(state)?;
                 built.finish(wanted, How::Carried)
             }

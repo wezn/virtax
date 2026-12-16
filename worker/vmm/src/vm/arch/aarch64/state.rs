@@ -1,10 +1,13 @@
 //! State for a local ARM64 point. KVM stores the ITS tables and pending
 //! LPIs in guest RAM, so callers must copy RAM *after* saving the chips.
+use super::flash::{self, Flash};
 use super::{DIST, ITS, REDIST, boot::mpidr};
 use crate::proto::saved;
+use crate::vm::bus::{Bus, lock};
 use anyhow::{Context, ensure};
 use kvm_bindings::*;
 use kvm_ioctls::{DeviceFd, Kvm, VcpuFd, VmFd};
+use std::sync::{Arc, Mutex};
 
 // Local points require the same CPU model and feature registers. A bit-by-bit
 // superset test would be wrong for ARM's multi-bit architectural fields.
@@ -44,6 +47,9 @@ impl std::str::FromStr for Shown {
     }
 }
 impl Shown {
+    pub(super) fn midr(&self) -> u64 {
+        self.0[0]
+    }
     pub fn here() -> anyhow::Result<Self> {
         let vm = Kvm::new()?.create_vm()?;
         let cpu = vm.create_vcpu(0)?;
@@ -93,6 +99,8 @@ pub fn shown_saved<'a>(
 }
 
 pub struct Host {
+    _flash: Option<crate::vm::memory::Shown>,
+    variables: Option<Arc<Mutex<Flash>>>,
     gic: DeviceFd,
     its: DeviceFd,
     cpus: u8,
@@ -158,7 +166,26 @@ fn restored_level(group: u32, attr: u64, value: u64) -> u64 {
 }
 
 impl Host {
-    pub fn new(vm: &VmFd, cpus: u8) -> anyhow::Result<Self> {
+    pub fn new(vm: &VmFd, cpus: u8, boot: &crate::fitting::Boot) -> anyhow::Result<Self> {
+        let flash = if let crate::fitting::Boot::Firmware { firmware } = boot {
+            let file = std::fs::File::open(firmware.as_path())
+                .with_context(|| format!("opening ARM firmware {firmware}"))?;
+            let size = file.metadata()?.len();
+            ensure!(
+                size.is_multiple_of(4096) && (4096..=64 << 20).contains(&size),
+                "ARM firmware must be a page-aligned ArmVirt flash image up to 64 MiB"
+            );
+            let mapping = crate::assets::Mapping::private(&file, 0, size)?;
+            // Slots 0..=2 hold RAM, optional memory growth and assets.
+            Some(crate::vm::memory::show_readonly(
+                vm,
+                3,
+                std::sync::Arc::new(mapping),
+                0,
+            )?)
+        } else {
+            None
+        };
         let gic = device(vm, kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3)?;
         put(&gic, ADDR, KVM_VGIC_V3_ADDR_TYPE_DIST.into(), DIST)?;
         put(&gic, ADDR, KVM_VGIC_V3_ADDR_TYPE_REDIST.into(), REDIST)?;
@@ -169,7 +196,15 @@ impl Host {
         control(&gic, INIT)?;
         put(&its, ADDR, KVM_VGIC_ITS_ADDR_TYPE.into(), ITS)?;
         control(&its, INIT)?;
-        Ok(Self { gic, its, cpus })
+        Ok(Self {
+            variables: flash
+                .as_ref()
+                .map(|_| Arc::new(Mutex::new(Flash::default()))),
+            _flash: flash,
+            gic,
+            its,
+            cpus,
+        })
     }
 
     // Layout and ordering follow the KVM VGICv3 and ITS device ABIs. The
@@ -216,10 +251,19 @@ impl Host {
         regs
     }
 
+    pub fn register_flash(&self, bus: &mut Bus) {
+        if let Some(variables) = &self.variables {
+            bus.insert(flash::BASE, flash::SIZE, variables.clone());
+        }
+    }
+
     pub fn save_chips(&self) -> anyhow::Result<saved::Chips> {
         control(&self.its, KVM_DEV_ARM_ITS_SAVE_TABLES)?;
         control(&self.gic, KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES)?;
-        let mut chips = saved::Chips::default();
+        let mut chips = saved::Chips {
+            arm_flash: self.variables.as_ref().map(|flash| lock(flash).0.clone()),
+            ..Default::default()
+        };
         for (group, attr) in self.registers() {
             let value = read(if group == I { &self.its } else { &self.gic }, group, attr)?;
             chips
@@ -229,6 +273,11 @@ impl Host {
         Ok(chips)
     }
     pub fn restore_chips(&self, chips: &saved::Chips) -> anyhow::Result<()> {
+        match (&self.variables, &chips.arm_flash) {
+            (Some(flash), Some(state)) => lock(flash).restore(state)?,
+            (None, None) => {}
+            _ => anyhow::bail!("ARM firmware and saved flash differ"),
+        }
         let regs = self.registers();
         ensure!(
             regs.len() == chips.arm_interrupts.len(),

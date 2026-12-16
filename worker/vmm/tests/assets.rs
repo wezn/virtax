@@ -309,10 +309,8 @@ async fn a_machine_reads_its_assets_with_direct_access() {
         .await;
     assert_eq!(link, "libc.so.6");
 
-    let image = fs::read_dir(&cache)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|it| it == "erofs"))
+    let (_, image) = shown
+        .seen(&cache)
         .expect("the assets are kept in the cache");
     let cached = fs::read(&image).unwrap();
     let library: Vec<u8> = b"a newer library\n".repeat(1000);

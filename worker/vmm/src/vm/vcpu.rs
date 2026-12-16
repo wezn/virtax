@@ -145,6 +145,8 @@ fn install() {
 pub struct Buses {
     pub ports: Bus,
     pub memory: Bus,
+    #[cfg(target_arch = "aarch64")]
+    pub readonly_assets: std::ops::Range<u64>,
 }
 
 pub struct Processor {
@@ -307,6 +309,13 @@ fn settle(vcpu: &mut VcpuFd) {
 }
 
 fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSender<Ending>) {
+    #[cfg(target_arch = "aarch64")]
+    if let Err(error) = super::arch::affinity::bind(&lock(&cell)) {
+        let _ = endings.send(Ending::Crash(format!(
+            "cannot place ARM vCPU {id}: {error:#}"
+        )));
+        return;
+    }
     RUN.with(|run| run.set(lock(&cell).get_kvm_run()));
     let ending = loop {
         match gate.wanted_by(id) {
@@ -326,6 +335,12 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
             Ok(VcpuExit::IoOut(port, data)) => buses.ports.write(u64::from(port), data),
             Ok(VcpuExit::MmioRead(address, data)) => buses.memory.read(address, data),
             Ok(VcpuExit::MmioWrite(address, data)) => buses.memory.write(address, data),
+            #[cfg(target_arch = "aarch64")]
+            Ok(VcpuExit::Unsupported(kvm_bindings::KVM_EXIT_ARM_NISV)) => {
+                if let Err(error) = super::arch::cache_exit(&mut vcpu, &buses.readonly_assets) {
+                    break Some(Ending::Crash(format!("ARM memory abort: {error:#}")));
+                }
+            }
             Ok(VcpuExit::Shutdown) => break Some(Ending::Reset),
             Ok(VcpuExit::SystemEvent(kind, _)) => match kind {
                 kvm_bindings::KVM_SYSTEM_EVENT_SHUTDOWN => break Some(Ending::PowerOff),

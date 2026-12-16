@@ -120,6 +120,7 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
     }
     crate::comeback::start();
     let listening = tokio::spawn(crate::comeback::listen());
+    #[cfg(target_arch = "x86_64")]
     let onlining = tokio::spawn(crate::processors::online());
     let fitting = tokio::spawn(Arc::clone(&machine).fit());
     let replacing = Arc::new(Notify::new());
@@ -166,6 +167,7 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
         () = told => tracing::warn!("calls still open after the grace period; dropping them"),
     }
     listening.abort();
+    #[cfg(target_arch = "x86_64")]
     onlining.abort();
     fitting.abort();
     let reason = ended.borrow().unwrap_or(Ended::Ended);

@@ -91,11 +91,32 @@ fn blank() -> Page {
     }
 }
 
-pub fn booted(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
+pub fn start(
+    memory: &GuestMemoryMmap,
+    _boot: &crate::fitting::Boot,
+    why: Why,
+) -> anyhow::Result<()> {
+    // The ArmVirt firmware has no Virtax driver. The first pages of RAM
+    // contain its FDT, which a snapshot can catch before firmware reads it.
+    #[cfg(target_arch = "aarch64")]
+    if matches!(_boot, crate::fitting::Boot::Firmware { .. }) {
+        memory.write_slice(
+            &random::<GENERATION>()?,
+            GuestAddress(arch::FIRMWARE_GENERATION),
+        )?;
+        return Ok(());
+    }
+    match why {
+        Why::Booted => booted(memory),
+        Why::Carried => carried(memory),
+    }
+}
+
+fn booted(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
     write(memory, &blank())
 }
 
-pub fn carried(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
+fn carried(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
     let before = read(memory)?.unwrap_or_else(blank);
     write(
         memory,
@@ -145,6 +166,33 @@ mod tests {
             .read_slice(&mut id, GuestAddress(arch::GENERATION))
             .unwrap();
         id
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn carrying_firmware_refreshes_the_id_without_overwriting_the_device_tree() {
+        let memory = memory();
+        let boot = crate::fitting::Boot::Firmware {
+            firmware: "/firmware.fd".to_string().into(),
+        };
+        let first = GuestAddress(arch::COMEBACK);
+        let length = (arch::FIRMWARE_GENERATION - arch::COMEBACK) as usize;
+        let tree = vec![0xa5; length];
+        memory.write_slice(&tree, first).unwrap();
+        let id = || {
+            let mut bytes = [0; GENERATION];
+            memory
+                .read_slice(&mut bytes, GuestAddress(arch::FIRMWARE_GENERATION))
+                .unwrap();
+            bytes
+        };
+        start(&memory, &boot, Why::Booted).unwrap();
+        let before = id();
+        start(&memory, &boot, Why::Carried).unwrap();
+        assert_ne!(before, id());
+        let mut after = vec![0; length];
+        memory.read_slice(&mut after, first).unwrap();
+        assert_eq!(after, tree);
     }
 
     #[test]
