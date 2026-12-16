@@ -1,5 +1,6 @@
 use super::{
-    DIST, DTB, ECAM, Entry, ITS, KERNEL, MMIO, MMIO_SIZE, RAM, REDIST, SERIAL, SERIAL_INTERRUPT,
+    COMEBACK, DIST, DTB, ECAM, EVENT_SPI, Entry, HOTPLUG, ITS, KERNEL, MMIO, MMIO_SIZE, PROCESSORS,
+    RAM, REDIST, SERIAL, SERIAL_INTERRUPT,
 };
 use crate::{fitting::Boot, vm::Room};
 use anyhow::{Context, ensure};
@@ -74,6 +75,21 @@ fn tree(size: u64, cpus: u8, args: &str, init: Option<(u64, u64)>) -> anyhow::Re
     f.property_array_u32("interrupts", &[0, SERIAL_INTERRUPT, 1])?;
     f.property_u32("clock-frequency", 1843200)?;
     f.end_node(uart)?;
+    let guest = f.begin_node(&format!("virtax@{COMEBACK:x}"))?;
+    f.property_string("compatible", "virtax,guest-v1")?;
+    f.property_array_u64(
+        "reg",
+        &[
+            COMEBACK,
+            4096,
+            HOTPLUG,
+            crate::vm::hotplug::SIZE,
+            PROCESSORS,
+            crate::vm::processors::SIZE,
+        ],
+    )?;
+    f.property_array_u32("interrupts", &[0, EVENT_SPI, 1])?;
+    f.end_node(guest)?;
     let pci = f.begin_node(&format!("pcie@{ECAM:x}"))?;
     f.property_string("compatible", "pci-host-ecam-generic")?;
     f.property_string("device_type", "pci")?;
@@ -123,8 +139,8 @@ pub fn boot(
         anyhow::bail!("ARM64 requires direct Linux boot")
     };
     ensure!(
-        cpus == room.cpus && room.memory == 0,
-        "ARM64 requires fixed RAM and vCPU counts"
+        cpus > 0 && cpus <= room.cpus,
+        "invalid initial ARM CPU count"
     );
     ensure!(
         (128 << 20..=128u64 << 30).contains(&size),
@@ -164,7 +180,17 @@ pub fn boot(
     } else {
         None
     };
-    let dtb = tree(size, cpus, command_line, init)?;
+    // Linux discovers the full PSCI topology at boot. Only start the
+    // requested subset until the guest driver receives an insertion event.
+    let mut args = String::new();
+    if cpus < room.cpus {
+        args.push_str(&format!("maxcpus={cpus} "));
+    }
+    if room.memory > 0 {
+        args.push_str("memhp_default_state=online_movable ");
+    }
+    args.push_str(command_line);
+    let dtb = tree(size, room.cpus, &args, init)?;
     ensure!(dtb.len() as u64 <= KERNEL - DTB, "tree overlaps the kernel");
     memory.write_slice(&dtb, GuestAddress(DTB))?;
     Ok(Entry::Kernel(pc))

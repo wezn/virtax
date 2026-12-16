@@ -17,24 +17,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for built in [".config", "Module.symvers"] {
         println!("cargo::rerun-if-changed={}", headers.join(built).display());
     }
-    let clang = clang_version()?;
-    let status = Command::new("make")
-        .arg("-C")
+    let mut make = Command::new("make");
+    make.arg("-C")
         .arg(&headers)
-        .arg(format!("M={}", out.display()))
-        .arg(format!("LLVM=-{}", clang.major))
-        .args([
-            "CONFIG_CC_IS_GCC=",
-            "CONFIG_CC_IS_CLANG=y",
-            "CONFIG_GCC_VERSION=0",
-            "CONFIG_UBSAN_BOUNDS_STRICT=",
-            "CONFIG_FTRACE_MCOUNT_USE_CC=",
-            "CONFIG_CC_IMPLICIT_FALLTHROUGH=-Wimplicit-fallthrough",
-            "CONFIG_WERROR=",
-        ])
-        .arg(format!("CONFIG_CLANG_VERSION={}", clang.number()))
-        .arg("modules")
-        .status()?;
+        .arg(format!("M={}", out.display()));
+    if std::env::var("CARGO_CFG_TARGET_ARCH")? == "aarch64" {
+        // Use the native kernel toolchain, including its register, BTI and
+        // branch protection options, for both parts of the guest driver.
+        let shared = Path::new("../../worker/kernel");
+        for source in ["compiler", "zig-kernel", "zig-as-c-arm64"] {
+            println!("cargo::rerun-if-changed={}", shared.join(source).display());
+        }
+        copy(&shared.join("zig-kernel"), &out.join("zig-kernel"))?;
+        let flags = std::fs::read_to_string(shared.join("zig-as-c-arm64"))?;
+        let zig = Command::new("zig")
+            .args(
+                flags
+                    .lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .flat_map(str::split_whitespace),
+            )
+            .arg(format!("-femit-bin={}", out.join("guest.c").display()))
+            .arg("zig/guest.zig")
+            .status()?;
+        if !zig.success() {
+            return Err(format!("writing {MODULE}'s Zig as C failed: {zig}").into());
+        }
+        let compiler = Command::new("sh")
+            .arg(shared.join("compiler"))
+            .arg(&headers)
+            .output()?;
+        if !compiler.status.success() {
+            return Err(String::from_utf8_lossy(&compiler.stderr)
+                .into_owned()
+                .into());
+        }
+        make.args(String::from_utf8(compiler.stdout)?.split_whitespace());
+    } else {
+        let clang = clang_version()?;
+        make.arg(format!("LLVM=-{}", clang.major))
+            .args([
+                "CONFIG_CC_IS_GCC=",
+                "CONFIG_CC_IS_CLANG=y",
+                "CONFIG_GCC_VERSION=0",
+                "CONFIG_UBSAN_BOUNDS_STRICT=",
+                "CONFIG_FTRACE_MCOUNT_USE_CC=",
+                "CONFIG_CC_IMPLICIT_FALLTHROUGH=-Wimplicit-fallthrough",
+                "CONFIG_WERROR=",
+            ])
+            .arg(format!("CONFIG_CLANG_VERSION={}", clang.number()));
+    }
+    let status = make.arg("modules").status()?;
     if !status.success() {
         return Err(format!(
             "building {MODULE} against {} failed: {status}",

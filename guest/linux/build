@@ -7,7 +7,12 @@ url=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$version.tar.xz
 
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../.." && pwd)
-fragment=$here/config
+case $(uname -m) in
+    x86_64) target=x86_64_defconfig; image=bzImage; output=arch/x86/boot/bzImage ;;
+    aarch64) target=defconfig; image=Image; output=arch/arm64/boot/Image ;;
+    *) echo "unsupported guest architecture $(uname -m)" >&2; exit 1 ;;
+esac
+fragments=("$here/config" "$here/config.$(uname -m)")
 work=${1:-$repository/target/linux}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
@@ -18,21 +23,21 @@ say() {
     printf 'linux: %s\n' "$*"
 }
 
-# What a bzImage is built from, kept beside it: the kernel's version, this
-# script and the configuration's fragment. A bzImage is current only when its
+# What the guest image is built from, kept beside it: the kernel's version, this
+# script and the configuration's fragment. An image is current only when its
 # record says the same and its tree, which modules build against, is there;
 # one with no record (every cache made before it) is built again.
-record=$work/bzImage.from
+record=$work/$image.from
 from=$(printf 'version %s\nbuild %s\nconfig %s\n' "$version" \
-    "$(sha256sum <"$here/build" | cut -d' ' -f1)" "$(sha256sum <"$fragment" | cut -d' ' -f1)")
-if [ -f "$work/bzImage" ] && [ -f "$source/Makefile" ] && [ "$(cat "$record" 2>/dev/null)" = "$from" ]; then
-    say "bzImage is current for this configuration"
+    "$(sha256sum <"$here/build" | cut -d' ' -f1)" "$(cat "${fragments[@]}" | sha256sum | cut -d' ' -f1)")
+if [ -f "$work/$image" ] && [ -f "$source/Makefile" ] && [ "$(cat "$record" 2>/dev/null)" = "$from" ]; then
+    say "$image is current for this configuration"
     exit 0
 fi
 if [ -f "$record" ]; then
     say "the configuration changed: building"
 else
-    say "no bzImage recorded for this configuration: building"
+    say "no $image recorded for this configuration: building"
 fi
 rm -f "$record"
 
@@ -54,8 +59,8 @@ export KBUILD_BUILD_USER=virtax KBUILD_BUILD_HOST=virtax KBUILD_BUILD_VERSION=1
 KBUILD_BUILD_TIMESTAMP=$(date -u -d "@$(stat -c %Y Makefile)")
 export KBUILD_BUILD_TIMESTAMP
 say "configuring"
-make -s x86_64_defconfig
-scripts/kconfig/merge_config.sh -m -Q .config "$fragment" >/dev/null
+make -s "$target"
+scripts/kconfig/merge_config.sh -m -Q .config "${fragments[@]}" >/dev/null
 make -s olddefconfig
 
 wrong=0
@@ -70,15 +75,16 @@ while IFS= read -r line; do
         say "asked for $line, got: $got" >&2
         wrong=1
     fi
-done <"$fragment"
+done < <(cat "${fragments[@]}")
 if [ "$wrong" -ne 0 ]; then
-    say "the configuration is not what $fragment asks for" >&2
+    say "the configuration is not what the guest configuration asks for" >&2
     exit 1
 fi
 
-say "building bzImage and Module.symvers with $(nproc) jobs"
-make -s -j"$(nproc)" all
-cp arch/x86/boot/bzImage "$work/bzImage"
+jobs=${JOBS:-$(nproc)}
+say "building $image and Module.symvers with $jobs jobs"
+make -s -j"$jobs" "$image" modules
+cp "$output" "$work/$image"
 printf '%s\n' "$from" >"$record.part"
 mv "$record.part" "$record"
-say "built $(cat include/config/kernel.release) at $work/bzImage; modules build against $source"
+say "built $(cat include/config/kernel.release) at $work/$image; modules build against $source"

@@ -14,9 +14,12 @@
 #include <linux/time64.h>
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
+#ifdef CONFIG_ARM64
+#include "arm64.h"
+#else
 #include <asm/nmi.h>
-
 #define VIRTAX_PAGE 0xd0000UL
+#endif
 #define VIRTAX_SIGNAL 40
 #define VIRTAX_RANDOM 64
 
@@ -102,6 +105,12 @@ static void restore(struct work_struct *work)
 
 static DECLARE_WORK(restoring, restore);
 
+#ifdef CONFIG_ARM64
+void virtax_guest_changed(void)
+{
+	schedule_work(&restoring);
+}
+#else
 static void queue(struct irq_work *work)
 {
 	schedule_work(&restoring);
@@ -127,6 +136,8 @@ static int nmi(unsigned int type, struct pt_regs *regs)
 	return NMI_HANDLED;
 }
 
+#endif
+
 static ssize_t restored_show(struct kobject *object, struct kobj_attribute *attribute,
 			     char *buffer)
 {
@@ -144,7 +155,13 @@ static int __init virtax_guest_init(void)
 {
 	int error;
 
+#ifdef CONFIG_ARM64
+	page = virtax_arm_page();
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+#else
 	page = memremap(VIRTAX_PAGE, PAGE_SIZE, MEMREMAP_WB);
+#endif
 	if (!page)
 		return -ENOMEM;
 	if (!virtax_guest_ready(page)) {
@@ -163,7 +180,11 @@ static int __init virtax_guest_init(void)
 	error = sysfs_create_file(directory, &restored.attr);
 	if (error)
 		goto remove;
+#ifdef CONFIG_ARM64
+	error = virtax_arm_listen();
+#else
 	error = register_nmi_handler(NMI_LOCAL, nmi, 0, "virtax");
+#endif
 	if (error)
 		goto remove;
 	virtax_guest_know_resumes(page);
@@ -178,8 +199,12 @@ unmap:
 
 static void __exit virtax_guest_exit(void)
 {
+#ifdef CONFIG_ARM64
+	virtax_arm_quiet();
+#else
 	unregister_nmi_handler(NMI_LOCAL, "virtax");
 	irq_work_sync(&queueing);
+#endif
 	cancel_work_sync(&restoring);
 	kobject_put(directory);
 	memunmap(page);

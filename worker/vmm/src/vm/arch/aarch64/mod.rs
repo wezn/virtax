@@ -9,7 +9,7 @@ use crate::fitting::Boot;
 use crate::vm::{
     Ending, Room,
     bus::{Bus, Shared, shared},
-    hotplug::Hotplug,
+    hotplug::{Event, Hotplug},
     pci::{self, Root, Window},
 };
 use anyhow::ensure;
@@ -35,7 +35,11 @@ const MMIO_SIZE: u64 = 0x1000_0000;
 pub const HOTPLUG: u64 = 0x0901_0000;
 pub const PROCESSORS: u64 = 0x0902_0000;
 pub const SERIAL_INTERRUPT: u32 = 1;
-pub const EVENT_INTERRUPT: u32 = 2;
+// The FDT numbers SPIs from zero. KVM_IRQ_LINE takes the interrupt
+// type and the absolute GIC INTID. IRQFD routes use unencoded GSIs.
+const EVENT_SPI: u32 = 2;
+pub const EVENT_INTERRUPT: u32 =
+    (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | (32 + EVENT_SPI);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stretch {
@@ -99,12 +103,14 @@ pub fn devices(
         );
     }
 }
-pub fn tell(_: &VmFd, _: &Hotplug, _: &Boot) -> anyhow::Result<()> {
-    // No x86 NMI or ACPI hotplug. Generation changes are in the reserved RAM page.
+pub fn tell(_: &VmFd, hotplug: &Hotplug, _: &Boot) -> anyhow::Result<()> {
+    hotplug.raise(Event::Generation)?;
     Ok(())
 }
-pub fn tell_module(_: &VmFd) -> anyhow::Result<()> {
-    anyhow::bail!("the x86 guest module cannot receive notifications on ARM")
+pub fn tell_module(vm: &VmFd) -> anyhow::Result<()> {
+    vm.set_irq_line(EVENT_INTERRUPT, true)?;
+    vm.set_irq_line(EVENT_INTERRUPT, false)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +119,10 @@ pub enum Entry {
     Later,
 }
 pub fn initialize(vm: &VmFd, cpus: &[VcpuFd]) -> anyhow::Result<()> {
-    ensure!(cpus.len() <= 64, "ARM guest exceeds 64 vCPUs");
+    ensure!(
+        u8::try_from(cpus.len()).is_ok(),
+        "ARM guest exceeds 255 vCPUs"
+    );
     let mut target = kvm_vcpu_init::default();
     vm.get_preferred_target(&mut target)?;
     target.features[0] |= 1 << KVM_ARM_VCPU_PSCI_0_2;
@@ -141,10 +150,16 @@ pub fn processor(_: &Kvm, cpu: &VcpuFd, id: u8, _: u8, entry: Entry) -> anyhow::
     Ok(())
 }
 pub fn processor_as(
-    _: &VcpuFd,
+    cpu: &VcpuFd,
     _: &crate::proto::saved::Processor,
-    _: u8,
+    id: u8,
     _: u8,
 ) -> anyhow::Result<()> {
-    anyhow::bail!("ARM snapshots require all configured processors")
+    // KVM initialized every secondary as powered off. A CPU absent from
+    // the snapshot stays there until the guest issues PSCI CPU_ON.
+    ensure!(
+        id != 0 && cpu.get_mp_state()?.mp_state == KVM_MP_STATE_STOPPED,
+        "absent processor {id} is not powered off"
+    );
+    Ok(())
 }

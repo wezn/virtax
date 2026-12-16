@@ -1,4 +1,11 @@
 obj-m := virtax_guest.o
+ifeq ($(ARCH),arm64)
+virtax_guest-y := c/main.o c/arm64.o c/zig.o
+CFLAGS_c/zig.o := -I$(src)/zig-kernel -mno-outline-atomics
+CFLAGS_c/zig.o += $(foreach quiet,unused-variable unused-function unused-but-set-variable unused-const-variable \
+        builtin-declaration-mismatch incompatible-library-redeclaration undef,\
+    $(call cc-disable-warning,$(quiet)))
+else
 virtax_guest-y := c/main.o guest.o
 ccflags-y := -flto -Werror -Wno-duplicate-decl-specifier
 OBJECT_FILES_NON_STANDARD := y
@@ -10,3 +17,4 @@ $(obj)/guest.o: $(src)/zig/guest.zig $(wildcard $(src)/zig/*.zig) FORCE
 	$(call if_changed,zig)
 
 targets += guest.o
+endif
