@@ -2529,3 +2529,92 @@ fn the_drops_are_said_by_their_reasons_and_by_no_program() {
         assert!(network.drops_since().dropped.is_empty());
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_outside_cards_translation_is_written_only_when_the_nets_it_names_change_and_never_for_a_move()
+ {
+    isolated("outside-once", |mut settings| {
+        settings.outside = Some(Outside {
+            card: "vx-out".parse::<CardName>().expect("a card's name"),
+        });
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-out-1");
+        network
+            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("a tap");
+        let mut given = routes(&first);
+        let before = network.translations;
+        network.apply(&given).expect("apply");
+        assert_eq!(
+            network.translations,
+            before + 1,
+            "written for the nets the routes name"
+        );
+        network.apply(&given).expect("the same apply");
+        assert_eq!(
+            network.translations,
+            before + 1,
+            "an apply that changes no net writes nothing"
+        );
+        given.nets[0].place = Place::On { worker: OTHER };
+        given.nets[0].at = Position(6);
+        network.apply(&given).expect("the machine here moves away");
+        given.nets[0].place = Place::Here { tap: first.clone() };
+        given.nets[0].at = Position(7);
+        network
+            .apply(&given)
+            .expect("and moves back, switched here");
+        assert_eq!(
+            network.translations,
+            before + 1,
+            "a move's applies change no net's address: nft is not run"
+        );
+        let mut another = given.nets[1].clone();
+        another.address = Ipv4Addr::new(10, 1, 2, 9);
+        given.nets.push(another);
+        network.apply(&given).expect("a net more");
+        assert_eq!(network.translations, before + 2, "a net more is written");
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_its_nets() {
+    isolated("outside-wiped", |mut settings| {
+        let card = "vx-wiped".parse::<CardName>().expect("a card's name");
+        settings.outside = Some(Outside { card: card.clone() });
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-wiped-1");
+        network
+            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("a tap");
+        network.apply(&routes(&first)).expect("apply");
+        let (written_card, nets) = network.outside_written().expect("written");
+        assert_eq!(written_card, card);
+        assert_eq!(
+            nets,
+            [Ipv4Addr::new(10, 1, 2, 3), Ipv4Addr::new(10, 1, 2, 4)]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
+        assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
+        let wiped = std::process::Command::new("nft")
+            .args(["flush", "ruleset"])
+            .status()
+            .expect("nft runs");
+        assert!(
+            wiped.success(),
+            "something else on the host wipes every rule"
+        );
+        assert!(
+            !crate::outside_holds(&card, &nets).expect("nft runs"),
+            "the look finds the table gone"
+        );
+        network.outside_again().expect("written again");
+        assert!(
+            crate::outside_holds(&card, &nets).expect("nft runs"),
+            "back, with its rule and its nets"
+        );
+    });
+}

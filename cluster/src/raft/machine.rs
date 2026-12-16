@@ -65,9 +65,39 @@ pub struct Shared {
     /// How many snapshots this node has installed since it started: each
     /// replaces the state whole, and the changes it covers are not announced.
     installed: std::sync::atomic::AtomicU64,
+    /// The rows' store, as its keeper last said it.
+    rows_store: std::sync::Mutex<Option<crate::figures::Store>>,
+    /// The log's store, followed through the log's own handle once given.
+    log: std::sync::OnceLock<super::log::Figured>,
 }
 
 impl Shared {
+    /// Says what the rows' store holds now: from its keeper.
+    pub(crate) fn say_rows_store(&self, store: crate::figures::Store) {
+        *self
+            .rows_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+    }
+
+    /// What the rows' store held when its keeper last said it.
+    pub(crate) fn rows_store(&self) -> Option<crate::figures::Store> {
+        *self
+            .rows_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Follows the log's store through `figured`, once.
+    pub(crate) fn follow_log(&self, figured: super::log::Figured) {
+        let _ = self.log.set(figured);
+    }
+
+    /// What the log's store holds now.
+    pub(crate) fn log_store(&self) -> Option<crate::figures::Store> {
+        self.log.get().and_then(super::log::Figured::store)
+    }
+
     /// A shared state that holds `state` as agreed, for tests that read it.
     #[cfg(test)]
     pub(crate) fn holding(state: impl Into<State>) -> Self {
@@ -83,6 +113,8 @@ impl Shared {
             told: crate::told::Told::default(),
             held: watch::Sender::new(None),
             installed: std::sync::atomic::AtomicU64::new(0),
+            rows_store: std::sync::Mutex::new(None),
+            log: std::sync::OnceLock::new(),
         }
     }
 
@@ -595,6 +627,8 @@ impl Machine {
                 held: watch::Sender::new(held.clone()),
                 told,
                 installed: std::sync::atomic::AtomicU64::new(0),
+                rows_store: std::sync::Mutex::new(None),
+                log: std::sync::OnceLock::new(),
             }),
             on_disk,
             since_kept: 0,

@@ -34,6 +34,8 @@ pub(super) const AFTER_A_FAILED_KEEP: Duration = Duration::from_millis(100);
 
 /// How often a keep that fails again in the same words is logged again.
 const SAID_AGAIN: Duration = Duration::from_secs(60);
+/// How often, at most, the keeper says what its store holds after a keep.
+const FIGURED_EVERY: Duration = Duration::from_secs(10);
 
 /// A batch applied: where it ends, what its changes touched, and the
 /// version readers were handed with it, shared and never copied for a keep.
@@ -412,6 +414,7 @@ fn keep(
     };
     let mut writing: Option<Hand> = None;
     let mut said = Instant::now();
+    let mut figured: Option<Instant> = None;
     loop {
         let mut hand = match writing.take() {
             Some(hand) => hand,
@@ -449,6 +452,10 @@ fn keep(
             }
             Once::Kept => {
                 machine.say_unkept(None);
+                if figured.is_none_or(|figured| figured.elapsed() >= FIGURED_EVERY) {
+                    machine.say_rows_store(keeper.store());
+                    figured = Some(Instant::now());
+                }
                 if let Err(error) = keeper.check(&hand.at, &hand.state) {
                     tracing::warn!(%error, at = ?hand.at.applied, "a part of the store could not be checked after its keep");
                 }

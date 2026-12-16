@@ -40,6 +40,37 @@ pub struct State {
     /// after it settles and collects by a whole walk, as the builds before
     /// did at every change.
     settled: bool,
+    /// Counts this version among those alive: see [`State::alive`].
+    _alive: Alive,
+}
+
+/// How many states the process holds, every version and copy: each counts
+/// itself while it lives.
+static ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One state counted among [`ALIVE`] from when it is made to when it is
+/// dropped.
+#[derive(Debug)]
+struct Alive(());
+
+impl Alive {
+    /// One more state counted alive.
+    fn counted() -> Self {
+        ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(())
+    }
+}
+
+impl Default for Alive {
+    fn default() -> Self {
+        Self::counted()
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        ALIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// One write of [`State::write_places`]: a use given to the place listed
@@ -76,6 +107,7 @@ impl Clone for State {
             runs: self.runs.clone(),
             ran: Vec::new(),
             settled: self.settled,
+            _alive: Alive::counted(),
         }
     }
 }
@@ -86,6 +118,25 @@ impl State {
     /// what a change refused after it was applied puts back, so that the
     /// marks a state taken in whole holds for the first change after it are
     /// not lost when that change is the one refused.
+    /// How many states the process holds now, every version and copy: each
+    /// shares the rows it did not change with the one it came from, so this
+    /// says how many hold on to old rows, not how many rows are held.
+    pub fn alive() -> u64 {
+        ALIVE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many rows the kinds held as tables hold, together.
+    pub fn rows(&self) -> usize {
+        self.tables.rows()
+    }
+
+    /// How long [`State::encode`] is, worked out from each row's length
+    /// with nothing written: for a figure a minute, not a hot path.
+    pub fn bytes(&self) -> u64 {
+        let rest = prost::Message::encoded_len(&self.agreed);
+        u64::try_from(rest.saturating_add(self.tables.encoded_len())).unwrap_or(u64::MAX)
+    }
+
     pub(crate) fn copy_noting(&self) -> Self {
         Self {
             touched: self.touched.clone(),
@@ -111,6 +162,7 @@ impl State {
             tables,
             touched,
             settled: false,
+            _alive: Alive::counted(),
         })
     }
 
@@ -777,6 +829,7 @@ impl From<proto::State> for State {
             tables,
             touched,
             settled: false,
+            _alive: Alive::counted(),
         }
     }
 }

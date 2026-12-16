@@ -47,6 +47,7 @@ mod reports;
 mod secret;
 mod services;
 mod signing;
+mod sizes;
 mod things;
 mod usage;
 mod world;
@@ -232,6 +233,7 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     tokio::spawn(world::watch(api.clone(), stop.clone()));
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::spawn(build::tell(api.clone(), stop.clone()));
+    tokio::spawn(sizes::say(api.clone(), stop.clone()));
     tokio::spawn(identity::give(api.clone(), stop.clone()));
     reports::answer_others(&api);
     tokio::spawn(reports::send(

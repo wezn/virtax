@@ -213,6 +213,85 @@ struct Asking {
     grounds: HashMap<String, Vec<bool>>,
 }
 
+impl Asking {
+    /// Forgets when each certificate but those of `still` was last asked
+    /// for, and on what grounds: one removed, or one whose issuing ended.
+    /// A certificate asked for now is busy until its asking ends, whatever
+    /// this forgets.
+    fn forget_all_but(&mut self, still: &HashSet<String>) {
+        self.renewed.retain(|id, _| still.contains(id));
+        self.grounds.retain(|id, _| still.contains(id));
+    }
+
+    /// Whether the certificate `id`, wanted for `wanted`, is asked for now,
+    /// on `grounds`. A failure first seen is only noted, with its time and
+    /// grounds, and asked for again once AGAIN has passed or its grounds
+    /// have changed: a certificate issued and then failed waits like one
+    /// failed from the start.
+    fn due_for(&mut self, id: &str, wanted: Wanted, grounds: &[bool]) -> bool {
+        if wanted.failed && !self.renewed.contains_key(id) {
+            self.renewed.insert(String::from(id), Instant::now());
+            self.grounds.insert(String::from(id), grounds.to_vec());
+            return false;
+        }
+        let since = self.renewed.get(id).map(Instant::elapsed);
+        let changed = wanted.failed
+            && self
+                .grounds
+                .get(id)
+                .is_some_and(|then| then.as_slice() != grounds);
+        due(
+            wanted.asked,
+            wanted.running_out || wanted.failed,
+            since,
+            changed,
+        )
+    }
+}
+
+/// Why an issuer is asked for a certificate: it is pending or renewing
+/// (`asked`), it failed, or it runs out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Wanted {
+    asked: bool,
+    failed: bool,
+    running_out: bool,
+}
+
+/// Why an issuer is asked for the certificate `kept` at `now`, if it is: a
+/// certificate from an issuer, pending, renewing, failed or running out.
+/// The one test both the asking and the forgetting use.
+fn wanted(kept: &KeptCertificate, now: SystemTime) -> Option<Wanted> {
+    let Some(Certificate {
+        source: Some(certificate::Source::Issuer(_)),
+        state,
+        ..
+    }) = kept.certificate.as_ref()
+    else {
+        return None;
+    };
+    let wanted = Wanted {
+        asked: *state == certificate::State::Pending as i32 || kept.renewing,
+        failed: *state == certificate::State::Failed as i32,
+        running_out: running_out(kept, now),
+    };
+    (wanted.asked || wanted.failed || wanted.running_out).then_some(wanted)
+}
+
+/// The certificates of `certificates` an issuer is asked for at `now`, by id.
+fn still_wanted<'k>(
+    certificates: impl Iterator<Item = &'k KeptCertificate>,
+    now: SystemTime,
+) -> HashSet<String> {
+    certificates
+        .filter(|kept| wanted(kept, now).is_some())
+        .filter_map(|kept| kept.certificate.as_ref().map(|it| it.id.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod asking_tests;
+
 pub async fn obtain(api: Api, stop: CancellationToken) {
     let asking = Arc::new(Mutex::new(Asking::default()));
     loop {
@@ -226,23 +305,27 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
         let now = SystemTime::now();
         let whole = api.state();
         let certificates = whole.table::<Certificates>().clone();
+        let still = still_wanted(certificates.in_order(), now);
+        asking
+            .lock()
+            .expect("the certificates asked for are not poisoned")
+            .forget_all_but(&still);
         for kept in certificates.in_order() {
-            let running_out = running_out(kept, now);
+            let Some(wanted) = wanted(kept, now) else {
+                continue;
+            };
             let Some(Certificate {
                 id,
                 hostnames,
                 source: Some(certificate::Source::Issuer(from)),
-                state,
                 ..
             }) = kept.certificate.as_ref()
             else {
                 continue;
             };
-            let asked = *state == certificate::State::Pending as i32 || kept.renewing;
-            let failed = *state == certificate::State::Failed as i32;
-            if !asked && !running_out && !failed {
-                continue;
-            }
+            let Wanted {
+                asked, running_out, ..
+            } = wanted;
             let (id, hostnames, from) = (id.clone(), hostnames.clone(), from.clone());
             let issuer = api
                 .cluster
@@ -270,18 +353,7 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                             continue;
                         }
                         let now_grounds = grounds(&whole, &hostnames, challenge);
-                        if failed && !asking.renewed.contains_key(&id) {
-                            asking.renewed.insert(id.clone(), Instant::now());
-                            asking.grounds.insert(id.clone(), now_grounds);
-                            continue;
-                        }
-                        let since = asking.renewed.get(&id).map(Instant::elapsed);
-                        let changed = failed
-                            && asking
-                                .grounds
-                                .get(&id)
-                                .is_some_and(|then| *then != now_grounds);
-                        if !due(asked, running_out || failed, since, changed)
+                        if !asking.due_for(&id, wanted, &now_grounds)
                             || !provable(&whole, &hostnames, challenge)
                         {
                             continue;

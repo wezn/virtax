@@ -212,6 +212,20 @@ impl Repository {
 
     /// What holds this node up while its build cannot apply what the
     /// cluster agreed, in plain words; none while nothing does.
+    /// What this node holds, in figures: of the merged view, every state
+    /// alive, and its stores.
+    pub fn figures(&self) -> crate::figures::Figures {
+        let state = self.merged();
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        crate::figures::Figures {
+            rows: count(state.rows()),
+            bytes: state.bytes(),
+            versions: State::alive(),
+            rows_store: self.shared.as_ref().and_then(|shared| shared.rows_store()),
+            log: self.shared.as_ref().and_then(|shared| shared.log_store()),
+        }
+    }
+
     pub fn held(&self) -> Option<String> {
         self.shared.as_ref().and_then(|shared| shared.held())
     }

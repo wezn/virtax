@@ -23,3 +23,17 @@ pub use model::{
 pub use network::{Carried, Counted, DEVICE, Network, TUNNEL};
 pub use programs::programs;
 pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY};
+
+/// Whether the host has the worker's outside table as it was last written
+/// (the rule for `card`, and the set of exactly `nets`): read from nft, by a
+/// caller that holds no lock of the network's.
+///
+/// # Errors
+///
+/// When nft cannot be run.
+pub fn outside_holds(
+    card: &CardName,
+    nets: &std::collections::BTreeSet<std::net::Ipv4Addr>,
+) -> Result<bool, Error> {
+    outside::holds(card, nets)
+}

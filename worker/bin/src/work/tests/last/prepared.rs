@@ -1229,7 +1229,69 @@ async fn a_machine_whose_last_came_straight_says_what_taking_its_last_waited_for
         "first_word_us=",
         "receive_lock_us=",
         "map_again_us=",
+        "tap_us=",
+        "keep_us=",
     ] {
         assert!(line.contains(field), "{field} in {line}");
     }
+}
+
+/// A machine switched here is given the taps made for it as it was
+/// expected: none is made again while it is held still, so no network call
+/// is made and no network lock taken for them in the switch.
+#[tokio::test]
+async fn a_machine_switched_here_makes_no_tap_while_it_is_held_still() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    let made = coming
+        .processes
+        .taps_made
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(made, 1, "its one tap is made as it is expected");
+    coming.switched(Phase::Running);
+    coming.told_to_run().await;
+    assert_eq!(
+        coming
+            .processes
+            .taps_made
+            .load(std::sync::atomic::Ordering::Relaxed),
+        made,
+        "no tap is made in the switch"
+    );
+    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    assert!(
+        coming.processes.taps.lock().unwrap().contains(&tap),
+        "its tap is there"
+    );
+    coming.end().await;
+}
+
+/// A machine switched here whose net says another address than its tap was
+/// made for as it was expected has its tap made again, as any tap is.
+#[tokio::test]
+async fn a_machine_switched_here_whose_tap_was_made_for_another_address_has_it_made_again() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    if let Some(expected) = lock(&coming.shared.expecting).get_mut(&MachineId::from("m")) {
+        for (_, address) in &mut expected.nets {
+            *address = std::net::Ipv4Addr::new(192, 0, 2, 9);
+        }
+    }
+    let made = coming
+        .processes
+        .taps_made
+        .load(std::sync::atomic::Ordering::Relaxed);
+    coming.switched(Phase::Running);
+    coming.told_to_run().await;
+    assert_eq!(
+        coming
+            .processes
+            .taps_made
+            .load(std::sync::atomic::Ordering::Relaxed),
+        made + 1,
+        "the tap is made again in the switch"
+    );
+    coming.end().await;
 }

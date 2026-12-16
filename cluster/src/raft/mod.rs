@@ -307,6 +307,7 @@ async fn started(
     .await
     .map_err(Unstarted::State)?;
     let shared = machine.shared();
+    shared.follow_log(log.figured());
     let config = openraft::Config {
         cluster_name: "virtax".to_owned(),
         heartbeat_interval: 250,

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::iter;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -109,6 +109,11 @@ impl Carried {
     }
 }
 
+/// An apply longer than this says what it spent: whoever waited for the
+/// network's lock meanwhile, an arriving machine's tap among them, waited
+/// for it.
+const SLOW_APPLY: std::time::Duration = std::time::Duration::from_millis(5);
+
 pub struct Network {
     settings: Settings,
     pub(crate) ebpf: Ebpf,
@@ -129,6 +134,13 @@ pub struct Network {
     dropped: Vec<u64>,
     /// The nodes' and this host's own addresses, as the programs see them.
     nodes: Arc<Mutex<Nodes>>,
+    /// The addresses the outside card's translation was last written for:
+    /// every net the routes name, wherever it is. A move changes none of
+    /// them, so a move's applies write nothing; none until the first write,
+    /// and none again after a write that failed.
+    translated: Option<BTreeSet<Ipv4Addr>>,
+    /// How many times the translation was written, for the tests.
+    pub(crate) translations: u64,
     _watch: Watch,
 }
 
@@ -230,6 +242,8 @@ impl Network {
             tapped: HashMap::new(),
             dropped: Vec::new(),
             nodes,
+            translated: None,
+            translations: 0,
             _watch: watch,
         };
         network.configure()?;
@@ -458,7 +472,27 @@ impl Network {
         }
     }
 
+    /// The outside card and the nets its translation was last written for:
+    /// what a look at the host, outside the network's lock, compares the
+    /// host's table with. None without an outside card or a write yet.
+    pub fn outside_written(&self) -> Option<(CardName, BTreeSet<Ipv4Addr>)> {
+        let outside = self.settings.outside.as_ref()?;
+        Some((outside.card.clone(), self.translated.clone()?))
+    }
+
+    /// Writes the outside card's table and its translation again, for the
+    /// nets last written: after the host lost them behind the worker.
+    pub fn outside_again(&mut self) -> Result<(), Error> {
+        let (Some(outside), Some(nets)) = (&self.settings.outside, &self.translated) else {
+            return Ok(());
+        };
+        outside::keep(&outside.card)?;
+        self.translations += 1;
+        outside::translate(nets.iter().copied())
+    }
+
     pub fn apply(&mut self, routes: &Routes) -> Result<(), Error> {
+        let started = std::time::Instant::now();
         if self.edge.is_none() && !routes.public.is_empty() {
             return Err(Error::NoEdge);
         }
@@ -547,6 +581,7 @@ impl Network {
             bring(edge, names::PUBLIC, &public, entries::always)?;
         }
 
+        let mapped = started.elapsed();
         let routed: HashMap<Ipv4Addr, ()> = self
             .netlink
             .routes(self.device)?
@@ -591,8 +626,25 @@ impl Network {
             removed = changes.remove.len(),
             "addresses of the host services"
         );
+        let linked = started.elapsed();
         if self.settings.outside.is_some() {
-            outside::translate(routes.nets.iter().map(|net| net.address))?;
+            let nets: BTreeSet<Ipv4Addr> = routes.nets.iter().map(|net| net.address).collect();
+            if self.translated.as_ref() != Some(&nets) {
+                self.translated = None;
+                self.translations += 1;
+                outside::translate(nets.iter().copied())?;
+                self.translated = Some(nets);
+            }
+        }
+        let took = started.elapsed();
+        if took > SLOW_APPLY {
+            info!(
+                took_us = took.as_micros(),
+                maps_us = mapped.as_micros(),
+                netlink_us = linked.saturating_sub(mapped).as_micros(),
+                nft_us = took.saturating_sub(linked).as_micros(),
+                "an apply took long, and held the network's lock as long: its maps, its routes and addresses, its nft"
+            );
         }
         match untapped {
             Some(tap) => Err(Error::NoTap(tap)),

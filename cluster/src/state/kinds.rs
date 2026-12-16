@@ -99,6 +99,11 @@ macro_rules! held {
         })?
 
         impl Tables {
+            /// How many rows every kind held as a table holds, together.
+            pub(super) fn rows(&self) -> usize {
+                0 $(+ Holding::len(&self.$field))+
+            }
+
             /// The fields of the kinds held, in the order of the list: the
             /// protocol's `HELD_FIELDS`, which a test holds it to.
             pub const FIELDS: &'static [&'static str] = &[$(<$kind as Field>::FIELD,)+];

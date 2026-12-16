@@ -661,14 +661,20 @@ fn decide(ahead: &tokio::sync::watch::Sender<Ahead>) -> Prepared {
 
 /// How long taking a moved machine's last waited, in microseconds: for the
 /// map of what is received, for the first word of the vmm built ahead, for
-/// the machine's receive lock and for the map again. What the step line's
-/// last_and_prepare_us has beyond them was spent being run at all.
+/// the machine's receive lock and for the map again; then how long adopting
+/// its regions spent making its taps and keeping what the worker holds.
+/// What the step line's last_and_prepare_us has beyond them was spent being
+/// run at all.
 #[derive(Debug, Clone, Copy, Default)]
 struct LastWaits {
     map_us: u128,
     first_word_us: u128,
     receive_lock_us: u128,
     map_again_us: u128,
+    /// After them, how long taking the regions as its own made its taps and
+    /// kept what the worker holds.
+    tap_us: u128,
+    keep_us: u128,
 }
 
 /// What building the vmm kept for a coming machine ahead came to.
@@ -856,6 +862,8 @@ struct Shared<C, P> {
     /// The work of the loop's pass that runs on a blocking thread now, each
     /// at most once at a time.
     in_background: Mutex<BTreeSet<Background>>,
+    /// When the host's outside table was last looked at.
+    outside_looked: Mutex<Option<Instant>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     untapped: Mutex<Option<virtax_network::TapName>>,
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
@@ -1207,6 +1215,47 @@ impl<C, P> Deref for Hand<C, P> {
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// Reads the host's outside table back, at most every
+    /// [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
+    /// network's lock, the host is asked with no lock held, and the lock is
+    /// taken again only to write the table again when something else on
+    /// the host wiped it, which it says.
+    fn look_at_outside(&self) {
+        let Some(network) = &self.parts.network else {
+            return;
+        };
+        {
+            let mut looked = lock(&self.outside_looked);
+            if looked.is_some_and(|at| at.elapsed() < OUTSIDE_LOOKED_EVERY) {
+                return;
+            }
+            *looked = Some(Instant::now());
+        }
+        let written = network
+            .lock()
+            .expect("the network is not poisoned")
+            .outside_written();
+        let Some((card, nets)) = written else {
+            return;
+        };
+        match virtax_network::outside_holds(&card, &nets) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(%card, nets = nets.len(), "the outside card's table is not on the host as the worker wrote it (something else on the host changed or wiped it): it is written again, and machines reach the outside again");
+                let again = network
+                    .lock()
+                    .expect("the network is not poisoned")
+                    .outside_again();
+                if let Err(error) = again {
+                    tracing::error!(%card, "the outside card's table cannot be written again: machines do not reach the outside: {error:#}");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%card, "the outside card's table cannot be read back: {error:#}");
+            }
+        }
+    }
+
     /// The rest of a switch, all but sending its last: what this worker's last
     /// switches took, the median of them, or [`straight::SWITCH_FIXED`] before
     /// it made any.
@@ -1390,7 +1439,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum Background {
     GiveUpUnused,
     SweepLeftOver,
+    LookAtOutside,
 }
+
+/// How often the host's outside table is read back: what something else on
+/// the host wiped is written again within this, at the cost of one nft run.
+const OUTSIDE_LOOKED_EVERY: Duration = Duration::from_secs(30);
 
 /// A machine found running in `socket`'s vmm, which is not starting now.
 fn found_running(
@@ -1932,6 +1986,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 redirected: Mutex::default(),
                 using: Mutex::default(),
                 in_background: Mutex::default(),
+                outside_looked: Mutex::default(),
                 routed: Mutex::default(),
                 untapped: Mutex::default(),
                 called_off: Mutex::default(),
@@ -3308,6 +3363,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.freeze_what_the_state_froze(&state);
         self.make_disks(&state);
         self.route();
+        if ticked {
+            self.shared
+                .in_the_background(Background::LookAtOutside, Shared::look_at_outside);
+        }
         self.shared
             .in_the_background(Background::GiveUpUnused, |shared| {
                 if let Err(error) = shared.give_up_unused() {
@@ -7099,7 +7158,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         waits = waited;
                         mapped = Some(mapping);
                         taken.state = last;
-                        adopted = Some(self.adopt(id, wanted, regions, keeping)?);
+                        adopted = Some(self.adopt(id, wanted, regions, keeping, &mut waits)?);
                         prepared = Some(ready);
                     }
                     None if taken.on != self.shared.node() => {
@@ -7119,7 +7178,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             waits = waited;
             mapped = Some(mapping);
             tracing::info!(%id, "the machine was switched here with no point: it is carried on from what came straight");
-            adopted = Some(self.adopt(id, wanted, regions, keeping)?);
+            adopted = Some(self.adopt(id, wanted, regions, keeping, &mut waits)?);
             prepared = Some(ready);
             switched = Some(last);
         }
@@ -7227,6 +7286,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         first_word_us = waits.first_word_us,
                         receive_lock_us = waits.receive_lock_us,
                         map_again_us = waits.map_again_us,
+                        tap_us = waits.tap_us,
+                        keep_us = waits.keep_us,
                         warm_us,
                         restore_or_take_us = vmm_us,
                         restored = restored_here,
@@ -7310,6 +7371,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         wanted: &Machine,
         regions: Vec<HeldRegion>,
         keeping: durable::Keeping,
+        waits: &mut LastWaits,
     ) -> anyhow::Result<HeldMachine> {
         {
             let mut held = lock(&self.held);
@@ -7321,11 +7383,38 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .collect();
             entry.regions.extend(regions);
         }
+        let began = Instant::now();
+        // The taps made for it as it was expected here are its own already:
+        // no network call, and no network lock, while it is held still.
+        // A tap made for another address than the net says now is made as
+        // any other.
+        let made: BTreeMap<String, std::net::Ipv4Addr> = lock(&self.expecting)
+            .get(id)
+            .map(|expected| expected.nets.iter().cloned().collect())
+            .unwrap_or_default();
         for net in &wanted.shape.nets {
-            self.tap(id, net)?;
+            let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
+            let as_made = made
+                .get(&tap)
+                .is_some_and(|address| net.address.parse() == Ok(*address));
+            match as_made {
+                true => {
+                    let mut held = lock(&self.held);
+                    let taps = &mut held.0.entry(id.clone()).or_default().taps;
+                    if !taps.contains(&tap) {
+                        taps.push(tap);
+                    }
+                }
+                false => {
+                    self.tap(id, net)?;
+                }
+            }
         }
+        waits.tap_us = began.elapsed().as_micros();
         let held = lock(&self.held).0.get(id).cloned().unwrap_or_default();
+        let began = Instant::now();
         self.keep_held(keeping);
+        waits.keep_us = began.elapsed().as_micros();
         Ok(held)
     }
 

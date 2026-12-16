@@ -108,6 +108,23 @@ impl Opened {
     }
 }
 
+/// The log's store as it stands, opened anew or not, for its figures: held
+/// weakly, so that it never keeps a log open that its node has let go of.
+#[derive(Clone)]
+pub(crate) struct Figured(std::sync::Weak<RwLock<Option<Opened>>>);
+
+impl Figured {
+    /// What the log's store holds now; none while it is not open, or once
+    /// its node has let it go.
+    pub(crate) fn store(&self) -> Option<crate::figures::Store> {
+        let log = self.0.upgrade()?;
+        let opened = log.read().ok()?;
+        opened
+            .as_ref()
+            .map(|opened| crate::figures::Store::of(&opened.database))
+    }
+}
+
 #[derive(Clone)]
 pub struct Log {
     at: PathBuf,
@@ -130,6 +147,11 @@ fn after(index: u64) -> u64 {
 }
 
 impl Log {
+    /// A handle on the log's store, for its figures.
+    pub(crate) fn figured(&self) -> Figured {
+        Figured(Arc::downgrade(&self.opened))
+    }
+
     pub fn open(at: &Path) -> io::Result<Self> {
         Self::open_with(at, JOURNAL)
     }

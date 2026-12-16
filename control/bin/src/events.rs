@@ -48,6 +48,11 @@ impl Log {
         }
     }
 
+    /// How many events are kept for callers that follow them.
+    pub fn kept(&self) -> usize {
+        self.kept.lock().map_or(0, |kept| kept.events.len())
+    }
+
     pub fn since(&self, from: u64) -> (Vec<Event>, u64) {
         let Ok(kept) = self.kept.lock() else {
             return (Vec::new(), from);

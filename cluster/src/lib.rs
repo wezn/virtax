@@ -12,6 +12,7 @@ pub fn rules_of(state: &state::State) -> u32 {
 pub mod agreed;
 pub mod apply;
 pub mod configuration;
+pub mod figures;
 pub mod heard;
 pub mod image_says;
 pub mod kek;

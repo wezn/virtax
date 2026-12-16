@@ -135,6 +135,9 @@ struct Turn {
     pending: Option<Pending>,
     /// The newest generation written, or tried.
     written: u64,
+    /// The newest generation a writer has taken to write, written or not
+    /// yet: what a settle waits for.
+    taken: u64,
     /// The newest generation synced, or tried.
     synced: u64,
     /// The newest generation a caller waits to see synced.
@@ -212,13 +215,16 @@ impl Kept {
         }
     }
 
-    /// Everything kept of the file so far is on disk once this returns.
+    /// Everything kept of the file so far is on disk once this returns, or
+    /// a writer failed: a write that went wrong, or a writer that panicked,
+    /// leaves the file as it was, and this returns without it.
     pub fn settle(&self, steps: &dyn Steps) {
         let mut turn = self.turn();
         let newest = turn
             .pending
             .as_ref()
-            .map_or(turn.written, |pending| pending.generation.max(turn.written));
+            .map_or(turn.written, |pending| pending.generation.max(turn.written))
+            .max(turn.taken);
         turn.wanted = turn.wanted.max(newest);
         self.until_synced(turn, steps, newest);
     }
@@ -258,7 +264,11 @@ impl Kept {
                 let pending_keeping = turn.pending.as_ref().map(|pending| pending.keeping);
                 match (pending_keeping, may) {
                     (Some(Keeping::InHeldStill), _) | (Some(Keeping::Synced), Keeping::Synced) => {
-                        turn.pending.take().map(Work::Write)
+                        let work = turn.pending.take();
+                        if let Some(taken) = &work {
+                            turn.taken = turn.taken.max(taken.generation);
+                        }
+                        work.map(Work::Write)
                     }
                     (None, Keeping::Synced)
                         if turn.wanted > turn.synced && turn.written > turn.synced =>
@@ -755,6 +765,192 @@ mod tests {
                 "{leave}"
             );
         }
+    }
+
+    /// Steps that hold every write until a test lets them go.
+    struct Gated {
+        recording: Arc<Recording>,
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gated {
+        fn new(recording: &Arc<Recording>) -> Arc<Self> {
+            Arc::new(Self {
+                recording: Arc::clone(recording),
+                open: Mutex::new(false),
+                opened: Condvar::new(),
+            })
+        }
+
+        fn let_go(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    impl Steps for Gated {
+        fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            let open = self.open.lock().unwrap();
+            drop(self.opened.wait_while(open, |open| !*open).unwrap());
+            self.recording.write(path, bytes)
+        }
+        fn sync(&self, path: &Path) -> std::io::Result<()> {
+            self.recording.sync(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.recording.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            self.recording.remove(path)
+        }
+        fn held_still(&self, edge: Edge) {
+            self.recording.held_still(edge);
+        }
+    }
+
+    /// A write in a window that its writer has taken and not finished, on
+    /// another thread, is waited for by the window's end, which then syncs
+    /// the file and its directory: it does not end as if nothing were
+    /// written.
+    #[test]
+    fn a_window_s_end_waits_for_a_write_taken_on_another_thread_and_syncs_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = kept(directory.path());
+        let recording = Arc::new(Recording::default());
+        let gated = Gated::new(&recording);
+        let steps: Arc<dyn Steps> = gated.clone();
+        let window = Window::open(Arc::clone(&steps), &[&file]);
+        let writing = {
+            let (file, steps) = (Arc::clone(&file), Arc::clone(&steps));
+            std::thread::spawn(move || keep(&file, &*steps, b"{}", Keeping::InHeldStill))
+        };
+        while !file.turn().busy {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            window.end();
+            ended.send(()).unwrap();
+        });
+        assert!(
+            end.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the window does not end while the write taken is not done"
+        );
+        gated.let_go();
+        end.recv_timeout(Duration::from_secs(10)).unwrap();
+        writing.join().unwrap();
+        let path = directory.path().join("held.json");
+        let new = directory.path().join("held.json.new");
+        assert_eq!(
+            recording.steps(),
+            [
+                Step::HeldStill(Edge::Starts),
+                Step::HeldStill(Edge::Ends),
+                Step::Write(new.clone()),
+                Step::Rename(new, path.clone()),
+                Step::Sync(path),
+                Step::Sync(directory.path().to_owned()),
+            ]
+        );
+    }
+
+    /// A writer that panics after taking a write gives its turn back: the
+    /// window's end that waited for it returns, and the file holds the state
+    /// it held before.
+    #[test]
+    fn a_window_s_end_returns_after_a_writer_panics_and_the_file_holds_the_older_state() {
+        struct Panics {
+            recording: Arc<Recording>,
+            panics: std::sync::atomic::AtomicBool,
+        }
+        impl Steps for Panics {
+            fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+                if self.panics.load(std::sync::atomic::Ordering::Acquire) {
+                    panic!("the writer panics after taking its write");
+                }
+                self.recording.write(path, bytes)
+            }
+            fn sync(&self, path: &Path) -> std::io::Result<()> {
+                self.recording.sync(path)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+                self.recording.rename(from, to)
+            }
+            fn remove(&self, path: &Path) -> std::io::Result<()> {
+                self.recording.remove(path)
+            }
+            fn held_still(&self, edge: Edge) {
+                self.recording.held_still(edge);
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let file = kept(directory.path());
+        let panics = Arc::new(Panics {
+            recording: Arc::new(Recording::default()),
+            panics: std::sync::atomic::AtomicBool::new(false),
+        });
+        let steps: Arc<dyn Steps> = panics.clone();
+        keep(&file, &*steps, b"older", Keeping::Synced);
+        panics
+            .panics
+            .store(true, std::sync::atomic::Ordering::Release);
+        let window = Window::open(Arc::clone(&steps), &[&file]);
+        let writing = {
+            let (file, steps) = (Arc::clone(&file), Arc::clone(&steps));
+            std::thread::spawn(move || keep(&file, &*steps, b"newer", Keeping::InHeldStill))
+        };
+        assert!(writing.join().is_err(), "the writer panicked");
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            window.end();
+            ended.send(()).unwrap();
+        });
+        end.recv_timeout(Duration::from_secs(10))
+            .expect("the window's end returns after the writer panicked");
+        let path = directory.path().join("held.json");
+        assert_eq!(std::fs::read(&path).unwrap(), b"older");
+    }
+
+    /// A synced keep of an older state, asked while a later one is being
+    /// written on another thread, returns only once that later state is on
+    /// disk: the newest generation, not the one asked, is what it waits for
+    /// when a writer has taken it.
+    #[test]
+    fn a_settle_while_a_later_write_is_taken_returns_with_the_later_state_on_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = kept(directory.path());
+        let recording = Arc::new(Recording::default());
+        let gated = Gated::new(&recording);
+        let steps: Arc<dyn Steps> = gated.clone();
+        let writing = {
+            let (file, steps) = (Arc::clone(&file), Arc::clone(&steps));
+            std::thread::spawn(move || keep(&file, &*steps, b"later", Keeping::InHeldStill))
+        };
+        while !file.turn().busy {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (settled, settle) = mpsc::channel();
+        {
+            let (file, steps) = (Arc::clone(&file), Arc::clone(&steps));
+            std::thread::spawn(move || {
+                file.settle(&*steps);
+                settled.send(()).unwrap();
+            });
+        }
+        assert!(
+            settle.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the settle does not return while the write taken is not done"
+        );
+        gated.let_go();
+        settle.recv_timeout(Duration::from_secs(10)).unwrap();
+        writing.join().unwrap();
+        let path = directory.path().join("held.json");
+        assert_eq!(std::fs::read(&path).unwrap(), b"later");
+        assert!(
+            recording.steps().contains(&Step::Sync(path)),
+            "the later state is synced"
+        );
     }
 
     #[test]
