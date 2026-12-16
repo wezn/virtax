@@ -349,6 +349,13 @@ function certificateOf(host: string, port: number, roots: Buffer | undefined): P
 export const flowWindow = 32 << 20;
 const channelOptions: grpc.ChannelOptions = { "grpc-node.flow_control_window": flowWindow };
 
+// These are resolved IP addresses. A private address behind a port forward
+// might belong to another machine on the client's own network.
+export function canFollow(known: readonly string[], leader: string): boolean {
+  const loopback = (address: string) => address === "::1" || address.startsWith("127.");
+  return loopback(leader) || !known.every(loopback);
+}
+
 function hostPort(address: string, port: number): string {
   return address.includes(":") ? `[${address}]:${port}` : `${address}:${port}`;
 }
@@ -358,6 +365,9 @@ export interface Cancel {
 }
 
 export class Wire {
+  // Keep both name resolution and the port chosen when this client opened,
+  // including when a test cluster goes away and resets the default dialer.
+  readonly #dialer = dialer;
   readonly #endpoint: string;
   readonly #outside: string | undefined;
   readonly #metadata: grpc.Metadata;
@@ -385,7 +395,7 @@ export class Wire {
       }
       return;
     }
-    this.#known = await dialer.resolve(this.#endpoint);
+    this.#known = await this.#dialer.resolve(this.#endpoint);
     if (this.#known.length === 0) {
       throw new VirtaxError({ class: "unavailable", code: "no-address", proposed: true, message: `${this.#endpoint} has no address` });
     }
@@ -397,17 +407,17 @@ export class Wire {
     try {
       const nodes = (await this.unary("Cluster", "Nodes", {}, undefined, true)) as { controls?: { name: string; at: string }[]; leader?: string };
       const leader = nodes.controls?.find((control) => control.name === nodes.leader);
-      const at = leader === undefined ? undefined : (await dialer.resolve(leader.at))[0];
+      const at = leader === undefined ? undefined : (await this.#dialer.resolve(leader.at))[0];
       // A leader at an address of its own is followed only once it answers there: from behind a tunnel or a proxy
       // its own address may not be reachable, and calls then keep going through the node that answered.
-      this.#leader = at !== undefined && (this.#known.includes(at) || (await this.#reachable(at, 1_000))) ? at : undefined;
+      this.#leader = at !== undefined && canFollow(this.#known, at) && (this.#known.includes(at) || (await this.#reachable(at, 1_000))) ? at : undefined;
     } catch {
       this.#leader = undefined;
     }
   }
 
   async #reachable(address: string, within: number): Promise<boolean> {
-    const target = hostPort(address, dialer.port);
+    const target = hostPort(address, this.#dialer.port);
     let client = this.#clients.get(target);
     if (client === undefined) {
       client = new grpc.Client(target, grpc.credentials.createInsecure(), channelOptions);
@@ -421,7 +431,7 @@ export class Wire {
     if (this.#outside !== undefined) return this.#outsideClient(this.#outside);
     const address = this.#leader ?? this.#known[this.#next % this.#known.length];
     if (address === undefined) throw new VirtaxError({ class: "unavailable", code: "not-connected", proposed: true, message: "the client is not connected" });
-    const target = hostPort(address, dialer.port);
+    const target = hostPort(address, this.#dialer.port);
     let client = this.#clients.get(target);
     if (client === undefined) {
       client = new grpc.Client(target, grpc.credentials.createInsecure(), channelOptions);

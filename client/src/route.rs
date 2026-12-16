@@ -406,6 +406,12 @@ async fn listen(shared: &Shared, channel: Channel, carry: Carry, pause: &mut Dur
     }
 }
 
+// A port forward might announce a private address that belongs to an
+// unrelated machine outside the tunnel. Keep loopback-only clients local.
+fn can_follow(known: &[SocketAddr], leader: SocketAddr) -> bool {
+    leader.ip().is_loopback() || known.iter().any(|node| !node.ip().is_loopback())
+}
+
 /// Follows the leader a control node told of. A leader that is one of the nodes already reached is followed over
 /// that connection; one at another address only once a connection to it has been made: from behind a tunnel or a
 /// proxy the leader's own address may not be reachable, and calls then keep going through the node that answered.
@@ -420,6 +426,9 @@ async fn lead(shared: &Shared, leader: Control) {
             return tracing::debug!(at = %leader.at, %error, "the leader cannot be looked up");
         }
     };
+    if !can_follow(&shared.known, at) {
+        return tracing::debug!(%at, "keeping the loopback connection to the API");
+    }
     let reached = shared.lock().answering(at);
     let channel = match reached {
         Some(channel) => channel,
@@ -431,4 +440,21 @@ async fn lead(shared: &Shared, leader: Control) {
         },
     };
     shared.change(|state| state.lead(leader, at, channel));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_follow;
+
+    #[test]
+    fn a_loopback_only_connection_stays_on_loopback() {
+        let local = "127.0.0.1:7400".parse().expect("IPv4");
+        let other = "127.0.0.2:7400".parse().expect("IPv4");
+        let local6 = "[::1]:7400".parse().expect("IPv6");
+        let private = "10.79.0.10:7400".parse().expect("IPv4");
+        assert!(!can_follow(&[local, local6], private));
+        assert!(can_follow(&[local], other));
+        assert!(can_follow(&[other], local6));
+        assert!(can_follow(&[local, private], private));
+    }
 }

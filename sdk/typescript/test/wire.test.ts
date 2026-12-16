@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { connect, failed, VirtaxError, type Client } from "virtax";
 import { fake, Failed, type Fake } from "../src/testing/fake.js";
+import { canFollow } from "../src/internal/wire.js";
 
 const open: Fake[] = [];
 const clients: Client[] = [];
@@ -105,6 +106,25 @@ test("an id goes to the API exactly as it is given", async () => {
   const c = await client();
   await c.machine.get("dsk_x" as `mch_${string}`).catch(() => undefined);
   expect(server.calls.filter((call) => call.method === "Machine.Get").map((call) => call.request)).toEqual([{ machine: "dsk_x" }]);
+});
+
+test("a loopback-only connection stays on loopback", () => {
+  expect(canFollow(["127.0.0.1", "::1"], "10.79.0.10")).toBe(false);
+  expect(canFollow(["127.0.0.1"], "127.0.0.2")).toBe(true);
+  expect(canFollow(["127.0.0.2"], "::1")).toBe(true);
+  expect(canFollow(["127.0.0.1", "10.79.0.10"], "10.79.0.10")).toBe(true);
+});
+
+test("a second cluster's dialer cannot redirect a client that is already open", async () => {
+  const first = await serve({ "Network.Get": () => network });
+  const a = await client();
+  const second = await serve({ "Network.Get": () => network });
+  const b = await client();
+  await a.network.get("net_n1");
+  await b.network.get("net_n1");
+  for (const server of [first, second]) {
+    expect(server.calls.filter((call) => call.method === "Network.Get")).toHaveLength(1);
+  }
 });
 
 test("calls go to the leader once it is known", async () => {
