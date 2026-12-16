@@ -69,6 +69,6 @@ async fn the_line_is_made_of_the_node_s_own_figures() {
     );
     assert_eq!(sizes.events, u64::try_from(api.events.kept()).expect("few"));
     let allocated = sizes.allocated.expect("a build on glibc");
-    assert!(allocated.in_use > 0, "{allocated:?}");
+    assert!(allocated.in_arenas > 0, "{allocated:?}");
     sizes.say();
 }

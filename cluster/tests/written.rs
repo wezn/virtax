@@ -222,6 +222,7 @@ fn most(one: Cost, other: Cost) -> Cost {
         read: one.read.max(other.read),
         written: one.written.max(other.written),
         walks: one.walks.max(other.walks),
+        walked: one.walked.max(other.walked),
         bytes: one.bytes.max(other.bytes),
         rewritten: one.rewritten.max(other.rewritten),
         handed: one.handed.max(other.handed),

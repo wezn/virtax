@@ -432,6 +432,7 @@ fn the_cost_counts_reads_writes_and_walks() {
             read: 1,
             written: 2,
             walks: 0,
+            walked: 0,
             bytes: 0,
             rewritten: 0,
             handed: 0,
@@ -442,6 +443,11 @@ fn the_cost_counts_reads_writes_and_walks() {
         let _ = table.in_order().count();
     });
     assert_eq!(walked.walks, 1, "every row, in order, is a walk");
+    assert_eq!(
+        walked.walked,
+        u64::try_from(table.len()).expect("few"),
+        "and a walk goes past every row it gives"
+    );
     let paged = cost_of(|| {
         let _ = table.scan("a".to_string()..).take(1).count();
     });

@@ -37,6 +37,15 @@ async fn coming_built(built: Option<vmm::AsBuilt>) -> Coming {
 /// As [`coming_built`], with the cluster's state shaped further before the
 /// machine is expected.
 async fn coming_shaped(built: Option<vmm::AsBuilt>, shape: impl FnOnce(&mut State)) -> Coming {
+    coming_networked(built, shape, None).await
+}
+
+/// As [`coming_shaped`], with the worker's taps made on `network`.
+async fn coming_networked(
+    built: Option<vmm::AsBuilt>,
+    shape: impl FnOnce(&mut State),
+    network: Option<Arc<Mutex<virtax_network::Network>>>,
+) -> Coming {
     let mut shape = Some(shape);
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
@@ -146,7 +155,7 @@ async fn coming_shaped(built: Option<vmm::AsBuilt>, shape: impl FnOnce(&mut Stat
         spare: 0,
         sockets: Sockets::default(),
         maker: None,
-        network: None,
+        network,
         nets: nets(),
     })
     .unwrap()

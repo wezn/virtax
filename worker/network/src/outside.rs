@@ -45,7 +45,7 @@ pub(crate) fn remove() -> Result<(), Error> {
 /// rule); then it is not there, and false is said.
 pub(crate) fn holds(card: &CardName, nets: &BTreeSet<Ipv4Addr>) -> Result<bool, Error> {
     let listed = Command::new("nft")
-        .args(["list", "table", "ip", "virtax-net"])
+        .args(["-n", "list", "table", "ip", "virtax-net"])
         .output()
         .map_err(|error| Error::Nft(error.to_string()))?;
     if !listed.status.success() {

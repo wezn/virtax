@@ -142,7 +142,10 @@ impl<L: Listing> Listed<L> {
     /// Every row in position order: a walk of the whole kind.
     pub fn rows(&self) -> impl Iterator<Item = &L::Row> + '_ {
         tally(0, 0, 1);
-        self.chunks.iter().flat_map(|chunk| chunk.iter())
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter())
+            .inspect(|_| super::table::walked_past())
     }
 
     /// Every row with its position, in position order: a walk of the whole
@@ -208,7 +211,10 @@ impl<L: Listing> Listed<L> {
         L::Indexes: Has<L, I>,
     {
         tally(0, 0, 1);
-        self.indexes.entries().held_values()
+        self.indexes
+            .entries()
+            .held_values()
+            .inspect(|_| super::table::walked_past())
     }
 
     /// Index `I`'s entries as they are held, for the tests.

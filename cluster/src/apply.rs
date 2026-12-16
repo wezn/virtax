@@ -3183,6 +3183,8 @@ pub fn stranded(machine: &proto::Placed) -> bool {
 
 #[cfg(test)]
 mod between_phases_tests;
+#[cfg(test)]
+mod change_cost_tests;
 
 fn want(state: &mut State, id: &str, from: &[Phase], to: Phase) -> Applied {
     change_machine(state, id, |machine| {

@@ -56,6 +56,7 @@ worker/try/rollout-gate-test
 worker/try/rollout-large-test
 worker/try/rollout-lists-test
 worker/try/behind-test
+worker/try/control-round-trip-test
 release/carries-licenses-test
 release/preview-test
 (cd worker/ebpf && cargo fmt --check && cargo clippy --release)

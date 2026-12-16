@@ -476,25 +476,33 @@ fn a_pass_with_nothing_to_change_costs_the_same_for_any_number_of_rows() {
     }];
     let hostnames = [String::from("h.z1.test")];
     type Pass = fn(&mut State, &[proto::Listener], &[proto::OwnName], &[String]);
-    let passes: [(&str, Pass, u64); 4] = [
-        ("settle_hosts", |state, _, _, _| settle_hosts(state), 0),
+    let passes: [(&str, Pass, u64, (u64, u64)); 4] = [
+        (
+            "settle_hosts",
+            |state, _, _, _| settle_hosts(state),
+            0,
+            (0, 0),
+        ),
         (
             "refresh_name_servers",
             |state, gone, _, _| refresh_name_servers(state, gone, None),
             2,
+            (5, 201),
         ),
         (
             "refresh_own_names",
             |state, _, old, _| refresh_own_names(state, old),
             2,
+            (3, 101),
         ),
         (
             "unprove",
             |state, _, _, hostnames| unprove(state, "c-9", hostnames),
             0,
+            (2, 100),
         ),
     ];
-    for (name, pass, looked_up) in passes {
+    for (name, pass, looked_up, walked) in passes {
         let cost = |zones| {
             let mut state = settled(zones);
             let before = state.encode();
@@ -503,7 +511,14 @@ fn a_pass_with_nothing_to_change_costs_the_same_for_any_number_of_rows() {
             cost
         };
         let (few, many) = (cost(2), cost(100));
-        assert_eq!(few, many, "{name}");
+        assert_eq!(
+            (few.walked, many.walked),
+            walked,
+            "{name}: the rows its walks go past, for 2 and for 100 zones and hosts: they grow with the zones, \
+             and are held here only so that they grow no further"
+        );
+        let but_walked = |cost: crate::state::Cost| crate::state::Cost { walked: 0, ..cost };
+        assert_eq!(but_walked(few), but_walked(many), "{name}");
         assert_eq!(many.written, 0, "{name}");
         assert_eq!(
             many.read, looked_up,

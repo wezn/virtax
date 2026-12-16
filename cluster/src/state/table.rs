@@ -582,6 +582,19 @@ fn counted(more: Cost) {
 #[cfg(not(any(test, feature = "counted")))]
 pub(super) fn tally(_: u64, _: u64, _: u64) {}
 
+/// Counts one row a walk of a whole kind gave, for the call under
+/// [`cost_of`], if any.
+#[cfg(any(test, feature = "counted"))]
+pub(super) fn walked_past() {
+    counted(Cost {
+        walked: 1,
+        ..Cost::default()
+    });
+}
+
+#[cfg(not(any(test, feature = "counted")))]
+pub(super) fn walked_past() {}
+
 /// `call`, counted as nothing under [`cost_of`]: taking a state in (its
 /// tables and what is derived from them) is not a read or a walk of the
 /// change it is taken in for.
@@ -604,6 +617,9 @@ pub struct Cost {
     pub read: u64,
     pub written: u64,
     pub walks: u64,
+    /// The rows the walks gave, one for each row a walk of a whole kind
+    /// went past: what a walk costs, where `walks` says only how many.
+    pub walked: u64,
     /// The encoded length of every row the state's writes put.
     pub bytes: u64,
     /// The part of `bytes` put under a key the same change had written.
@@ -621,6 +637,7 @@ impl Cost {
             read: self.read + other.read,
             written: self.written + other.written,
             walks: self.walks + other.walks,
+            walked: self.walked + other.walked,
             bytes: self.bytes.saturating_add(other.bytes),
             rewritten: self.rewritten.saturating_add(other.rewritten),
             handed: self.handed + other.handed,
@@ -872,7 +889,7 @@ impl<K: Kind> Table<K> {
     /// The rows in blob order, for the encoder: a walk of the whole kind.
     pub(super) fn ordered_rows(&self) -> impl Iterator<Item = &K::Row> {
         self.tallied(0, 0, 1);
-        self.ordered()
+        self.ordered().inspect(|_| walked_past())
     }
 
     /// Whether the rows walk by key: a kind whose rows always stand in key
@@ -1098,6 +1115,7 @@ impl<K: Kind> Table<K> {
         self.rows
             .iter()
             .map(|(key, (number, row))| (key, *number, &**row))
+            .inspect(|_| walked_past())
     }
 
     /// Every row in blob order, from either end: a walk of the whole kind,
@@ -1105,7 +1123,7 @@ impl<K: Kind> Table<K> {
     /// indexes.
     pub fn in_order(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
         self.tallied(0, 0, 1);
-        self.ordered()
+        self.ordered().inspect(|_| walked_past())
     }
 
     /// What [`Table::paired`] gives, for `keys` alone: each key's row new
@@ -1160,8 +1178,8 @@ impl<K: Kind> Table<K> {
             changed: Vec::new(),
             gone: Vec::new(),
         };
-        let mut was = before.rows.iter().peekable();
-        let mut now = after.rows.iter().peekable();
+        let mut was = before.rows.iter().inspect(|_| walked_past()).peekable();
+        let mut now = after.rows.iter().inspect(|_| walked_past()).peekable();
         loop {
             match (was.peek().copied(), now.peek().copied()) {
                 (None, None) => break,

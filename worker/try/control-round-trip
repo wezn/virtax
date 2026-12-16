@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""A no-op write and a read timed through vx against a control node of its own, as the nightly times the cluster's:
+a fresh keep in a directory of its own, on this host's disk, so that a slow round trip can be told to be the host's
+or the running cluster's keep.
+
+    control-round-trip CONTROL VX [--times N] [--in DIR] [--keep]
+
+CONTROL is a virtax-control binary, VX a vx binary (those of the build the cluster runs, or another). The control
+node runs in a network namespace of its own (unshare -rn; sudo -n unshare -n where an unprivileged one is refused),
+with only its loopback: it listens on the usual ports there and reaches nothing of this host's, nor does anything
+reach it. Its keep is a new directory under DIR (/var/tmp unless given; give the disk the running node keeps its state
+on), removed at the end unless --keep. Nothing of the node that runs is read or written.
+
+The write is `vx network update NET --name round-trip` of a network that already has that name: a change the cluster
+agrees, applies and settles that changes nothing, as the nightly's `vx node include W` of an included worker is (a
+worker cannot be joined without one). The read is `vx network get NET`. N of each (200 unless given), after five of
+each unmeasured; the median and the worst of each, in ms, each including vx's start as the nightly's do. The last line
+is JSON: {"writes_ms", "writes_worst_ms", "reads_ms", "reads_worst_ms", "times", "keep"}.
+"""
+import argparse
+import json
+import os
+import secrets
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+INSIDE = "VIRTAX_ROUND_TRIP_INSIDE"
+NAME = "round-trip"
+WARM = 5
+PATIENCE = 30.0
+
+
+def into_namespace():
+    """Runs this script again in a network namespace of its own, and exits with what it exits with. Ctrl-C is left
+    to the run inside, which stops its control node and removes its keep: this one ignores it while it waits, so that
+    it does not kill the run inside before that is done."""
+    again = [sys.executable, "-I", os.path.abspath(__file__), *sys.argv[1:]]
+    env = dict(os.environ, **{INSIDE: "1"})
+    for wrap in (["unshare", "-rn"], ["sudo", "-n", "--preserve-env=" + INSIDE, "unshare", "-n"]):
+        if subprocess.run([*wrap, "true"], capture_output=True).returncode == 0:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            inside = subprocess.Popen([*wrap, *again], env=env)
+            sys.exit(inside.wait())
+    sys.exit("control-round-trip: no network namespace can be made here (unshare -rn, or sudo -n unshare -n)")
+
+
+def refused(links, addresses):
+    """Why the network here is not a namespace of this tool's own, from `ip -o link` and `ip -o addr` as text; None
+    when it is. It is when the loopback is there, every other link is one of the fallback devices the kernel puts
+    in every new namespace while a tunnel's module is loaded (gre0@NONE, gretap0@NONE, erspan0@NONE and the like:
+    named @NONE, and down), and no link but the loopback has an address."""
+    named = {}
+    for line in links.splitlines():
+        words = line.split(": ")
+        if len(words) < 3:
+            continue
+        flags = words[2].split(">")[0].lstrip("<").split(",")
+        named[words[1].strip()] = "UP" in flags
+    if "lo" not in named:
+        return "no loopback"
+    others = [name for name in named if name != "lo"]
+    standing = [name for name in others if not name.endswith("@NONE") or named[name]]
+    if standing:
+        return f"links {', '.join(standing)} besides the loopback"
+    addressed = sorted({line.split()[1] for line in addresses.splitlines()
+                        if len(line.split()) > 1 and line.split()[1] != "lo"})
+    if addressed:
+        return f"addresses on {', '.join(addressed)}"
+    return None
+
+
+def alone():
+    """Refuses to go on unless the network here is a namespace of its own (see refused), whatever the environment
+    says. A control node started beside the serving one, on its ports, is what this must never do."""
+    listed = lambda *args: subprocess.run(["ip", "-o", *args], capture_output=True, text=True, check=True).stdout
+    why = refused(listed("link"), listed("addr"))
+    if why is not None:
+        sys.exit(f"control-round-trip: not in a network namespace of its own ({why}); it starts no control node here")
+
+
+def waited(what, attempt):
+    """attempt() until it gives something, for PATIENCE seconds."""
+    until = time.monotonic() + PATIENCE
+    while time.monotonic() < until:
+        found = attempt()
+        if found is not None:
+            return found
+        time.sleep(0.2)
+    sys.exit(f"control-round-trip: {what} did not come in {PATIENCE:.0f} s")
+
+
+def timed(vx, env, *args):
+    began = time.perf_counter()
+    done = subprocess.run([vx, *args], env=env, capture_output=True)
+    took = (time.perf_counter() - began) * 1000
+    if done.returncode != 0:
+        sys.exit(f"control-round-trip: vx {' '.join(args)} failed: {done.stderr.decode(errors='replace').strip()}")
+    return took
+
+
+def main():
+    flags = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    flags.add_argument("control")
+    flags.add_argument("vx")
+    flags.add_argument("--times", type=int, default=200)
+    flags.add_argument("--in", dest="under", default="/var/tmp")
+    flags.add_argument("--keep", action="store_true")
+    args = flags.parse_args()
+    if os.environ.get(INSIDE) != "1":
+        into_namespace()
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    alone()
+    control, vx = os.path.abspath(args.control), os.path.abspath(args.vx)
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    directory = tempfile.mkdtemp(prefix="control-round-trip-", dir=args.under)
+    config = os.path.join(directory, "rt-0.toml")
+    with open(config, "w") as file:
+        file.write(
+            '[common]\ncontrols = [{ name = "rt-0", at = "127.0.0.1" }]\n'
+            f'kek = "{secrets.token_hex(16)}"\nnode_key = "{secrets.token_hex(16)}"\n\n'
+            f'[own]\nname = "rt-0"\nat = "127.0.0.1"\nlisten = "127.0.0.1"\nkeep = "{directory}/keep"\n'
+        )
+    log = open(os.path.join(directory, "control.log"), "w")
+    running = subprocess.Popen([control, "--config", config], stdout=log, stderr=log,
+                               env=dict(os.environ, VIRTAX_LOG="warn"))
+    try:
+        def key():
+            made = subprocess.run([control, "key", "--config", config], capture_output=True, text=True,
+                                  env=dict(os.environ, VIRTAX_LOG="off"))
+            return made.stdout.strip() if made.returncode == 0 and made.stdout.strip() else None
+
+        env = dict(os.environ, VIRTAX_API="127.0.0.1", VIRTAX_API_KEY=waited("the operator's key", key))
+
+        def network():
+            made = subprocess.run([vx, "--json", "network", "create", "--name", NAME], env=env, capture_output=True,
+                                  text=True)
+            return json.loads(made.stdout)["id"] if made.returncode == 0 else None
+
+        net = waited("a network", network)
+        write = ("network", "update", net, "--name", NAME)
+        read = ("network", "get", net)
+        for _ in range(WARM):
+            timed(vx, env, *write)
+            timed(vx, env, *read)
+        writes = [timed(vx, env, *write) for _ in range(args.times)]
+        reads = [timed(vx, env, *read) for _ in range(args.times)]
+    finally:
+        running.terminate()
+        try:
+            running.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            running.kill()
+        log.close()
+        if not args.keep:
+            shutil.rmtree(directory, ignore_errors=True)
+    said = {
+        "writes_ms": round(statistics.median(writes), 3),
+        "writes_worst_ms": round(max(writes), 3),
+        "reads_ms": round(statistics.median(reads), 3),
+        "reads_worst_ms": round(max(reads), 3),
+        "times": args.times,
+        "keep": directory if args.keep else None,
+    }
+    print(f"a no-op write {said['writes_ms']} ms (worst {said['writes_worst_ms']}), "
+          f"a read {said['reads_ms']} ms (worst {said['reads_worst_ms']}), {args.times} of each, keep under {args.under}")
+    print(json.dumps(said))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("control-round-trip: stopped; its control node is stopped and its keep removed, unless --keep")

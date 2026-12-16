@@ -2618,3 +2618,41 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
         );
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_again() {
+    isolated("outside-element", |mut settings| {
+        let card = "vx-element".parse::<CardName>().expect("a card's name");
+        settings.outside = Some(Outside { card: card.clone() });
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-element-1");
+        network
+            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("a tap");
+        network.apply(&routes(&first)).expect("apply");
+        let (_, nets) = network.outside_written().expect("written");
+        assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
+        let deleted = std::process::Command::new("nft")
+            .args([
+                "delete",
+                "element",
+                "ip",
+                "virtax-net",
+                "nets",
+                "{ 10.1.2.4 }",
+            ])
+            .status()
+            .expect("nft runs");
+        assert!(
+            deleted.success(),
+            "one net taken from the set, the table left"
+        );
+        assert!(
+            !crate::outside_holds(&card, &nets).expect("nft runs"),
+            "the look finds the set short of a net"
+        );
+        network.outside_again().expect("written again");
+        assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
+    });
+}

@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""worker/try/control-round-trip's test of where it is, on canned `ip -o link` and `ip -o addr`: a host's listing
+refused, the loopback alone taken, the loopback beside the kernel's fallback devices taken, and each way a fallback
+device could be more than that refused. Prints one line per case, then PASS or FAIL."""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+loader = importlib.machinery.SourceFileLoader("control_round_trip", os.path.join(HERE, "control-round-trip"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+tool = importlib.util.module_from_spec(spec)
+loader.exec_module(tool)
+
+LO = "1: lo: <LOOPBACK> mtu 65536 qdisc noop state DOWN mode DEFAULT group default qlen 1000\\    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n"
+LO_ADDR = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n"
+FALLBACK = (
+    "2: gre0@NONE: <NOARP> mtu 1476 qdisc noop state DOWN mode DEFAULT group default qlen 1000\\    link/gre 0.0.0.0 brd 0.0.0.0\n"
+    "3: gretap0@NONE: <BROADCAST,MULTICAST> mtu 1462 qdisc noop state DOWN mode DEFAULT group default qlen 1000\\    link/ether 00:00:00:00:00:00 brd ff:ff:ff:ff:ff:ff\n"
+    "4: erspan0@NONE: <BROADCAST,MULTICAST> mtu 1450 qdisc noop state DOWN mode DEFAULT group default qlen 1000\\    link/ether 00:00:00:00:00:00 brd ff:ff:ff:ff:ff:ff\n"
+)
+HOST = (
+    "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\\    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n"
+    "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc pfifo_fast state UP mode DEFAULT group default qlen 1000\\    link/ether 02:00:0a:34:99:dd brd ff:ff:ff:ff:ff:ff\n"
+    "3: docker0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state DOWN mode DEFAULT group default \\    link/ether fe:d0:b5:3c:92:9c brd ff:ff:ff:ff:ff:ff\n"
+)
+HOST_ADDR = LO_ADDR + "2: eth0    inet 192.0.2.21/24 scope global eth0\\       valid_lft forever preferred_lft forever\n"
+GRE_UP = "2: gre0@NONE: <NOARP,UP,LOWER_UP> mtu 1476 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\\    link/gre 0.0.0.0 brd 0.0.0.0\n"
+GRE_ADDR = "2: gre0    inet 198.51.100.1/24 scope global gre0\\       valid_lft forever preferred_lft forever\n"
+
+CASES = [
+    ("a host's listing is refused", HOST, HOST_ADDR, False),
+    ("the loopback alone is taken", LO, "", True),
+    ("the loopback alone, with its address, is taken", LO, LO_ADDR, True),
+    ("the loopback beside the kernel's fallback devices is taken", LO + FALLBACK, "", True),
+    ("no loopback is refused", FALLBACK, "", False),
+    ("a fallback device that is up is refused", LO + GRE_UP, "", False),
+    ("a fallback device with an address is refused", LO + FALLBACK, GRE_ADDR, False),
+    ("a link not named @NONE, even down, is refused",
+     LO + "2: veth0: <BROADCAST,MULTICAST> mtu 1500 qdisc noop state DOWN mode DEFAULT group default\\    link/ether 00:00:00:00:00:00 brd ff:ff:ff:ff:ff:ff\n",
+     "", False),
+]
+
+failed = 0
+for name, links, addresses, taken in CASES:
+    why = tool.refused(links, addresses)
+    ok = (why is None) == taken
+    failed += not ok
+    print(f"{'ok' if ok else 'WRONG'}: {name}" + ("" if why is None else f" ({why})"))
+print("PASS" if failed == 0 else "FAIL")
+sys.exit(1 if failed else 0)

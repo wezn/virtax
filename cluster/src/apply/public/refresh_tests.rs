@@ -217,6 +217,12 @@ fn a_refresh_writes_a_zone_once_however_many_hosts_it_holds() {
         cost_of(|| refresh_hosts(&mut state))
     };
     let (few, many) = (cost(10), cost(1_000));
-    assert_eq!(few, many);
+    assert_eq!(
+        (few.walked, many.walked),
+        (10, 1_000),
+        "the walk of the hosts goes past every host: it grows with them, and is held here only so that it grows no further"
+    );
+    let but_walked = |cost: crate::state::Cost| crate::state::Cost { walked: 0, ..cost };
+    assert_eq!(but_walked(few), but_walked(many));
     assert!(many.fits(2, 2), "{many:?}");
 }

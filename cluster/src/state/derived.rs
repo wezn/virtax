@@ -137,7 +137,10 @@ impl<V: Ord + Clone> Counted<V> {
     /// walk of the whole count.
     pub fn values(&self) -> impl Iterator<Item = (&V, u64)> {
         super::table::tally(0, 0, 1);
-        self.counts.iter().map(|(value, count)| (value, *count))
+        self.counts
+            .iter()
+            .map(|(value, count)| (value, *count))
+            .inspect(|_| super::table::walked_past())
     }
 
     /// Moves a row from the values `gone` to the values `made`.

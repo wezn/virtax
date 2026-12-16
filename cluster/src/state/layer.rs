@@ -113,11 +113,6 @@ impl Clone for State {
 }
 
 impl State {
-    /// A copy that keeps what this state noted since it was last taken, its
-    /// touched rows and its runs written, where [`Clone`] starts with none:
-    /// what a change refused after it was applied puts back, so that the
-    /// marks a state taken in whole holds for the first change after it are
-    /// not lost when that change is the one refused.
     /// How many states the process holds now, every version and copy: each
     /// shares the rows it did not change with the one it came from, so this
     /// says how many hold on to old rows, not how many rows are held.
@@ -137,6 +132,11 @@ impl State {
         u64::try_from(rest.saturating_add(self.tables.encoded_len())).unwrap_or(u64::MAX)
     }
 
+    /// A copy that keeps what this state noted since it was last taken, its
+    /// touched rows and its runs written, where [`Clone`] starts with none:
+    /// what a change refused after it was applied puts back, so that the
+    /// marks a state taken in whole holds for the first change after it are
+    /// not lost when that change is the one refused.
     pub(crate) fn copy_noting(&self) -> Self {
         Self {
             touched: self.touched.clone(),

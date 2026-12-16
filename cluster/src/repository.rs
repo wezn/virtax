@@ -210,8 +210,6 @@ impl Repository {
         }
     }
 
-    /// What holds this node up while its build cannot apply what the
-    /// cluster agreed, in plain words; none while nothing does.
     /// What this node holds, in figures: of the merged view, every state
     /// alive, and its stores.
     pub fn figures(&self) -> crate::figures::Figures {
@@ -226,6 +224,8 @@ impl Repository {
         }
     }
 
+    /// What holds this node up while its build cannot apply what the
+    /// cluster agreed, in plain words; none while nothing does.
     pub fn held(&self) -> Option<String> {
         self.shared.as_ref().and_then(|shared| shared.held())
     }

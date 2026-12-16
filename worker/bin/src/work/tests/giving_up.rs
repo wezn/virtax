@@ -460,6 +460,7 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
             attempt: String::new(),
             built: None,
             nets: Vec::new(),
+            tap_indexes: BTreeMap::new(),
             vmm: None,
             layers: BTreeSet::new(),
             carried: None,
