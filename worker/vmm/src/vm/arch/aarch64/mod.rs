@@ -69,7 +69,7 @@ pub fn firmware_devices(_: &mut Bus, _: &Boot) {}
 
 // The ARM timer lives in the vCPU. There is no indexed CMOS clock on this board.
 #[derive(Default)]
-pub struct Clock;
+pub struct Clock {}
 impl Clock {
     pub fn index(&self) -> u8 {
         0

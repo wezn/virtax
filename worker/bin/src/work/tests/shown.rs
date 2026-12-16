@@ -8,11 +8,29 @@ use super::handover::{Handed, hand_over_ending, hand_over_named};
 use super::*;
 
 /// What the moving machine's processors show it where it runs.
+#[cfg(target_arch = "x86_64")]
 const SHOWN: &str = "leaf 0x7.0 Ebx 0x1, leaf 0x7.0 Ecx 0x80, leaf 0x80000008.0 Ebx 0x100000";
+
+// ARM64 points currently require identical fields. An additional bit
+// can change the meaning of a multi-bit field rather than add a feature.
+#[cfg(target_arch = "aarch64")]
+const SHOWN: &str = "aarch64-gicv3-its-v1/1/4/0/0/0/0/0/0/0/0/0/0/0/0";
+
+#[cfg(target_arch = "aarch64")]
+pub(super) fn here_for(machine: &str) -> Option<Shown> {
+    if machine.contains("shows-less") {
+        Some(Shown::default())
+    } else if machine.contains("shows-same") {
+        Some(SHOWN.parse().expect("the ARM feature set reads"))
+    } else {
+        None
+    }
+}
 
 /// What worker-1's processors can show a machine, for a machine named so:
 /// less than [`SHOWN`], the same, or more. `None` for every other machine,
 /// whose worker-1 does not know and so compares nothing.
+#[cfg(target_arch = "x86_64")]
 pub(super) fn here_for(machine: &str) -> Option<Shown> {
     let here = if machine.contains("shows-less") {
         "leaf 0x7.0 Ebx 0xffffffff, leaf 0x80000008.0 Ebx 0x1"
@@ -83,7 +101,13 @@ async fn a_worker_whose_processors_show_less_refuses_the_machine_at_once_and_it_
     };
     for named in [
         "worker-1 can never run the machine",
+        #[cfg(target_arch = "aarch64")]
+        "ARM CPU register 0xc000 requires 0x1",
+        #[cfg(target_arch = "aarch64")]
+        "ARM CPU register 0xc020 requires 0x4",
+        #[cfg(target_arch = "x86_64")]
         "leaf 0x7.0 Ecx 0x80 (bit 7)",
+        #[cfg(target_arch = "x86_64")]
         "leaf 0x80000008.0 Ebx 0x100000 (bit 20)",
     ] {
         assert!(
@@ -91,6 +115,7 @@ async fn a_worker_whose_processors_show_less_refuses_the_machine_at_once_and_it_
             "it names the worker and what it lacks ({named}): {why}"
         );
     }
+    #[cfg(target_arch = "x86_64")]
     assert!(
         !why.contains("Ebx 0x1 "),
         "what worker-1 can show is not named: {why}"
@@ -106,7 +131,11 @@ async fn a_worker_whose_processors_show_less_refuses_the_machine_at_once_and_it_
 
 #[tokio::test]
 async fn a_worker_whose_processors_show_as_much_or_more_takes_the_machine() {
-    for name in ["shows-same", "shows-more"] {
+    for name in [
+        "shows-same",
+        #[cfg(target_arch = "x86_64")]
+        "shows-more",
+    ] {
         let Handed {
             expected, pauses, ..
         } = hand_over_named(name, Some(built(SHOWN))).await;

@@ -540,6 +540,7 @@ impl Built {
         let kvm = Kvm::new().context("cannot open KVM")?;
         #[cfg(target_arch = "x86_64")]
         let host = arch::Host::new(&kvm)?;
+        #[cfg(target_arch = "x86_64")]
         let shown = arch::shown_here(&kvm, room.cpus)?;
         let vm = Arc::new(kvm.create_vm().context("cannot create a virtual machine")?);
         #[cfg(target_arch = "x86_64")]
@@ -555,6 +556,8 @@ impl Built {
             let host = arch::Host::new(&vm, room.cpus)?;
             (vcpus, host)
         };
+        #[cfg(target_arch = "aarch64")]
+        let shown = arch::shown_here(vcpus.first().context("at least one ARM vCPU is required")?)?;
         let memory::Made {
             guest,
             growth,
@@ -797,7 +800,14 @@ impl Built {
             .zip(&state.processors)
             .collect();
         if !saved.is_empty() {
-            self.shown = arch::shown_saved(saved.iter().map(|(_, processor)| *processor))?;
+            let features = arch::shown_saved(saved.iter().map(|(_, processor)| *processor))?;
+            #[cfg(target_arch = "aarch64")]
+            anyhow::ensure!(
+                features == self.shown,
+                "incompatible ARM CPU ({})",
+                features.lacks(&self.shown).join(", ")
+            );
+            self.shown = features;
         }
         for (id, vcpu) in self.vcpus.iter().enumerate() {
             match saved.iter().find(|(at, _)| *at == id) {

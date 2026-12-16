@@ -6,40 +6,90 @@ use anyhow::{Context, ensure};
 use kvm_bindings::*;
 use kvm_ioctls::{DeviceFd, Kvm, VcpuFd, VmFd};
 
+// Local points require the same CPU model and feature registers. A bit-by-bit
+// superset test would be wrong for ARM's multi-bit architectural fields.
+// MIDR, PFR0..2, DFR0..1, ISAR0..2, MMFR0..3, CTR.
+const FEATURES: [u16; 14] = [
+    0xc000, 0xc020, 0xc021, 0xc022, 0xc028, 0xc029, 0xc030, 0xc031, 0xc032, 0xc038, 0xc039, 0xc03a,
+    0xc03b, 0xd801,
+];
+fn sysreg(id: u16) -> u64 {
+    KVM_REG_ARM64 | KVM_REG_SIZE_U64 | u64::from(KVM_REG_ARM64_SYSREG) | u64::from(id)
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Shown;
+pub struct Shown([u64; FEATURES.len()]);
 impl std::fmt::Display for Shown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("aarch64-gicv3-its-v1")
+        f.write_str("aarch64-gicv3-its-v1")?;
+        for value in self.0 {
+            write!(f, "/{value:x}")?;
+        }
+        Ok(())
     }
 }
 impl std::str::FromStr for Shown {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> anyhow::Result<Self> {
-        ensure!(s == Self.to_string(), "not an ARM64 local snapshot");
-        Ok(Self)
+        let mut parts = s.split('/');
+        ensure!(
+            parts.next() == Some("aarch64-gicv3-its-v1"),
+            "not an ARM64 local snapshot"
+        );
+        let mut shown = Self::default();
+        for value in &mut shown.0 {
+            *value = u64::from_str_radix(parts.next().context("missing CPU feature")?, 16)?;
+        }
+        ensure!(parts.next().is_none(), "unexpected CPU feature");
+        Ok(shown)
     }
 }
 impl Shown {
     pub fn here() -> anyhow::Result<Self> {
-        Kvm::new()?;
-        Ok(Self)
+        let vm = Kvm::new()?.create_vm()?;
+        let cpu = vm.create_vcpu(0)?;
+        super::initialize(&vm, std::slice::from_ref(&cpu))?;
+        shown_here(&cpu)
     }
-    pub fn lacks(&self, _: &Self) -> Vec<String> {
-        Vec::new()
+    pub fn lacks(&self, host: &Self) -> Vec<String> {
+        FEATURES
+            .iter()
+            .zip(self.0)
+            .zip(host.0)
+            .filter(|((_, a), b)| a != b)
+            .map(|((id, a), b)| format!("ARM CPU register {id:#06x} requires {a:#x}, has {b:#x}"))
+            .collect()
     }
 }
-pub fn shown_here(_: &Kvm, _: u8) -> anyhow::Result<Shown> {
-    Ok(Shown)
+pub fn shown_here(cpu: &VcpuFd) -> anyhow::Result<Shown> {
+    let mut shown = Shown::default();
+    for (id, value) in FEATURES.into_iter().zip(&mut shown.0) {
+        let mut bytes = [0; 8];
+        cpu.get_one_reg(sysreg(id), &mut bytes)?;
+        *value = u64::from_le_bytes(bytes);
+    }
+    Ok(shown)
 }
 pub fn shown_saved<'a>(
     cpus: impl IntoIterator<Item = &'a saved::Processor>,
 ) -> anyhow::Result<Shown> {
-    ensure!(
-        cpus.into_iter().all(|p| !p.arm_registers.is_empty()),
-        "missing ARM64 registers"
-    );
-    Ok(Shown)
+    let mut found = None;
+    for p in cpus {
+        let mut shown = Shown::default();
+        for (id, value) in FEATURES.into_iter().zip(&mut shown.0) {
+            let reg = p
+                .arm_registers
+                .iter()
+                .find(|r| r.id == sysreg(id))
+                .context("missing ARM CPU feature")?;
+            *value = u64::from_le_bytes(reg.value.as_slice().try_into()?);
+        }
+        ensure!(
+            found.as_ref().is_none_or(|first| first == &shown),
+            "inconsistent saved vCPU features"
+        );
+        found = Some(shown);
+    }
+    found.context("missing ARM64 registers")
 }
 
 pub struct Host {
@@ -94,6 +144,18 @@ const C: u32 = KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS;
 const L: u32 = KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO;
 const ADDR: u32 = KVM_DEV_ARM_VGIC_GRP_ADDR;
 const INIT: u32 = KVM_DEV_ARM_VGIC_CTRL_INIT;
+
+// KVM drives the virtual and non-secure physical timer PPIs from the
+// restored timer registers. A sampled high level in the VGIC would swallow
+// the first assertion from the new timer, leaving the guest asleep forever.
+// Preserve the pending and active registers and every non-timer input.
+fn restored_level(group: u32, attr: u64, value: u64) -> u64 {
+    if group == L && attr as u32 == 0 {
+        value & !((1 << 27) | (1 << 30))
+    } else {
+        value
+    }
+}
 
 impl Host {
     pub fn new(vm: &VmFd, cpus: u8) -> anyhow::Result<Self> {
@@ -184,7 +246,7 @@ impl Host {
                 if group == I { &self.its } else { &self.gic },
                 group,
                 attr,
-                reg.value,
+                restored_level(group, attr, reg.value),
             )?;
         }
         Ok(())
@@ -242,4 +304,32 @@ pub fn restore_processor(cpu: &VcpuFd, saved: &saved::Processor, _: &Host) -> an
         mp_state: u32::from_le_bytes(saved.mp_state.as_slice().try_into()?),
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_cpu_features_must_be_an_exact_match() {
+        let cpu = Shown(std::array::from_fn(|i| i as u64));
+        assert_eq!(cpu.to_string().parse::<Shown>().unwrap(), cpu);
+        assert!("aarch64-gicv3-its-v1".parse::<Shown>().is_err());
+        assert!(shown_saved([]).is_err());
+        let mut other = cpu.clone();
+        other.0[1] |= 4;
+        assert_eq!(cpu.lacks(&other).len(), 1);
+        assert!(cpu.lacks(&cpu).is_empty());
+    }
+
+    #[test]
+    fn timer_levels_are_regenerated_only_for_private_inputs() {
+        let high = (1 << 27) | (1 << 30) | 0x8001;
+        for cpu in [0, 1, 0x100] {
+            assert_eq!(restored_level(L, cpu << 32, high), 0x8001);
+        }
+        assert_eq!(restored_level(L, 32, high), high);
+        assert_eq!(restored_level(R, 0x10200, high), high);
+        assert_eq!(restored_level(I, 0, high), high);
+    }
 }

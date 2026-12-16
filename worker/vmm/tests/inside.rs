@@ -335,6 +335,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
     assert_eq!(first, library);
 
     let begun = |mounts: Vec<init::Mount>| init::BeginRequest {
+        wake: None,
         run: Some(init::Run {
             command: vec!["/bin/sh".into(), "-c".into()],
             args: vec![TICKING.into()],
