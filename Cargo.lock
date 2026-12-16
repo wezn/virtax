@@ -5727,8 +5727,10 @@ name = "virtax-worker"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bytes",
  "clap",
+ "getrandom 0.4.3",
  "hickory-proto",
  "libc",
  "nix 0.32.0",
@@ -5752,6 +5754,8 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "virtax-cluster",
+ "virtax-cluster-proto",
+ "virtax-control-api",
  "virtax-host-module",
  "virtax-images",
  "virtax-init-proto",

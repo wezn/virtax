@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Optional. Extract signed-repository Ubuntu packages privately for this user.
+# No changes to the system package database or host networking.
+set -euo pipefail
+umask 077
+home=$(realpath "${1:-$HOME/infrastructure/virtax}")
+[[ $EUID != 0 && -O "$home" && -d "$home/bin" && -x /usr/sbin/nft ]] || {
+    echo "Install the user worker and nftables first." >&2
+    exit 1
+}
+stage=$(mktemp -d "$home/.slirp.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cd "$stage"
+apt-get download slirp4netns libslirp0
+for package in *.deb; do dpkg-deb --extract "$package" contents; done
+mkdir slirp
+install -m700 contents/usr/bin/slirp4netns slirp/
+install -m600 contents/usr/lib/aarch64-linux-gnu/libslirp.so.0 slirp/libslirp.so.0
+cp -r contents/usr/share/doc slirp/
+LD_LIBRARY_PATH=$stage/slirp slirp/slirp4netns --version
+if [[ -d "$home/slirp" ]]; then mv "$home/slirp" "$stage/old"; fi
+mv slirp "$home/slirp"

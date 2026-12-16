@@ -216,7 +216,7 @@ fn peer(socket: &Path) -> anyhow::Result<nix::unistd::Pid> {
     Ok(nix::unistd::Pid::from_raw(credentials.pid()))
 }
 
-async fn end(socket: &Path, within: Duration) -> anyhow::Result<()> {
+pub(crate) async fn end(socket: &Path, within: Duration) -> anyhow::Result<()> {
     let pid = match peer(socket) {
         Ok(pid) => pid,
         Err(error) => {

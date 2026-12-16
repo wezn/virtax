@@ -7,6 +7,7 @@ mod dns;
 mod ending;
 mod inside;
 mod link;
+mod local;
 #[cfg(test)]
 mod machines_held;
 mod maker;
@@ -68,6 +69,8 @@ struct Flags {
 
 #[derive(Subcommand)]
 enum Started {
+    /// Serve a single ARM64 host with file-backed machines and private networks.
+    Local(local::Flags),
     Storage(StorageFlags),
     Want(WantFlags),
     Type(TypeFlags),
@@ -425,6 +428,10 @@ async fn serving(flags: &ServingFlags) -> ExitCode {
 async fn main() -> ExitCode {
     let flags = Flags::parse();
     let ran = match (flags.started, flags.node) {
+        (Some(Started::Local(flags)), _) => {
+            virtax_program::logs();
+            local::serve(flags).await
+        }
         (Some(Started::Storage(storage)), _) => return storage_server(storage).await,
         (Some(Started::CheckConfig(flags)), _) => return check_config(&flags),
         (Some(Started::Serving(flags)), _) => return serving(&flags).await,
