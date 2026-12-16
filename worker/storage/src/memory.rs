@@ -1,3 +1,5 @@
+pub mod files;
+
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};

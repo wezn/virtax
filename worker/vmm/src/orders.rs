@@ -633,6 +633,13 @@ impl Shared {
             file.try_lock()
                 .context("local RAM file is already in use")?;
             Ok(Backing::File(Arc::new(file)))
+        } else if let Some(name) = &held.fittings.memory
+            && let Some(files) = virtax_storage::memory::files::Files::selected()?
+        {
+            let file = files
+                .take(name.as_str(), false)
+                .context("cannot take the machine's RAM file")?;
+            Ok(Backing::WorkerFile(Arc::new(file)))
         } else {
             Ok(held
                 .fittings

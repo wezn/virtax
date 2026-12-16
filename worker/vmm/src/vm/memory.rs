@@ -22,13 +22,14 @@ pub enum Backing {
     Plain,
     Module(MemoryName),
     File(Arc<File>),
+    WorkerFile(Arc<File>),
 }
 
 impl Backing {
     pub fn keeps_contents(&self) -> bool {
         match self {
             Self::Plain => false,
-            Self::Module(_) | Self::File(_) => true,
+            Self::Module(_) | Self::File(_) | Self::WorkerFile(_) => true,
         }
     }
 }
@@ -50,26 +51,25 @@ const PAGE: u64 = 4096;
 
 pub enum Giver {
     Punch(Arc<File>),
+    WorkerFile(Arc<File>),
     Release(Arc<Memory>),
 }
 
 impl Giver {
-    /// Seals the memory taken from the host module, so that nothing more is
-    /// laid into it while the machine runs: returns once no write into it is
-    /// in flight. Sealing again changes nothing; a memory not of the module
-    /// has nothing to seal.
+    /// Waits for worker writes in flight, then blocks any more writes
+    /// through the migration interface. Sealing again changes nothing.
     pub fn seal(&self) -> anyhow::Result<()> {
-        if let Self::Release(memory) = self {
-            memory
-                .seal()
-                .context("the machine's memory cannot be sealed before it runs")?;
+        match self {
+            Self::Release(memory) => memory.seal().map(|_| ()),
+            Self::WorkerFile(file) => virtax_storage::memory::files::seal(file),
+            Self::Punch(_) => Ok(()),
         }
-        Ok(())
+        .context("the machine's memory cannot be sealed before it runs")
     }
 
     pub fn give_back(&self, offset: u64, length: u64) -> u64 {
         match self {
-            Self::Punch(file) => {
+            Self::Punch(file) | Self::WorkerFile(file) => {
                 let (Ok(start), Ok(size)) = (i64::try_from(offset), i64::try_from(length)) else {
                     return 0;
                 };
@@ -147,13 +147,18 @@ pub fn make(backing: &Backing, size: u64, more: u64) -> anyhow::Result<Made> {
             more = more.min((held - size) / BLOCK * BLOCK);
             (Arc::new(file), Giver::Release(Arc::new(memory)))
         }
-        Backing::File(file) => {
+        Backing::File(file) | Backing::WorkerFile(file) => {
             let length = file.metadata()?.len();
             anyhow::ensure!(
                 length >= whole,
                 "the memory's file holds {length} bytes, less than the machine's {whole}"
             );
-            (file.clone(), Giver::Punch(file.clone()))
+            let giver = if matches!(backing, Backing::WorkerFile(_)) {
+                Giver::WorkerFile(file.clone())
+            } else {
+                Giver::Punch(file.clone())
+            };
+            (file.clone(), giver)
         }
     };
     let giver = Arc::new(giver);

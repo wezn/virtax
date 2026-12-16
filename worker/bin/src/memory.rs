@@ -1,3 +1,5 @@
+pub mod files;
+
 use anyhow::Context;
 use virtax_host_module as module;
 use virtax_machine::Bytes;

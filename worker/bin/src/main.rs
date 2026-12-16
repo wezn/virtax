@@ -521,7 +521,12 @@ async fn storage_server(flags: StorageFlags) -> ExitCode {
             blocks: flags.blocks,
             link: flags.link,
         };
-        virtax_storage::serve(config, virtax_storage::memory::module(), &sockets, stop).await?;
+        let memory: Arc<dyn virtax_storage::memory::Module> =
+            match virtax_storage::memory::files::Files::selected()? {
+                Some(files) => Arc::new(files),
+                None => virtax_storage::memory::module(),
+            };
+        virtax_storage::serve(config, memory, &sockets, stop).await?;
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -890,7 +895,9 @@ async fn serve<C: cluster::Cluster>(
     });
     let move_reader = own.move_reader()?;
     let move_self_check = own.move_self_check()?;
+    let files = virtax_storage::memory::files::Files::selected()?;
     let putting_away = match &own.put_away {
+        Some(_) if files.is_some() => anyhow::bail!("put_away requires the Virtax host module"),
         Some(put_away) => {
             anyhow::ensure!(
                 virtax_host_module::copies_outside_locks()
@@ -901,7 +908,9 @@ async fn serve<C: cluster::Cluster>(
             true
         }
         None => {
-            away::stop_if_unused();
+            if files.is_none() {
+                away::stop_if_unused();
+            }
             false
         }
     };
@@ -918,11 +927,13 @@ async fn serve<C: cluster::Cluster>(
     let worker = work::Worker::new(work::Parts {
         cluster: cluster.clone(),
         link,
-        memory: Arc::new(memory::Module::new(
-            move_reader,
-            move_self_check,
-            putting_away,
-        )),
+        memory: match files {
+            Some(files) => {
+                tracing::info!(directory = %files.directory().display(), "using filesystem-backed worker memory");
+                Arc::new(memory::files::FileMemory::open(files)?)
+            }
+            None => Arc::new(memory::Module::new(move_reader, move_self_check, putting_away)),
+        },
         processes,
         paths,
         spare: usize::try_from(own.worker().spare)?,
