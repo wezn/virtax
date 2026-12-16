@@ -6,8 +6,21 @@ tree=${1:?usage: in-vm DIRECTORY-FROM-HEADERS}
 tree=$(cd "$tree" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
-root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz
-root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+arch=$(uname -m)
+root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/$arch/alpine-minirootfs-3.24.4-$arch.tar.gz
+case "$arch" in
+    aarch64)
+        root_sha256=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
+        qemu=(qemu-system-aarch64 -machine virt,gic-version=3)
+        console=ttyAMA0
+        ;;
+    x86_64)
+        root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+        qemu=(qemu-system-x86_64)
+        console=ttyS0
+        ;;
+    *) echo "unsupported architecture $arch" >&2; exit 1 ;;
+esac
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 
 mkdir -p "$cache"
@@ -114,10 +127,10 @@ truncate -s "${VIRTAX_TRY_DISK_MIB:-4096}M" "$disk"
 
 as_root=""
 [ -w /dev/kvm ] || as_root=sudo
-$as_root qemu-system-x86_64 -enable-kvm -cpu host -smp "${VIRTAX_TRY_CPUS:-4}" -m "${VIRTAX_TRY_MEMORY:-3072}" -nographic -no-reboot \
+$as_root "${qemu[@]}" -enable-kvm -cpu host -smp "${VIRTAX_TRY_CPUS:-4}" -m "${VIRTAX_TRY_MEMORY:-3072}" -nic none -nographic -no-reboot \
     -kernel "$tree/vmlinuz" -initrd "$cache/module-initramfs.gz" \
     -drive "file=$disk,if=virtio,format=raw,cache=none,aio=native" \
-    -append "console=ttyS0 rdinit=/init panic=-1 quiet" | tee "$cache/module-vm.log"
+    -append "console=$console rdinit=/init panic=-1 quiet" | tee "$cache/module-vm.log"
 grep -q "virtax-try: the test passed" "$cache/module-vm.log"
 grep -q "virtax-try: unloaded" "$cache/module-vm.log"
 hooked_as_listed "$cache/module-vm.log"

@@ -18,22 +18,15 @@ const TEST_HOOKS: &str = "VIRTAX_MODULE_TEST_HOOKS";
 /// The Zig whose zig.h is in zig-kernel: the C it writes out needs that
 /// zig.h, so no other Zig writes it.
 const ZIG_VERSION: &str = "0.17.1";
-/// How the module's Zig is written out as C (`host.c`), as release/build-host-dkms
-/// writes it too: the words of zig-as-c.
-const ZIG_AS_C: &str = include_str!("zig-as-c");
-
-fn zig_as_c() -> impl Iterator<Item = &'static str> {
-    ZIG_AS_C
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .flat_map(str::split_whitespace)
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // ARM64 uses file-backed storage and RAM. The out-of-tree host module targets x86 only.
-    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+    println!("cargo::rustc-check-cfg=cfg(host_module_built)");
+    println!("cargo::rerun-if-env-changed=VIRTAX_NO_HOST_MODULE");
+    if std::env::var("VIRTAX_NO_HOST_MODULE").as_deref() == Ok("1") {
         return Ok(());
     }
+    println!("cargo::rustc-cfg=host_module_built");
+    println!("cargo::rerun-if-changed=write-zig-c");
+    println!("cargo::rerun-if-changed=zig-as-c-arm64");
     println!("cargo::rerun-if-env-changed={HEADERS}");
     println!("cargo::rerun-if-env-changed={TEST_HOOKS}");
     let hooks = match std::env::var_os(TEST_HOOKS) {
@@ -68,10 +61,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let written = Command::new("zig")
-        .args(zig_as_c())
-        .arg(format!("-femit-bin={}", out.join("host.c").display()))
-        .arg("zig/host.zig")
+    let written = Command::new("./write-zig-c")
+        .arg(out.join("host.c"))
         .status()?;
     if !written.success() {
         return Err(format!("zig did not write {MODULE}'s Zig out as C: {written}").into());

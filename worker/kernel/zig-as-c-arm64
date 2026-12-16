@@ -1,0 +1,8 @@
+# C for the AArch64 kernel ABI. Kbuild supplies the CPU and register flags.
+build-obj
+-ofmt=c
+-target
+aarch64-linux-none
+-fno-stack-check
+-O
+ReleaseSmall

@@ -134,7 +134,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(host_module_built)]
     fn the_module_is_built_from_the_c_and_the_zig() {
         let module = std::fs::read(concat!(env!("OUT_DIR"), "/module/virtax_host.ko")).unwrap();
         assert!(module.starts_with(b"\x7fELF"));
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(host_module_built)]
     fn every_control_command_is_in_the_module_that_was_built() {
         let module = std::fs::read(concat!(env!("OUT_DIR"), "/module/virtax_host.ko")).unwrap();
         let commands = [

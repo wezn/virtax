@@ -13,3 +13,8 @@ CFLAGS_zig.o := -I$(src)/zig-kernel
 CFLAGS_zig.o += $(foreach quiet,unused-variable unused-but-set-variable unused-const-variable \
 		builtin-declaration-mismatch incompatible-library-redeclaration undef,\
 	$(call cc-disable-warning,$(quiet)))
+
+# AArch64 GCC can emit libgcc atomic dispatch helpers, unavailable in kernel space.
+ifeq ($(ARCH),arm64)
+CFLAGS_zig.o += -mno-outline-atomics
+endif

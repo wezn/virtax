@@ -133,7 +133,15 @@ fn declared<'a>(
         };
         match shape() {
             Some(shape) => {
-                found.insert(name.to_owned(), shape);
+                if let Some(previous) = found.insert(name.to_owned(), shape.clone())
+                    && previous != shape
+                {
+                    mismatches.push(Mismatch::Differs {
+                        name: name.to_owned(),
+                        zig: previous,
+                        header: shape,
+                    });
+                }
             }
             None => mismatches.push(Mismatch::Unread {
                 side,

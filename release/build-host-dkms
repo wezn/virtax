@@ -65,8 +65,7 @@ if [ -z "$zig_wanted" ] || [ "$(zig version)" != "$zig_wanted" ]; then
     echo "release/build-host-dkms: zig-kernel/zig.h is the one of zig ${zig_wanted:-unknown}, and the zig here is $(zig version): the module's Zig is written out as C only by zig ${zig_wanted:-unknown}" >&2
     exit 1
 fi
-mapfile -t zig_as_c < <(grep -v '^#' "$kernel/zig-as-c" | tr -s ' \t' '\n' | sed '/^$/d')
-(cd "$kernel" && zig "${zig_as_c[@]}" "-femit-bin=$scratch/host.c" zig/host.zig)
+"$kernel/write-zig-c" "$scratch/host.c"
 cp -R "$kernel/Kbuild" "$kernel/zig.c" "$scratch/host.c" "$kernel/zig-kernel" "$stage/$source_dir/"
 mkdir "$stage/$source_dir/c"
 cp "$kernel"/c/*.[ch] "$stage/$source_dir/c/"

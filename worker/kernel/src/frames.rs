@@ -158,6 +158,9 @@ fn keep(done: Reading, holding: &mut Holding) {
 
 /// Reads every function of a disassembly.
 pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
+    let arm64 = disassembly
+        .lines()
+        .any(|line| line.contains("file format") && line.contains("aarch64"));
     let mut functions = 0;
     let mut holding = Holding::new();
     let mut current: Option<Reading> = None;
@@ -191,6 +194,17 @@ pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
         };
         let address = address.trim();
         if address.is_empty() || !address.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        if arm64 {
+            let bytes = arm64_stack_move(rest).ok_or_else(|| {
+                Unreadable(format!(
+                    "{} moves the stack pointer by an amount that cannot be read: {}",
+                    reading.name,
+                    rest.trim()
+                ))
+            })?;
+            reading.moved = reading.moved.saturating_add(bytes);
             continue;
         }
         let instruction: String = rest
@@ -251,7 +265,7 @@ pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
     // whose frames would all go unseen.
     if moving == 0 {
         return Err(Unreadable(format!(
-            "{functions} functions were read and none moves the stack pointer: the disassembly is not in the form this build reads (AT&T syntax)"
+            "{functions} functions were read and none moves the stack pointer: the disassembly is not in the form this build reads (AT&T syntax on x86 or AArch64)"
         )));
     }
     let taken = holding
@@ -264,6 +278,57 @@ pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
         taken,
         moving,
     })
+}
+
+/// AArch64 has no push instruction. A prologue either subtracts from SP or
+/// writes it back in a pre-indexed store. Count post-indexed writeback too.
+/// Reject dynamic adjustments even when a fixed-size frame precedes them.
+fn arm64_stack_move(line: &str) -> Option<u64> {
+    let mut words = line.split("//").next()?.split_whitespace();
+    let Some(op) = words.next() else {
+        return Some(0);
+    };
+    let args = words.collect::<String>();
+    let immediate = |text: &str| {
+        let value = text.strip_prefix('#')?;
+        let (negative, value) = value
+            .strip_prefix('-')
+            .map_or((false, value), |v| (true, v));
+        let number: i64 = match value.strip_prefix("0x") {
+            Some(hex) => i64::from_str_radix(hex, 16).ok()?,
+            None => value.parse().ok()?,
+        };
+        Some(if negative { -number } else { number })
+    };
+    if let Some(rest) = args.strip_prefix("sp,") {
+        if matches!(op, "cmp" | "cmn" | "tst") || (op == "mov" && rest == "x29") {
+            return Some(0);
+        }
+        let value = rest.strip_prefix("sp,")?;
+        let (value, scale) = match value.split_once(',') {
+            Some((value, "lsl#12" | "lsl#0xc")) => (value, 4096),
+            Some(_) => return None,
+            None => (value, 1),
+        };
+        let count = immediate(value)?.checked_mul(scale)?;
+        return match op {
+            "sub" => Some(count.max(0).unsigned_abs()),
+            "add" => Some(count.min(0).unsigned_abs()),
+            _ => None,
+        };
+    }
+    if args.starts_with("wsp,") {
+        return None;
+    }
+    if let Some((_, offset)) = args.split_once("[sp,")
+        && let Some(offset) = offset.strip_suffix("]!")
+    {
+        return Some(immediate(offset)?.min(0).unsigned_abs());
+    }
+    if let Some((_, offset)) = args.split_once("[sp],") {
+        return Some(immediate(offset)?.min(0).unsigned_abs());
+    }
+    Some(0)
 }
 
 enum Move {
@@ -366,6 +431,27 @@ fn displacement(text: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aarch64_counts_sp_writeback_and_subtraction() {
+        let text = "module: file format elf64-littleaarch64
+0000 <large>:
+  0: stp x29, x30, [sp, #-32]!
+  4: sub sp, sp, #0x400 // 1024
+  8: add sp, sp, #1024
+  c: ldp x29, x30, [sp], #32
+0010 <small>:
+ 10: str x29, [sp, #-0x10]!
+ 14: str x30, [sp, #8]
+ 18: ldr x29, [sp], #16";
+        let frames = read(text).unwrap();
+        assert_eq!(frames.larger(), vec![("large".to_owned(), 1056)]);
+        assert_eq!(frames.taken[1].1, 16);
+        assert_eq!(arm64_stack_move("sub sp, sp, #1, lsl #12"), Some(4096));
+        assert_eq!(arm64_stack_move("sub sp, sp, x3"), None);
+        assert_eq!(arm64_stack_move("mov sp, x9"), None);
+        assert!(read(&text.replace("sub sp, sp, #0x400", "sub sp, sp, x1")).is_err());
+    }
 
     fn frames_of(text: &str) -> Result<Frames, Unreadable> {
         read(text)

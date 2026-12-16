@@ -1,0 +1,24 @@
+#!/bin/bash
+# DKMS packages are architecture-independent. Zig's C includes target ABI
+# checks, so put both translations in the same source and let Kbuild choose.
+set -euo pipefail
+out=$(realpath -m "${1:?usage: write-zig-c OUTPUT}")
+cd "$(dirname "$(realpath "$0")")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+translate() {
+    local -a flags
+    mapfile -t flags < <(grep -v '^#' "$1" | tr -s ' \t' '\n' | sed '/^$/d')
+    zig "${flags[@]}" "-femit-bin=$work/$1.c" zig/host.zig
+}
+translate zig-as-c
+translate zig-as-c-arm64
+{
+    echo '#if defined(__aarch64__)'
+    cat "$work/zig-as-c-arm64.c"
+    echo '#elif defined(__x86_64__)'
+    cat "$work/zig-as-c.c"
+    echo '#else'
+    echo '#error unsupported Virtax host architecture'
+    echo '#endif'
+} >"$out"

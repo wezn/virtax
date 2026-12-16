@@ -113,19 +113,20 @@ fi
     [ "$("$repository/release/package-digest" "$source")" = "$package" ] ||
     { echo "the package changed while the gate ran: the run counts for nothing" >&2; exit 1; }
 
-logs=$cache/gate-logs/$package-$release
+arch=$(uname -m)
+logs=$cache/gate-logs/$package-$arch-$release
 mkdir -p "$logs"
 cp "$scratch/hooks.out" "$logs/hooks.out"
 cp "$scratch/shipped.out" "$logs/shipped.out"
-line=$(printf 'package=%s source=%s kernel=%s compiler=%s commit=%s%s hooks=%s shipped=%s left-out=%s hooks-log=%s shipped-log=%s' \
+line=$(printf 'package=%s source=%s kernel=%s compiler=%s commit=%s%s hooks=%s shipped=%s left-out=%s hooks-log=%s shipped-log=%s arch=%s' \
     "$package" "$source" "$release" "$(tr ' ' _ <<<"$compiler")" "$commit" "$([ -z "$(git -C "$repository" status --porcelain -- "${parts[@]}")" ] || echo +changes)" \
     "$hooks_ran" "$shipped_ran" "$shipped_out" \
-    "$(sha256sum <"$logs/hooks.out" | cut -d' ' -f1)" "$(sha256sum <"$logs/shipped.out" | cut -d' ' -f1)")
+    "$(sha256sum <"$logs/hooks.out" | cut -d' ' -f1)" "$(sha256sum <"$logs/shipped.out" | cut -d' ' -f1)" "$arch")
 {
     grep -e '^#' "$passes" 2>/dev/null || true
     {
-        grep -v -e '^#' "$passes" 2>/dev/null | awk -v package="package=$package" -v kernel="kernel=$release" \
-            '$1 == package && $3 != kernel' || true
+        grep -v -e '^#' "$passes" 2>/dev/null | awk -v package="package=$package" -v kernel="kernel=$release" -v arch="arch=$arch" \
+            '$1 == package && ($3 != kernel || $NF != arch)' || true
         printf '%s\n' "$line"
     } | LC_ALL=C sort
 } >"$passes.part"
