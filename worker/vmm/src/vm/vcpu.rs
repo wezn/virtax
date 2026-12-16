@@ -310,11 +310,14 @@ fn settle(vcpu: &mut VcpuFd) {
 
 fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSender<Ending>) {
     #[cfg(target_arch = "aarch64")]
-    if let Err(error) = super::arch::affinity::bind(&lock(&cell)) {
-        let _ = endings.send(Ending::Crash(format!(
-            "cannot place ARM vCPU {id}: {error:#}"
-        )));
-        return;
+    {
+        let placement = super::arch::affinity::bind(&lock(&cell));
+        if let Err(error) = placement {
+            let _ = endings.send(Ending::Crash(format!(
+                "cannot place ARM vCPU {id}: {error:#}"
+            )));
+            return;
+        }
     }
     RUN.with(|run| run.set(lock(&cell).get_kvm_run()));
     let ending = loop {

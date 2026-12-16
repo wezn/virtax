@@ -209,7 +209,7 @@ impl Try {
             .expect("the generation page is in RAM");
         let mut id = [0; 16];
         file.read_exact_at(&mut id, region.offset + (GENERATION - region.at))
-            .unwrap();
+            .expect("the generation ID is readable");
         assert_ne!(id, [0; 16]);
         id
     }
