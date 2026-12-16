@@ -66,6 +66,7 @@ impl TryFrom<&NetSettings> for Wanted {
 pub struct Known {
     interfaces: BTreeMap<String, u32>,
     set: BTreeMap<String, Wanted>,
+    managed_resolver: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,25 +219,40 @@ impl Known {
         Ok(())
     }
 
-    pub fn name_servers(&self, root: &Path) -> io::Result<()> {
+    pub fn name_servers(&mut self, root: &Path) -> io::Result<()> {
         let mut servers: Vec<&str> = Vec::new();
         for server in self.set.values().flat_map(|net| net.servers.iter()) {
             if !servers.contains(&server.as_str()) {
                 servers.push(server);
             }
         }
+        let etc = root.join("etc");
+        let path = etc.join("resolv.conf");
         if servers.is_empty() {
-            return Ok(());
+            // A live clone can move to a network with no DNS. Clear only
+            // the file this agent installed, preserving any guest edits.
+            let Some(previous) = self.managed_resolver.as_ref() else {
+                return Ok(());
+            };
+            if !path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == previous.len() as u64)
+                || std::fs::read(&path)? != *previous
+            {
+                self.managed_resolver = None;
+                return Ok(());
+            }
         }
         let mut text = Vec::new();
         for server in servers {
             writeln!(text, "nameserver {server}")?;
         }
-        let etc = root.join("etc");
         std::fs::create_dir_all(&etc)?;
         let staged = etc.join(".resolv.conf.virtax");
-        std::fs::write(&staged, text)?;
-        std::fs::rename(staged, etc.join("resolv.conf"))
+        std::fs::write(&staged, &text)?;
+        std::fs::rename(staged, path)?;
+        self.managed_resolver = (!text.is_empty()).then_some(text);
+        Ok(())
     }
 }
 
@@ -353,6 +369,30 @@ mod tests {
         known.name_servers(root.path()).unwrap();
         let written = std::fs::read_to_string(root.path().join("etc/resolv.conf")).unwrap();
         assert_eq!(written, "nameserver 1.1.1.1\nnameserver 9.9.9.9\n");
+    }
+
+    #[test]
+    fn losing_dns_after_a_clone_clears_only_an_unmodified_resolver() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("etc/resolv.conf");
+        let mut known = Known::default();
+        let net = wanted("a", "10.64.0.2");
+        known.set.insert("a".into(), net.clone());
+        known.name_servers(root.path()).unwrap();
+        assert!(!std::fs::read(&path).unwrap().is_empty());
+        known.set.clear();
+        known.name_servers(root.path()).unwrap();
+        assert!(std::fs::read(&path).unwrap().is_empty());
+
+        known.set.insert("a".into(), net);
+        known.name_servers(root.path()).unwrap();
+        std::fs::write(&path, "nameserver 8.8.8.8\n").unwrap();
+        known.set.clear();
+        known.name_servers(root.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "nameserver 8.8.8.8\n"
+        );
     }
 
     fn settings(address: &str) -> NetSettings {
