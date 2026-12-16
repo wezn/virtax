@@ -27,7 +27,7 @@ cd "$(dirname "$0")/../../.."
 
 own=$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' guest/crates)
 
-crates=$(cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-gnu | python3 -c '
+crates=$(cargo metadata --format-version 1 --locked --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" | python3 -c '
 import json, os, re, sys
 meta = json.load(sys.stdin)
 root = meta["workspace_root"]

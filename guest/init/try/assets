@@ -40,7 +40,13 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
     docker build --quiet --tag "$image" - <"$recipe" >&2
 fi
 
-docker run --rm --user "$(id -u):$(id -g)" --network host \
+# With rootless Docker the caller owns bind-mounted files as uid 0 in the
+# container. Using the host uid there would write as an unrelated subuid.
+user=$(id -u):$(id -g)
+if docker info --format '{{range .SecurityOptions}}{{println .}}{{end}}' | grep -qx name=rootless; then
+    user=0:0
+fi
+docker run --rm --user "$user" --network host \
     --volume "$repo:/src:ro" \
     --volume "$toolchain:/toolchain:ro" \
     --volume "$cargo_home/registry:/cargo/registry" \
