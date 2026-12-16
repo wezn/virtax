@@ -100,6 +100,11 @@ fn tree(
     f.property_string("clock-output-names", "clk24mhz")?;
     f.end_node(clock)?;
     if firmware {
+        let fw = f.begin_node(&format!("fw-cfg@{:x}", super::fw_cfg::BASE))?;
+        f.property_string("compatible", "qemu,fw-cfg-mmio")?;
+        f.property_array_u64("reg", &[super::fw_cfg::BASE, super::fw_cfg::SIZE])?;
+        f.property_null("dma-coherent")?;
+        f.end_node(fw)?;
         let flash = f.begin_node("flash@0")?;
         f.property_string("compatible", "cfi-flash")?;
         f.property_array_u64("reg", &[0, 0x4000000, 0x4000000, 0x4000000])?;

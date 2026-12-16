@@ -1,6 +1,7 @@
 //! State for a local ARM64 point. KVM stores the ITS tables and pending
 //! LPIs in guest RAM, so callers must copy RAM *after* saving the chips.
 use super::flash::{self, Flash};
+use super::fw_cfg::{self, FwCfg};
 use super::{DIST, ITS, REDIST, boot::mpidr};
 use crate::proto::saved;
 use crate::vm::bus::{Bus, lock};
@@ -100,6 +101,7 @@ pub fn shown_saved<'a>(
 
 pub struct Host {
     _flash: Option<crate::vm::memory::Shown>,
+    config: Option<Arc<Mutex<FwCfg>>>,
     variables: Option<Arc<Mutex<Flash>>>,
     gic: DeviceFd,
     its: DeviceFd,
@@ -166,7 +168,13 @@ fn restored_level(group: u32, attr: u64, value: u64) -> u64 {
 }
 
 impl Host {
-    pub fn new(vm: &VmFd, cpus: u8, boot: &crate::fitting::Boot) -> anyhow::Result<Self> {
+    pub fn new(
+        vm: &VmFd,
+        cpus: u8,
+        boot: &crate::fitting::Boot,
+        machine: &str,
+        online: u8,
+    ) -> anyhow::Result<Self> {
         let flash = if let crate::fitting::Boot::Firmware { firmware } = boot {
             let file = std::fs::File::open(firmware.as_path())
                 .with_context(|| format!("opening ARM firmware {firmware}"))?;
@@ -197,6 +205,9 @@ impl Host {
         put(&its, ADDR, KVM_VGIC_ITS_ADDR_TYPE.into(), ITS)?;
         control(&its, INIT)?;
         Ok(Self {
+            config: flash
+                .as_ref()
+                .map(|_| Arc::new(Mutex::new(FwCfg::new(machine, online, cpus)))),
             variables: flash
                 .as_ref()
                 .map(|_| Arc::new(Mutex::new(Flash::default()))),
@@ -251,7 +262,10 @@ impl Host {
         regs
     }
 
-    pub fn register_flash(&self, bus: &mut Bus) {
+    pub fn register_firmware(&self, bus: &mut Bus) {
+        if let Some(config) = &self.config {
+            bus.insert(fw_cfg::BASE, fw_cfg::SIZE, config.clone());
+        }
         if let Some(variables) = &self.variables {
             bus.insert(flash::BASE, flash::SIZE, variables.clone());
         }
@@ -261,6 +275,7 @@ impl Host {
         control(&self.its, KVM_DEV_ARM_ITS_SAVE_TABLES)?;
         control(&self.gic, KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES)?;
         let mut chips = saved::Chips {
+            arm_fw_cfg: self.config.as_ref().map(|cfg| lock(cfg).cursor),
             arm_flash: self.variables.as_ref().map(|flash| lock(flash).0.clone()),
             ..Default::default()
         };
@@ -273,6 +288,13 @@ impl Host {
         Ok(chips)
     }
     pub fn restore_chips(&self, chips: &saved::Chips) -> anyhow::Result<()> {
+        if let Some(cursor) = chips.arm_fw_cfg {
+            let config = self
+                .config
+                .as_ref()
+                .context("saved firmware configuration requires UEFI")?;
+            lock(config).restore(cursor)?;
+        }
         match (&self.variables, &chips.arm_flash) {
             (Some(flash), Some(state)) => lock(flash).restore(state)?,
             (None, None) => {}

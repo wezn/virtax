@@ -1,12 +1,15 @@
 use sha2::{Digest, Sha256};
+#[cfg(target_arch = "x86_64")]
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
+#[cfg(target_arch = "x86_64")]
 use super::layout;
 
 const MAKER: &str = "virtax";
 const PRODUCT: &str = "virtax machine";
 const FIRMWARE_VERSION: &str = "1";
 const FIRMWARE_DATE: &str = "12/01/2026";
+#[cfg(target_arch = "x86_64")]
 const TABLES: u64 = 0x20;
 const POWER_SWITCH: u8 = 6;
 const CHARACTERISTICS_UNSUPPORTED: u64 = 1 << 3;
@@ -107,6 +110,7 @@ pub fn entry(tables: u64, size: usize) -> [u8; 24] {
     out
 }
 
+#[cfg(target_arch = "x86_64")]
 pub fn write(memory: &GuestMemoryMmap, id: &str) -> anyhow::Result<()> {
     let tables = tables(id);
     let at = layout::SMBIOS + TABLES;

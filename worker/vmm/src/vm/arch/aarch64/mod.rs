@@ -1,8 +1,12 @@
 //! Direct Linux boot on the KVM ARM virtual platform. PCI devices are the
 //! regular Virtax transports. The interrupt controller uses an ITS for MSI-X.
+mod acpi;
 pub mod affinity;
 mod boot;
 mod flash;
+mod fw_cfg;
+#[path = "../smbios.rs"]
+mod smbios;
 mod state;
 pub use boot::boot;
 pub use state::{Host, Shown, restore_processor, save_processor, shown_here, shown_saved};
@@ -111,13 +115,11 @@ pub fn devices(
         );
     }
 }
-pub fn tell(vm: &VmFd, hotplug: &Hotplug, boot: &Boot) -> anyhow::Result<()> {
+pub fn tell(vm: &VmFd, hotplug: &Hotplug, _boot: &Boot) -> anyhow::Result<()> {
     let genid = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | (32 + GENID_SPI);
     vm.set_irq_line(genid, true)?;
     vm.set_irq_line(genid, false)?;
-    if matches!(boot, Boot::Kernel { .. }) {
-        hotplug.raise(Event::Generation)?;
-    }
+    hotplug.raise(Event::Generation)?;
     Ok(())
 }
 pub fn tell_module(vm: &VmFd) -> anyhow::Result<()> {

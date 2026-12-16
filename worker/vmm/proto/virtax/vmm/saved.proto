@@ -52,6 +52,12 @@ message Chips {
   repeated bytes irqchips = 2;
   repeated ArmInterrupt arm_interrupts = 3;
   ArmFlash arm_flash = 4;
+  ArmFwCfg arm_fw_cfg = 5;
+}
+
+message ArmFwCfg {
+  uint32 selector = 1;
+  uint32 offset = 2;
 }
 
 message ArmFlash {

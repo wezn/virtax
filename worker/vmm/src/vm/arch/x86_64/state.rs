@@ -282,6 +282,7 @@ pub fn save_chips(vm: &VmFd) -> anyhow::Result<saved::Chips> {
         irqchips,
         arm_interrupts: Vec::new(),
         arm_flash: None,
+        arm_fw_cfg: None,
     })
 }
 

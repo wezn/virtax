@@ -5,6 +5,7 @@ mod firmware;
 mod layout;
 mod legacy;
 mod shown;
+#[path = "../smbios.rs"]
 mod smbios;
 mod state;
 

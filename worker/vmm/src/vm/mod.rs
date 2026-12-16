@@ -553,7 +553,13 @@ impl Built {
                 .map(|id| vm.create_vcpu(u64::from(id)))
                 .collect::<Result<Vec<_>, _>>()?;
             arch::initialize(&vm, &vcpus)?;
-            let host = arch::Host::new(&vm, room.cpus, &fittings.boot)?;
+            let host = arch::Host::new(
+                &vm,
+                room.cpus,
+                &fittings.boot,
+                machine.id.as_str(),
+                shape.cpus()?,
+            )?;
             (vcpus, host)
         };
         #[cfg(target_arch = "aarch64")]
@@ -715,7 +721,7 @@ impl Built {
             &endings,
         );
         #[cfg(target_arch = "aarch64")]
-        host.register_flash(&mut mmio);
+        host.register_firmware(&mut mmio);
         arch::firmware_devices(&mut ports, &fittings.boot);
         mmio.insert(
             arch::HOTPLUG,

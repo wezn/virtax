@@ -252,6 +252,12 @@ async fn a_machine_boots_by_firmware_and_carries_on_from_its_state() {
         .await;
     println!("\nvirtax-try: {efi}");
     assert!(efi.contains(" efi virtax virtax machine virtax"), "{efi}");
+    let processors = console.run(&vm, "getconf _NPROCESSORS_ONLN", "cpus").await;
+    assert_eq!(
+        processors.split_whitespace().nth(2),
+        Some(cpus.to_string().as_str()),
+        "{processors}"
+    );
     let before = console
         .run(&vm, "cut -d' ' -f1 /proc/uptime", "uptime")
         .await;

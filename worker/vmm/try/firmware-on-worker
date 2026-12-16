@@ -2,10 +2,21 @@
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
-firmware_url=https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd
-firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
-image_url=https://cloud.debian.org/images/cloud/bookworm/20261117-2665/debian-12-genericcloud-amd64-20261117-2665.tar.xz
-image_sha256=8a10598199974c0000fb04b7b32a995acadb3cc6dd6eeb61fd42ae3bb9388761
+# With --local the TAP and the test live in a fresh network namespace.
+case $(uname -m) in
+    aarch64)
+        arch=arm64
+        console=ttyAMA0
+        image_sha256=a42d9bb320c33969c1fe10915149a4b4d72fa06df8e46b81b027077e168534aa
+        ;;
+    x86_64)
+        arch=amd64
+        console=ttyS0
+        image_sha256=8a10598199974c0000fb04b7b32a995acadb3cc6dd6eeb61fd42ae3bb9388761
+        ;;
+    *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+image_url=https://cloud.debian.org/images/cloud/bookworm/20261117-2665/debian-12-genericcloud-$arch-20261117-2665.tar.xz
 
 host=${1:-worker-0}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -22,7 +33,7 @@ fetch() {
 }
 
 mkdir -p "$cache"
-fetch "$firmware_url" "$firmware_sha256" "$cache/CLOUDHV.fd"
+"$repository/guest/firmware" "$cache/firmware.fd" >/dev/null
 fetch "$image_url" "$image_sha256" "$cache/image.tar.xz"
 
 seed=$(mktemp -d)
@@ -31,21 +42,48 @@ cat >"$seed/meta-data" <<'META'
 instance-id: virtax-inside-firmware
 local-hostname: virtax-inside
 META
-cat >"$seed/user-data" <<'USER'
+cat >"$seed/user-data" <<USER
 #cloud-config
 password: virtax
 chpasswd: {expire: false}
 runcmd:
-  - "echo virtax-try: cloud-init ran > /dev/ttyS0"
+  - "echo virtax-try: cloud-init ran > /dev/$console"
 USER
-genisoimage -quiet -output "$seed/seed.iso" -volid cidata -joliet -rock "$seed/user-data" "$seed/meta-data"
+cat >"$seed/network-config" <<'NET'
+version: 2
+ethernets:
+  guest:
+    match:
+      driver: virtio_net
+    dhcp4: false
+    addresses: [10.255.77.2/24]
+NET
+iso=(genisoimage)
+command -v genisoimage >/dev/null || iso=(xorriso -as mkisofs)
+"${iso[@]}" -quiet -output "$seed/seed.iso" -volid cidata -joliet -rock "$seed/user-data" "$seed/meta-data" "$seed/network-config"
 
 cd "$repository"
 test=$(cargo test --release --package virtax-vmm --test firmware --no-run --message-format=json |
     grep -o '"executable":"[^"]*/firmware-[^"]*"' | cut -d'"' -f4)
 
+if [ "$host" = --local ]; then
+    tar -xSJf "$cache/image.tar.xz" -C "$seed" disk.raw
+    sudo unshare --net --mount --propagation private env \
+        VIRTAX_LOG="${VIRTAX_LOG:-info}" VIRTAX_TRY_FIRMWARE="$cache/firmware.fd" \
+        VIRTAX_TRY_DISK="$seed/disk.raw" VIRTAX_TRY_SEED="$seed/seed.iso" \
+        VIRTAX_TRY_TAP="$tap" VIRTAX_TRY_ADDRESS=10.255.77.2 VIRTAX_TRY_CARRIED_ADDRESS=10.255.77.3 \
+        VIRTAX_TRY_CPUS="${VIRTAX_TRY_CPUS:-2}" VIRTAX_TRY_MEMORY_MIB="${VIRTAX_TRY_MEMORY_MIB:-2048}" \
+        bash -ec '
+            mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys
+            ip link set lo up
+            ip tuntap add dev "$VIRTAX_TRY_TAP" mode tap multi_queue vnet_hdr
+            ip link set "$VIRTAX_TRY_TAP" up
+            exec "$1" --ignored --nocapture
+        ' _ "$test"
+    exit
+fi
 ssh "$host" "test ! -e $work && mkdir -p $work"
-scp -q "$test" "$cache/CLOUDHV.fd" "$cache/image.tar.xz" "$seed/seed.iso" "$host:$work/"
+scp -q "$test" "$cache/firmware.fd" "$cache/image.tar.xz" "$seed/seed.iso" "$host:$work/"
 ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
 set -euo pipefail
 cleanup() {
@@ -61,7 +99,7 @@ ip link set $tap up
 cd $work
 TMPDIR=$work \
 VIRTAX_LOG=\${VIRTAX_LOG:-info} \
-VIRTAX_TRY_FIRMWARE=$work/CLOUDHV.fd \
+VIRTAX_TRY_FIRMWARE=$work/firmware.fd \
 VIRTAX_TRY_DISK=$work/disk.raw \
 VIRTAX_TRY_SEED=$work/seed.iso \
 VIRTAX_TRY_TAP=$tap \
