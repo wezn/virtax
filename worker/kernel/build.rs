@@ -29,6 +29,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=zig-as-c-arm64");
     println!("cargo::rerun-if-env-changed={HEADERS}");
     println!("cargo::rerun-if-env-changed={TEST_HOOKS}");
+    println!("cargo::rerun-if-env-changed=CROSS_COMPILE");
+    println!("cargo::rerun-if-env-changed=ARCH");
     let hooks = match std::env::var_os(TEST_HOOKS) {
         None => false,
         Some(set) if set == "1" => true,
@@ -191,8 +193,12 @@ fn objdumps(headers: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
             .map(|value| value.trim_matches('"').to_owned())
     };
+    let objdump = format!(
+        "{}objdump",
+        std::env::var("CROSS_COMPILE").unwrap_or_default()
+    );
     if value("CONFIG_CC_IS_CLANG").as_deref() != Some("y") {
-        return Ok(vec!["objdump".to_owned()]);
+        return Ok(vec![objdump]);
     }
     let major = value("CONFIG_CLANG_VERSION")
         .and_then(|number| number.parse::<u32>().ok())
@@ -201,7 +207,7 @@ fn objdumps(headers: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     Ok(vec![
         format!("llvm-objdump-{major}"),
         "llvm-objdump".to_owned(),
-        "objdump".to_owned(),
+        objdump,
     ])
 }
 

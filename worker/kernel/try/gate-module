@@ -17,6 +17,7 @@
 # own build made from it.
 
 hooked_list=$repository/worker/kernel/tests/memory/hooked
+test_runner=()
 
 # Whether module $1 has the module's test hooks (parameters "for tests:").
 has_test_hooks() {
@@ -41,7 +42,7 @@ choose_module() {
     # test has would leave its test unchecked in both modes.
     if [ -z "${VIRTAX_TRY_TEST:-}" ]; then
         local every name stale=""
-        every=$("$test" --list --ignored | sed -n 's/: test$//p')
+        every=$("${test_runner[@]}" "$test" --list --ignored | sed -n 's/: test$//p')
         while read -r name; do
             case "$name" in '' | '#'*) continue ;; esac
             grep -qxF "$name" <<<"$every" || stale="$stale $name"
@@ -67,13 +68,13 @@ choose_module() {
             exit 1
         fi
         local expected=0 listed after
-        listed=$("$test" --list --ignored ${VIRTAX_TRY_FILTER:-} | sed -n 's/: test$//p')
+        listed=$("${test_runner[@]}" "$test" --list --ignored ${VIRTAX_TRY_FILTER:-} | sed -n 's/: test$//p')
         while read -r name; do
             case "$name" in '' | '#'*) continue ;; esac
             skips+=(--skip "$name")
             ! grep -qxF "$name" <<<"$listed" || expected=$((expected + 1))
         done <"$hooked_list"
-        after=$("$test" --list --ignored ${VIRTAX_TRY_FILTER:-} "${skips[@]}" | sed -n 's/: test$//p')
+        after=$("${test_runner[@]}" "$test" --list --ignored ${VIRTAX_TRY_FILTER:-} "${skips[@]}" | sed -n 's/: test$//p')
         local skipped=$(($(grep -c . <<<"$listed" || true) - $(grep -c . <<<"$after" || true)))
         if [ "$skipped" -ne "$expected" ]; then
             echo "skipping the tests in $hooked_list leaves out $skipped tests, not the $expected listed there" >&2
@@ -89,7 +90,7 @@ choose_module() {
 hooked_as_listed() {
     [ "$mode" = hooks ] && [ -z "${VIRTAX_TRY_TEST:-}" ] || return 0
     local listed said wanted
-    listed=$("$test" --list --ignored ${VIRTAX_TRY_FILTER:-} | sed -n 's/: test$//p')
+    listed=$("${test_runner[@]}" "$test" --list --ignored ${VIRTAX_TRY_FILTER:-} | sed -n 's/: test$//p')
     wanted=$(grep -xF -f <(grep -v -e '^$' -e '^#' "$hooked_list") <<<"$listed" | LC_ALL=C sort -u || true)
     said=$(sed -n 's/.*virtax-try: this test needs the module.s test hooks: \([^ ]*\).*/\1/p' "$1" | tr -d '\r' | LC_ALL=C sort -u)
     if [ "$said" != "$wanted" ]; then

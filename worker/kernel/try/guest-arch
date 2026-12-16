@@ -1,0 +1,12 @@
+#!/bin/bash
+# The pass belongs to the kernel that actually ran the module.
+set -euo pipefail
+config=${1:?usage: guest-arch KERNEL-TREE}/linux/include/config/auto.conf
+if grep -qx 'CONFIG_ARM64=y' "$config"; then
+    echo aarch64
+elif grep -qx 'CONFIG_X86_64=y' "$config"; then
+    echo x86_64
+else
+    echo "Expected an arm64 or x86-64 kernel in $config" >&2
+    exit 1
+fi
