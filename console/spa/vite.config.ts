@@ -5,7 +5,15 @@ import { defineConfig } from "vite";
 
 const console = "http://localhost:7480";
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
+  build:
+    mode === "arm64"
+      ? {
+          outDir: "dist/arm64",
+          assetsInlineLimit: 0,
+          rollupOptions: { input: fileURLToPath(new URL("./local.html", import.meta.url)) },
+        }
+      : {},
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
@@ -16,4 +24,4 @@ export default defineConfig({
       "/live": { target: console, ws: true },
     },
   },
-});
+}));
