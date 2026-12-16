@@ -56,6 +56,13 @@ fn build(programs: &Programs, out: &Path) -> Result<(), Box<dyn std::error::Erro
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
         "CARGO_TARGET_DIR",
+        // The BPF crates need their own release profile. Splitting a program
+        // into host-sized codegen units can leave calls with stack arguments
+        // that the kernel's BPF calling convention does not support.
+        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+        "CARGO_PROFILE_RELEASE_LTO",
+        "CARGO_PROFILE_RELEASE_OPT_LEVEL",
+        "CARGO_PROFILE_RELEASE_PANIC",
     ] {
         cargo.env_remove(inherited);
     }

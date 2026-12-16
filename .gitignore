@@ -5,3 +5,4 @@ node_modules/
 /sdk/typescript/proto
 dist/
 .virtax-state/
+.ruff_cache/

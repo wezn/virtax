@@ -2,11 +2,11 @@
 # module's suite on, all of one package, written by the run that passed and committed with the change it gates:
 # package=<release/package-digest: the source with the dkms.conf and the scripts the package runs as root>
 #   source=<sha256 of the package's source> kernel=<release> compiler=<the kernel's compiler, spaces as _>
-#   commit=<gate's commit>[+changes] hooks=<ran> shipped=<ran> left-out=<n> hooks-log=<sha256> shipped-log=<sha256>
+#   commit=<gate's commit>[+changes] hooks=<ran> shipped=<ran> left-out=<n> hooks-log=<sha256> shipped-log=<sha256> arch=<uname -m>
 # hooks= counts the tests that passed on a build of that source with the module's test hooks; shipped= those that
 # passed on the module the package's own build made from that very source, as DKMS builds it on a host, with the
 # left-out= tests that need the hooks skipped by name. release/build publishes the package only when its digest has a
 # line here. Nothing but review keeps this file honest: a reviewer checks that commit= is the change's own base and
-# asks for the two logs (target/virtax-try/gate-logs/<package>-<kernel>/), whose sha256 must be hooks-log= and
+# asks for the two logs (target/virtax-try/gate-logs/<package>-<arch>-<kernel>/), whose sha256 must be hooks-log= and
 # shipped-log=.
-package=a67a48accfa181551c96517728fffb67c851db1d87dc64a33e9c81e7ce3e72f0 source=5b7bd35a4814320595fe3b185d9e370b0499db61b681d5a56c6b6036241926d8 kernel=6.17.0-42-generic compiler=x86_64-linux-gnu-gcc-13_(Ubuntu_13.3.0-6ubuntu2~24.04.1)_13.3.0 commit=c8170aed33177cf37830d9f65d0d6d6fd1c8d92e hooks=92 shipped=84 left-out=8 hooks-log=429218294406d977d103e1bb3e070452215bb99911955777c7d029ef23a64d82 shipped-log=e9713a3aafd1edd9b92e085c5b50fd0fc9d2f7820a205f4b344e274b85c9aeb4
+package=6b86e3570c7be5c78065bec241f2a0309f600678a942d915a71128877aea0f16 source=9027310c3beb1f6107036b49c5f638343cbdd3b80a2bc0ab06995b31e67ea6ba kernel=6.17.0-42-generic compiler=aarch64-linux-gnu-gcc-13_(Ubuntu_13.3.0-6ubuntu2~24.04.1)_13.3.0 commit=fb6d415d30bcef113c100a230fe8b1d325eb50c3 hooks=92 shipped=84 left-out=8 hooks-log=411a70161854df3206daf41d7adf75a2a5ed00661a49abdb83d691045ac7a32b shipped-log=52594e37d1abdd5eb7b220947032509e9b7f83f3103acd84815794b5bb6f02e8 arch=aarch64

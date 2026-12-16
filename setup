@@ -3,16 +3,38 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 zig_version=0.17.1
-zig_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 llvm_major=22
 bpf_linker_version=0.13.0
-bpf_linker_sha256=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
 bun_version=1.4.4
-bun_sha256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
 node_version=24.22.2
-node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
 pebble_version=2.10.3
-pebble_sha256=7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2
+
+arch=$(uname -m)
+case "$arch" in
+x86_64)
+    bun_arch=x64
+    node_arch=x64
+    go_arch=amd64
+    qemu=qemu-system-x86
+    zig_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+    bpf_linker_sha256=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+    bun_sha256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
+    node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
+    pebble_sha256=7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2
+    ;;
+aarch64)
+    bun_arch=aarch64
+    node_arch=arm64
+    go_arch=arm64
+    qemu=qemu-system-arm
+    zig_sha256=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+    bpf_linker_sha256=248e25f5c6a7242b054bd8f705470abb7a5a79b2b7c07df347c5d7049b783452
+    bun_sha256=baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e
+    node_sha256=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
+    pebble_sha256=1dc8fa9b1dd68529eb62fe685d3a40d5929cea8a17fefbff0940aed0901a1a47
+    ;;
+*) echo "setup: unsupported architecture $arch" >&2; exit 1 ;;
+esac
 
 as_root() {
     if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
@@ -70,8 +92,7 @@ say "packages from Ubuntu"
 as_root apt-get update -qq
 as_root apt-get install -y -qq --no-install-recommends \
     bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex git gnupg golang-go libelf-dev libssl-dev \
-    linux-headers-generic qemu-system-x86 rpm unzip xz-utils zstd \
-    build-essential ca-certificates curl e2fsprogs git gnupg golang-go linux-headers-generic nftables qemu-system-x86 unzip xz-utils zstd \
+    linux-headers-generic nftables "$qemu" rpm unzip xz-utils zstd \
     >/dev/null
 
 say "clang, lld and llvm $llvm_major from apt.llvm.org"
@@ -90,7 +111,7 @@ as_root apt-get install -y -qq --no-install-recommends "clang-$llvm_major" "lld-
 
 say "zig $zig_version"
 if [ "$(zig version 2>/dev/null || true)" != "$zig_version" ]; then
-    archive=zig-x86_64-linux-$zig_version
+    archive=zig-$arch-linux-$zig_version
     verified_download "https://ziglang.org/download/$zig_version/$archive.tar.xz" "$scratch/zig.tar.xz" "$zig_sha256"
     as_root rm -rf "/usr/local/lib/$archive"
     as_root tar -xJf "$scratch/zig.tar.xz" -C /usr/local/lib
@@ -104,14 +125,14 @@ fi
 
 say "bun $bun_version"
 if [ "$(bun --version 2>/dev/null || true)" != "$bun_version" ]; then
-    verified_download "https://github.com/oven-sh/bun/releases/download/bun-v$bun_version/bun-linux-x64.zip" "$scratch/bun.zip" "$bun_sha256"
+    verified_download "https://github.com/oven-sh/bun/releases/download/bun-v$bun_version/bun-linux-$bun_arch.zip" "$scratch/bun.zip" "$bun_sha256"
     unzip -q -o "$scratch/bun.zip" -d "$scratch"
-    as_root install -m 755 "$scratch/bun-linux-x64/bun" /usr/local/bin/bun
+    as_root install -m 755 "$scratch/bun-linux-$bun_arch/bun" /usr/local/bin/bun
 fi
 
 say "node $node_version"
 if [ "$(node --version 2>/dev/null || true)" != "v$node_version" ]; then
-    archive=node-v$node_version-linux-x64
+    archive=node-v$node_version-linux-$node_arch
     verified_download "https://nodejs.org/dist/v$node_version/$archive.tar.xz" "$scratch/node.tar.xz" "$node_sha256"
     as_root rm -rf "/usr/local/lib/$archive"
     as_root tar -xJf "$scratch/node.tar.xz" -C /usr/local/lib
@@ -129,7 +150,7 @@ rustup toolchain install "$(channel_of worker/ebpf/rust-toolchain.toml)" --profi
 say "bpf-linker $bpf_linker_version"
 if [ "$(bpf-linker --version 2>/dev/null || true)" != "bpf-linker $bpf_linker_version" ]; then
     verified_download \
-        "https://github.com/aya-rs/bpf-linker/releases/download/v$bpf_linker_version/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
+        "https://github.com/aya-rs/bpf-linker/releases/download/v$bpf_linker_version/bpf-linker-$arch-unknown-linux-musl.tar.zst" \
         "$scratch/bpf-linker.tar.zst" "$bpf_linker_sha256"
     tar --zstd -xf "$scratch/bpf-linker.tar.zst" -C "$scratch"
     install -m 755 "$scratch/bpf-linker" "$HOME/.cargo/bin/bpf-linker"
@@ -138,10 +159,10 @@ fi
 say "pebble $pebble_version"
 if ! pebble -version 2>/dev/null | grep -qF "$pebble_version"; then
     verified_download \
-        "https://github.com/letsencrypt/pebble/releases/download/v$pebble_version/pebble-linux-amd64.tar.gz" \
+        "https://github.com/letsencrypt/pebble/releases/download/v$pebble_version/pebble-linux-$go_arch.tar.gz" \
         "$scratch/pebble.tar.gz" "$pebble_sha256"
     tar -xzf "$scratch/pebble.tar.gz" -C "$scratch"
-    as_root install -m 755 "$scratch/pebble-linux-amd64/linux/amd64/pebble" /usr/local/bin/pebble
+    as_root install -m 755 "$scratch/pebble-linux-$go_arch/linux/$go_arch/pebble" /usr/local/bin/pebble
 fi
 
 [ "$go_modules" = no ] || go_modules
