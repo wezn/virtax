@@ -2,7 +2,7 @@
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
-tree=${1:?usage: together-in-vm DIRECTORY-FROM-HEADERS [boot|frozen]}
+tree=${1:?usage: together-in-vm KERNEL-TREE [boot|frozen]}
 tree=$(cd "$tree" && pwd)
 which=${2:-boot}
 case "$which" in
@@ -13,36 +13,55 @@ here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 linux=$tree/linux
-kvm="$linux/virt/lib/irqbypass.ko $linux/drivers/crypto/ccp/ccp.ko $linux/arch/x86/kvm/kvm.ko $linux/arch/x86/kvm/kvm-amd.ko"
-for module in $kvm; do
+kvm=()
+case $(uname -m) in
+    aarch64)
+        # A stock arm64 kernel has KVM built in. Provide EL2 even on
+        # systems whose hardware cannot run nested guests.
+        qemu=(qemu-system-aarch64 -machine virt,gic-version=3,virtualization=on
+              -accel tcg,thread=multi -cpu max -nodefaults -display none -serial stdio)
+        console=ttyAMA0
+        ;;
+    x86_64)
+        kvm=("$linux/virt/lib/irqbypass.ko" "$linux/drivers/crypto/ccp/ccp.ko"
+             "$linux/arch/x86/kvm/kvm.ko" "$linux/arch/x86/kvm/kvm-amd.ko")
+        qemu=(qemu-system-x86_64 -enable-kvm -cpu host -nographic)
+        [ -w /dev/kvm ] || qemu=(sudo "${qemu[@]}")
+        console=ttyS0
+        ;;
+    *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+for module in "${kvm[@]}"; do
     test -f "$module" || { echo "$module is not built in $linux" >&2; exit 1; }
 done
 
 "$here/guest" "$cache" >/dev/null
 cd "$repository"
-export VIRTAX_KERNEL_HEADERS=$linux
+target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import sys,json;print(json.load(sys.stdin)["target_directory"])')
+vmm=$target/release/virtax-vmm
 cargo build --release --package virtax-vmm
 test=$(cargo test --release --package virtax-vmm --test "$which" --no-run --message-format=json |
     grep -o "\"executable\":\"[^\"]*/$which-[^\"]*\"" | cut -d'"' -f4)
-cargo build --package virtax-host-module
 release=$(cat "$linux/include/config/kernel.release")
-host_module=""
-for built in $(ls -t target/*/build/virtax-host-module/*/out/module/virtax_host.ko); do
-    if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
-        host_module=$built
-        break
-    fi
-done
-test -n "$host_module" || { echo "no host module was built for $release" >&2; exit 1; }
+host_module=${VIRTAX_TRY_MODULE:-}
+if [ -z "$host_module" ]; then
+    # Take the output of this build, never a stale module for the same kernel.
+    out=$(VIRTAX_KERNEL_HEADERS=$linux cargo build --package virtax-host-module --message-format=json |
+        sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p')
+    host_module=$out/module/virtax_host.ko
+fi
+test -f "$host_module" && [ "$(modinfo -F vermagic "$host_module" | cut -d' ' -f1)" = "$release" ] ||
+    { echo "no host module built for $release at $host_module" >&2; exit 1; }
 
 initramfs=$(mktemp -d)
 trap 'rm -rf "$initramfs"' EXIT
 tar -xzf "$cache/alpine.tar.gz" -C "$initramfs"
 mkdir -p "$initramfs/try"
-cp $kvm "$host_module" "$initramfs/try/"
-cp target/release/virtax-vmm "$test" "$cache/vmlinuz" "$cache/root.ext4" "$initramfs/try/"
+cp "$host_module" "$initramfs/try/virtax_host.ko"
+if [ "${#kvm[@]}" -gt 0 ]; then cp "${kvm[@]}" "$initramfs/try/"; fi
+cp "$vmm" "$test" "$cache/vmlinuz" "$cache/root.ext4" "$initramfs/try/"
 mv "$initramfs/try/$(basename "$test")" "$initramfs/try/test"
-for binary in target/release/virtax-vmm "$test"; do
+for binary in "$vmm" "$test"; do
     for library in $(ldd "$binary" | grep -o '/[^ ]*'); do
         mkdir -p "$initramfs$(dirname "$library")"
         cp -L "$library" "$initramfs$library"
@@ -54,8 +73,14 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 mount -t debugfs debug /sys/kernel/debug 2>/dev/null
+mount -t tmpfs tmp /tmp
+ip link set lo up
 echo "virtax-try: running $(uname -r)"
-for module in irqbypass ccp kvm kvm-amd virtax_host; do insmod /try/$module.ko || echo "virtax-try: cannot load $module"; done
+for module in irqbypass ccp kvm kvm-amd; do
+    [ ! -e /try/$module.ko ] || insmod /try/$module.ko || poweroff -f
+done
+insmod /try/virtax_host.ko || poweroff -f
+[ -c /dev/kvm ] || { echo "virtax-try: missing /dev/kvm"; poweroff -f; }
 echo "virtax-try: loaded: $(grep -E '^(kvm_amd|virtax_host) ' /proc/modules | cut -d' ' -f1 | tr '\n' ' ')"
 cd /try
 VIRTAX_LOG=info VIRTAX_TRY_VMM=/try/virtax-vmm VIRTAX_TRY_KERNEL=/try/vmlinuz VIRTAX_TRY_ROOT=/try/root.ext4 \
@@ -68,10 +93,8 @@ INIT
 chmod 755 "$initramfs/init"
 (cd "$initramfs" && find . | cpio --quiet -o -H newc | gzip -1) >"$cache/together-initramfs.gz"
 
-as_root=""
-[ -w /dev/kvm ] || as_root=sudo
-$as_root qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 3072 -nographic -no-reboot \
+"${qemu[@]}" -smp 4 -m 3072 -no-reboot \
     -kernel "$tree/vmlinuz" -initrd "$cache/together-initramfs.gz" \
-    -append "console=ttyS0 rdinit=/init panic=-1 quiet" | tee "$cache/together-vm.log"
+    -append "console=$console rdinit=/init panic=-1 quiet" | tee "$cache/together-vm.log"
 grep -q "virtax-try: the test passed" "$cache/together-vm.log"
 grep -q "virtax-try: unloaded" "$cache/together-vm.log"
