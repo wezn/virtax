@@ -38,6 +38,8 @@ pub struct Route {
 enum Reaching {
     Following(Following),
     Outside(OutsideApi, Channel),
+    #[cfg(unix)]
+    Local(Channel),
 }
 
 #[derive(Clone)]
@@ -105,6 +107,20 @@ impl Route {
         Self::over(Reaching::Outside(api, channel), words)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn local(channel: Channel) -> Self {
+        let message = String::from("the local worker did not answer");
+        Self::over(
+            Reaching::Local(channel),
+            Words {
+                unanswered: message.clone(),
+                broken: message.clone(),
+                untrusted: message.clone(),
+                misnamed: message,
+            },
+        )
+    }
+
     fn over(reaching: Reaching, words: Words) -> Self {
         Self {
             reaching,
@@ -121,6 +137,8 @@ impl Route {
         match &self.reaching {
             Reaching::Following(following) => &following.shared.known,
             Reaching::Outside(..) => &[],
+            #[cfg(unix)]
+            Reaching::Local(_) => &[],
         }
     }
 
@@ -128,6 +146,8 @@ impl Route {
         match &self.reaching {
             Reaching::Following(following) => following.leading(),
             Reaching::Outside(..) => None,
+            #[cfg(unix)]
+            Reaching::Local(_) => None,
         }
     }
 }
@@ -188,6 +208,8 @@ impl Reaching {
     async fn once(&self, request: Request<Body>) -> Result<Response<Body>, StdError> {
         let mut channel = match self {
             Self::Outside(_, channel) => channel.clone(),
+            #[cfg(unix)]
+            Self::Local(channel) => channel.clone(),
             Self::Following(following) => following
                 .shared
                 .way
@@ -210,6 +232,8 @@ impl fmt::Debug for Route {
                 .field("known", &following.shared.known)
                 .field("leading", &following.leading())
                 .finish(),
+            #[cfg(unix)]
+            Reaching::Local(_) => f.debug_struct("Route").field("local", &true).finish(),
             Reaching::Outside(api, _) => f.debug_struct("Route").field("outside", api).finish(),
         }
     }

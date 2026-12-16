@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Operate a local ARM64 worker without touching vx's cluster configuration."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parents[1]
+VX = HOME / "bin/vx"
+GPU_TEST = """wget -qO- --post-data='{"a":[[1,2],[3,4]],"b":[[5,6],[7,8]]}' "http://$VIRTAX_GATEWAY:7413/v1/matmul" """
+
+
+def run(*args):
+    os.environ["VIRTAX_LOCAL_SOCKET"] = str(HOME / "control.sock")
+    os.execv(VX, [str(VX), *args])
+
+
+def api(path, body=None):
+    url = (HOME / "url").read_text()
+    token = (HOME / "token").read_text().strip()
+    req = urllib.request.Request(
+        f"{url}/api/v1/{path}",
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=180) as answer:
+            return json.load(answer)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode()
+        try:
+            raw = json.loads(raw)["error"]
+        except (ValueError, KeyError):
+            pass
+        raise SystemExit(raw) from None
+
+
+def stop_guests():
+    # Used by systemd before normal service stops. Request guest sync and
+    # unmount through the worker, with no automatic force-stop fallback.
+    failed = []
+    for m in api("inventory")["machines"]:
+        if m["phase"] in ("running", "paused"):
+            try:
+                api(f"machines/{m['name']}/stop", {})
+            except (OSError, SystemExit) as e:
+                failed.append(f"{m['name']} ({e})")
+    if failed:
+        raise SystemExit("Could not shut down " + ", ".join(failed))
+
+
+def main(args):
+    if not args or args[0] in ("-h", "--help", "help"):
+        print("""Usage: vx-local COMMAND [OPTIONS]
+
+  open                            Open the dashboard on this host
+  link                            Print the private dashboard link
+  status                          List machines
+  shell MACHINE                   Open an interactive /bin/sh
+  exec MACHINE -- COMMAND ...     Run a guest command
+  gpu MACHINE                     Verify the optional CUDA bridge
+  clone SNAPSHOT NAME [--network NETWORK]
+  network create --name NAME [--internet] [--gpu]
+                                  Opt into outbound IPv4 or CUDA on a new network
+  inventory                       Print JSON from the local worker
+
+Native vx commands use the private Unix socket. Run each with --help for options.
+  machine list|get|create|start|stop|pause|resume|capture|exec|logs|tunnel|fs|console|remove
+  disk list|get|create|from-image|copy|wait|remove
+  point list|get|wait|remove
+  network list|get|create|remove
+
+Use systemctl --user start virtax-local to start the local worker.""")
+        return
+    command, rest = args[0], args[1:]
+    if command == "open":
+        if not (HOME / "open.html").is_file():
+            raise SystemExit("Start the worker first")
+        if not shutil.which("xdg-open") or not (
+            os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+        ):
+            raise SystemExit("No desktop detected. Use vx-local link for the private link.")
+        subprocess.run(["xdg-open", str(HOME / "open.html")], check=True)
+    elif command == "link":
+        print((HOME / "url").read_text() + "/#" + (HOME / "token").read_text().strip())
+    elif command == "status":
+        run("machine", "list", *rest)
+    elif command in ("shell", "gpu"):
+        parser = argparse.ArgumentParser(prog=f"vx-local {command}")
+        parser.add_argument("machine")
+        vm = parser.parse_args(rest).machine
+        if command == "shell":
+            run("machine", "exec", vm, "--", "/bin/sh", "-i")
+        run("machine", "exec", "--no-terminal", vm, "--", "/bin/sh", "-c", GPU_TEST)
+    elif command == "exec":
+        run("machine", "exec", *rest)
+    elif command == "clone":
+        parser = argparse.ArgumentParser(prog="vx-local clone")
+        parser.add_argument("snapshot")
+        parser.add_argument("name")
+        parser.add_argument("--network")
+        options = parser.parse_args(rest)
+        import re
+
+        if not re.fullmatch("[a-z][a-z0-9-]{0,31}", options.snapshot):
+            parser.error("invalid snapshot name")
+        print(
+            api(f"points/{options.snapshot}/clone", {"name": options.name, "network": options.network})[
+                "name"
+            ]
+        )
+    elif (
+        command == "network"
+        and rest[:1] == ["create"]
+        and any(flag in rest for flag in ("--internet", "--gpu", "--help", "-h"))
+    ):
+        parser = argparse.ArgumentParser(prog="vx-local network create")
+        parser.add_argument("--name", required=True)
+        parser.add_argument("--internet", action="store_true", help="allow outbound IPv4 and DNS")
+        parser.add_argument("--gpu", action="store_true", help="enable the cuBLAS gateway")
+        options = parser.parse_args(rest[1:])
+        print(api("networks", vars(options))["name"])
+    elif command == "inventory":
+        print(json.dumps(api("inventory"), indent=2))
+    elif command == "_stop-guests":
+        stop_guests()
+    elif next((a for a in args if a != "--json"), "") in (
+        "machine",
+        "disk",
+        "network",
+        "point",
+        "version",
+    ):
+        run(*args)
+    else:
+        raise SystemExit("Unknown local command. Run vx-local --help.")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except OSError as error:
+        raise SystemExit(str(error)) from None

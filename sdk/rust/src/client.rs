@@ -112,6 +112,17 @@ pub struct Client {
 }
 
 impl Client {
+    /// Connects directly to a local worker without consulting cluster credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the absolute Unix socket path cannot be reached.
+    #[cfg(unix)]
+    pub async fn local(socket: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        let services = virtax_client::reach_local(socket.as_ref()).await?;
+        Ok(Self { services })
+    }
+
     /// Connects to the control API.
     ///
     /// `api` is the cluster's own API name or one of its control nodes' addresses, such as `api.virtax.example`

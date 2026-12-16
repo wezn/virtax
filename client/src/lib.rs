@@ -201,3 +201,24 @@ async fn reach_outside_on(
 pub fn reach_addresses(known: Vec<SocketAddr>, proof: Option<Proof>) -> Services {
     follow(known, NO_NODE.to_owned(), proof)
 }
+
+/// Connect to a single-host worker's private Unix socket. Authentication is
+/// provided by the operator-only directory, with no cluster credentials.
+#[cfg(unix)]
+pub async fn reach_local(socket: &std::path::Path) -> io::Result<Services> {
+    let path = socket
+        .to_str()
+        .filter(|_| socket.is_absolute())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected an absolute local socket path",
+            )
+        })?;
+    let endpoint = Endpoint::from_shared(format!("unix://{path}")).map_err(io::Error::other)?;
+    let channel = route::wide(endpoint.connect_timeout(route::CONNECT_WITHIN))
+        .connect()
+        .await
+        .map_err(io::Error::other)?;
+    Ok(Services::over(Route::local(channel), Carry::new(None)))
+}

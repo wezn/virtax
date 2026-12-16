@@ -27,6 +27,18 @@ impl Cx {
         let client = match self.client.take() {
             Some(client) => client,
             None => {
+                #[cfg(unix)]
+                if let Some(path) =
+                    std::env::var_os("VIRTAX_LOCAL_SOCKET").filter(|s| !s.is_empty())
+                {
+                    let client = Client::local(&path).await.map_err(|error| {
+                        Failure::unavailable(format!(
+                            "cannot reach local worker at {} ({error})",
+                            std::path::Path::new(&path).display()
+                        ))
+                    })?;
+                    return Ok(self.client.insert(client));
+                }
                 let name = api::api()?;
                 let proof = api::proof(&name)?;
                 let client = reach(&name, Some(proof)).await?;
