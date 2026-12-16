@@ -1,0 +1,12 @@
+#!/bin/sh
+export PATH=/bin
+busybox mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+busybox mount -t proc proc /proc
+busybox hostname virtax-arm64
+busybox uname -a
+busybox grep MemTotal /proc/meminfo
+echo "READY boot=$(busybox cat /proc/sys/kernel/random/boot_id)"
+busybox --install -s /bin
+setsid cttyhack /bin/sh -i
+busybox poweroff -f

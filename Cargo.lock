@@ -5694,6 +5694,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-vmm-arm64"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "kvm-bindings",
+ "kvm-ioctls",
+ "prost",
+ "protox",
+ "tokio",
+ "tonic-prost-build",
+ "tracing",
+ "vm-memory",
+ "vm-superio",
+ "vmm-sys-util",
+]
+
+[[package]]
 name = "virtax-vmm-try-channel-guest"
 version = "0.0.0"
 dependencies = [

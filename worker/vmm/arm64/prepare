@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+mkdir "$root"/{bin,dev,proc,sys,tmp}
+chmod 1777 "$root/tmp"
+cp /usr/bin/busybox "$root/bin/"
+ln -s busybox "$root/bin/sh"
+cp "$here/init" "$root/init"
+(cd "$root"; find . -print0 | cpio --null -o -H newc -R 0:0) > initramfs.cpio
+end=$(printf '0x%x' "$((0x51000000 + $(stat -c %s initramfs.cpio)))")
+sed "s/INIT_END/$end/" "$here/board.dts" | dtc -I dts -O dtb -o board.dtb

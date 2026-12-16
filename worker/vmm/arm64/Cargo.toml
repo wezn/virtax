@@ -1,0 +1,28 @@
+[package]
+name = "virtax-vmm-arm64"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "virtax-vmm-arm64"
+path = "main.rs"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+anyhow.workspace = true
+kvm-bindings.workspace = true
+kvm-ioctls.workspace = true
+prost.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+vm-memory.workspace = true
+vm-superio.workspace = true
+vmm-sys-util.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
+
+[lints]
+workspace = true
