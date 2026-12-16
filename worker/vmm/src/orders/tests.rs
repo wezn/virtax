@@ -661,6 +661,7 @@ async fn a_panic_while_a_machine_that_ended_itself_is_let_go_leaves_it_stopped_a
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn a_host_that_shows_less_than_the_machine_was_shown_refuses_it_naming_what_it_lacks() {
     let shown: crate::vm::arch::Shown = "leaf 0x7.0 Ecx 0x80, leaf 0x80000008.0 Ebx 0x100000"
         .parse()

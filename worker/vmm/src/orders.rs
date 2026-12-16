@@ -48,6 +48,7 @@ enum Holding {
 }
 
 struct Shared {
+    ram_file: Option<PathBuf>,
     storage: Storage,
     assets: PathBuf,
     holding: Mutex<Holding>,
@@ -496,6 +497,16 @@ impl Orders {
         stopping: CancellationToken,
         telemetry: Option<virtax_program::telemetry::VmmSink>,
     ) -> Self {
+        Self::configured(storage, assets, stopping, telemetry, None)
+    }
+
+    pub fn configured(
+        storage: Storage,
+        assets: PathBuf,
+        stopping: CancellationToken,
+        telemetry: Option<virtax_program::telemetry::VmmSink>,
+        ram_file: Option<PathBuf>,
+    ) -> Self {
         let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
         let (console, _) = broadcast::channel(CONSOLE_BACKLOG);
         let forwarding = console.clone();
@@ -511,6 +522,7 @@ impl Orders {
         let (changes, _) = watch::channel(answer(&holding));
         Self {
             shared: Arc::new(Shared {
+                ram_file,
                 storage,
                 assets,
                 holding: Mutex::new(holding),
@@ -603,6 +615,33 @@ impl Shared {
         });
     }
 
+    fn backing(&self, held: &Held) -> anyhow::Result<Backing> {
+        if let Some(path) = &self.ram_file {
+            anyhow::ensure!(
+                held.fittings.memory.is_none(),
+                "cannot combine a local RAM file with module memory"
+            );
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .with_context(|| format!("opening local RAM file {}", path.display()))?;
+            anyhow::ensure!(
+                file.metadata()?.is_file(),
+                "RAM backing must be a regular file"
+            );
+            file.try_lock()
+                .context("local RAM file is already in use")?;
+            Ok(Backing::File(Arc::new(file)))
+        } else {
+            Ok(held
+                .fittings
+                .memory
+                .clone()
+                .map_or(Backing::Plain, Backing::Module))
+        }
+    }
+
     fn boot(
         self: &Arc<Self>,
         held: &mut Held,
@@ -623,11 +662,7 @@ impl Shared {
             .context("cannot make the machine's assets")?
             .map(|shown| shown.mapping());
         let shown_us = began.elapsed().as_micros();
-        let memory = held
-            .fittings
-            .memory
-            .clone()
-            .map_or(Backing::Plain, Backing::Module);
+        let memory = self.backing(held)?;
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,
@@ -672,11 +707,7 @@ impl Shared {
             .shown(&self.assets)
             .context("cannot make the machine's assets")?
             .map(|shown| shown.mapping());
-        let memory = held
-            .fittings
-            .memory
-            .clone()
-            .map_or(Backing::Plain, Backing::Module);
+        let memory = self.backing(held)?;
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,

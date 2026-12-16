@@ -163,6 +163,7 @@ impl Maker {
             self.windows.clone(),
             self.guest.clone(),
             bar,
+            u32::try_from(slot)? << 3,
         )?;
         anyhow::ensure!(
             lock(&self.root).place(slot, Box::new(transport)),
@@ -537,10 +538,23 @@ impl Built {
         let present = shape.present.clone();
         let mut steps = Steps::new();
         let kvm = Kvm::new().context("cannot open KVM")?;
+        #[cfg(target_arch = "x86_64")]
         let host = arch::Host::new(&kvm)?;
         let shown = arch::shown_here(&kvm, room.cpus)?;
         let vm = Arc::new(kvm.create_vm().context("cannot create a virtual machine")?);
+        #[cfg(target_arch = "x86_64")]
         arch::create(&vm)?;
+        // ARM KVM must know all the vCPUs before finalizing the GIC. IRQ
+        // routes for PCI devices are installed after creating the ITS.
+        #[cfg(target_arch = "aarch64")]
+        let (vcpus, host) = {
+            let vcpus = (0..room.cpus)
+                .map(|id| vm.create_vcpu(u64::from(id)))
+                .collect::<Result<Vec<_>, _>>()?;
+            arch::initialize(&vm, &vcpus)?;
+            let host = arch::Host::new(&vm, room.cpus)?;
+            (vcpus, host)
+        };
         let memory::Made {
             guest,
             growth,
@@ -700,6 +714,7 @@ impl Built {
         });
 
         steps.mark("devices");
+        #[cfg(target_arch = "x86_64")]
         let vcpus = (0..room.cpus)
             .map(|id| {
                 vm.create_vcpu(u64::from(id))
@@ -747,12 +762,20 @@ impl Built {
             .legacy
             .as_ref()
             .context("the state has no legacy devices")?;
+        #[cfg(target_arch = "aarch64")]
+        self.host.restore_chips(
+            state
+                .chips
+                .as_ref()
+                .context("missing ARM interrupt state")?,
+        )?;
         {
             let mut root = lock(&self.root);
             root.restore(&state.devices)?;
             root.set_address(legacy.pci_address);
         }
         lock(&self.clock).set_index(u8::try_from(legacy.clock_index)?);
+        #[cfg(target_arch = "x86_64")]
         arch::restore_chips(
             &self.vm,
             state
@@ -1240,7 +1263,10 @@ impl Vm {
         }
         steps.push((String::from("processors"), started.elapsed().as_micros()));
         let started = std::time::Instant::now();
+        #[cfg(target_arch = "x86_64")]
         let chips = arch::save_chips(&self.vm)?;
+        #[cfg(target_arch = "aarch64")]
+        let chips = self.host.save_chips()?;
         steps.push((String::from("chips"), started.elapsed().as_micros()));
         let state = saved::State {
             architecture: arch::ARCHITECTURE.into(),

@@ -650,8 +650,11 @@ impl Machine {
         });
     }
 
-    async fn begin(self: &Arc<Self>, request: BeginRequest) -> Result<BeginAnswer, Status> {
+    async fn begin(self: &Arc<Self>, mut request: BeginRequest) -> Result<BeginAnswer, Status> {
         let _serial = self.serial.lock().await;
+        if let Some(wake) = request.wake.take() {
+            crate::comeback::wake(wake).map_err(internal)?;
+        }
         let (dropped, mounted, stopping, known, before) = {
             let state = self.state();
             (

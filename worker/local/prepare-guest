@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Build an initramfs using the matching Ubuntu ARM64 kernel modules, the
+# Virtax init binary, its shared library and their runtime dependencies.
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+bin=$(realpath "${1:?supply the Cargo output directory}")
+out=$(realpath -m "${2:?supply the output cpio path}")
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+mkdir -p "$root"/{bin,dev,sys,proc,init/lib,kernel,tmp}
+cp /usr/bin/busybox "$root/bin/"
+ln -s busybox "$root/bin/sh"
+cp "$here/start" "$root/start"
+cp "$bin"/{virtax-init,libvirtax_init.so} "$root/init/"
+strip "$root"/init/{virtax-init,libvirtax_init.so}
+for lib in /lib/ld-linux-aarch64.so.1 /lib/aarch64-linux-gnu/{libgcc_s.so.1,libc.so.6,libm.so.6}; do
+    cp -L "$lib" "$root/init/lib/"
+done
+for module in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
+    path=$(modinfo -n "$module")
+    case "$path" in
+        '(builtin)') continue ;;
+        *.zst) zstd -qd -c "$path" > "$root/kernel/$module.ko" ;;
+        *.xz) xz -dc "$path" > "$root/kernel/$module.ko" ;;
+        *.ko) cp "$path" "$root/kernel/" ;;
+        *) echo "Unsupported module format $path" >&2; exit 1 ;;
+    esac
+done
+(cd "$root"; find . -print0 | cpio --null -o -H newc -R 0:0) > "$out"

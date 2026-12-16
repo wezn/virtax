@@ -97,6 +97,7 @@ pub fn begin(
         machine: machine.to_owned(),
         nets: Vec::new(),
         name: (!name.is_empty()).then(|| name.to_owned()),
+        wake: None,
     }
     .encode_to_vec()
 }
@@ -157,7 +158,10 @@ async fn called(
     Ok(bytes)
 }
 
-async fn once(socket: &std::path::Path, begin: &[u8]) -> anyhow::Result<init::BeginAnswer> {
+pub(crate) async fn once(
+    socket: &std::path::Path,
+    begin: &[u8],
+) -> anyhow::Result<init::BeginAnswer> {
     let bytes = called(socket, BEGIN, begin.to_vec()).await?;
     init::BeginAnswer::decode(bytes.as_slice())
         .context("init answered something that is no BeginAnswer")

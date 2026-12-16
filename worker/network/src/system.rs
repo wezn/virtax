@@ -89,7 +89,7 @@ pub(crate) fn queue(name: &TapName) -> Result<File, Error> {
     // SAFETY: ifreq is plain data for which all zeroes is a valid value.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
     for (slot, byte) in request.ifr_name.iter_mut().zip(name.as_str().bytes()) {
-        *slot = byte.cast_signed();
+        *slot = byte as libc::c_char;
     }
     let flags = libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR | libc::IFF_MULTI_QUEUE;
     request.ifr_ifru.ifru_flags = i16::try_from(flags)

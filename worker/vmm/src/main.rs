@@ -15,6 +15,9 @@ use virtax_vmm::{CLOSING, ENDING, SHUTTING};
 struct Flags {
     #[arg(long)]
     orders: PathBuf,
+    /// Local mode only. An exclusive, pre-sized regular file for this machine's RAM.
+    #[arg(long)]
+    ram_file: Option<PathBuf>,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     storage: PathBuf,
     #[arg(long, default_value = virtax_vmm::assets::CACHE)]
@@ -81,8 +84,13 @@ async fn run(
         Err(error) => return (Err(error.into()), Closing::Closed),
     };
     let storage = Storage::new(&flags.storage, tokio::runtime::Handle::current());
-    let orders =
-        Orders::with_telemetry(storage, flags.assets, stop.clone(), Some(telemetry.sink()));
+    let orders = Orders::configured(
+        storage,
+        flags.assets,
+        stop.clone(),
+        Some(telemetry.sink()),
+        flags.ram_file,
+    );
     let layer = GrpcServerLayer::new(
         GrpcTrust::Internal,
         virtax_vmm::proto::METHODS,

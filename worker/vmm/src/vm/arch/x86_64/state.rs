@@ -132,6 +132,7 @@ pub fn save_processor(vcpu: &VcpuFd, host: &Host) -> anyhow::Result<saved::Proce
             .collect(),
         events: bytes(&events),
         tsc_khz,
+        arm_registers: Vec::new(),
     })
 }
 
@@ -279,6 +280,7 @@ pub fn save_chips(vm: &VmFd) -> anyhow::Result<saved::Chips> {
     Ok(saved::Chips {
         clock: bytes(&clock),
         irqchips,
+        arm_interrupts: Vec::new(),
     })
 }
 

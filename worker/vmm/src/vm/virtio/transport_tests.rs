@@ -1,6 +1,7 @@
 //! A driver's writes to a queue it started, and a device whose queues
 //! cannot be taken up again after a pause or from a saved state.
 
+#[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use vm_memory::GuestAddress;
@@ -57,11 +58,13 @@ fn a_queue_outside_the_machines_memory_or_across_two_regions_does_not_fit() {
 
 /// A backend that takes whatever it is given, counting its activations, or,
 /// while `failing`, cannot start, as when the host cannot serve the device.
+#[cfg(target_arch = "x86_64")]
 struct Taking {
     activated: Arc<AtomicUsize>,
     failing: Arc<AtomicBool>,
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Backend for Taking {
     fn id(&self) -> u16 {
         2
@@ -144,6 +147,7 @@ fn transport_of(
         Arc::new(Windows(Vec::new())),
         memory,
         0xe000_0000,
+        8,
     )
     .expect("a transport")
 }

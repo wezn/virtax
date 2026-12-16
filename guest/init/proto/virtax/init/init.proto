@@ -70,6 +70,14 @@ message BeginRequest {
   string machine = 6;
   repeated NetSettings nets = 7;
   optional string name = 8;
+  // File-backed workers without the Virtax kernel module supply a fresh
+  // sample after a boot or restore. It never becomes part of the guest env.
+  Wake wake = 9;
+}
+
+message Wake {
+  uint64 unix_ns = 1;
+  bytes seed = 2;
 }
 
 message BeginAnswer {

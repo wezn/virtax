@@ -4,8 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kvm_bindings::{
-    KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_IRQCHIP_IOAPIC, KvmIrqRouting,
-    kvm_irq_routing_entry,
+    KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KvmIrqRouting, kvm_irq_routing_entry,
 };
 use kvm_ioctls::VmFd;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
@@ -22,6 +21,7 @@ struct Msi {
     address_lo: u32,
     address_hi: u32,
     data: u32,
+    requester: u32,
 }
 
 pub struct Routes {
@@ -56,7 +56,11 @@ impl Routes {
                 type_: KVM_IRQ_ROUTING_IRQCHIP,
                 ..Default::default()
             };
-            entry.u.irqchip.irqchip = KVM_IRQCHIP_IOAPIC;
+            #[cfg(target_arch = "x86_64")]
+            {
+                entry.u.irqchip.irqchip = kvm_bindings::KVM_IRQCHIP_IOAPIC;
+            }
+            // ARM uses chip 0, with pins numbered from the first SPI.
             entry.u.irqchip.pin = pin;
             entry
         });
@@ -69,6 +73,11 @@ impl Routes {
             entry.u.msi.address_lo = route.address_lo;
             entry.u.msi.address_hi = route.address_hi;
             entry.u.msi.data = route.data;
+            #[cfg(target_arch = "aarch64")]
+            {
+                entry.flags = kvm_bindings::KVM_MSI_VALID_DEVID;
+                entry.u.msi.__bindgen_anon_1.devid = route.requester;
+            }
             entry
         });
         let entries: Vec<_> = pins.chain(messages).collect();
@@ -108,11 +117,12 @@ struct Entry {
 }
 
 impl Entry {
-    fn message(&self) -> Msi {
+    fn message(&self, requester: u32) -> Msi {
         Msi {
             address_lo: self.address_lo,
             address_hi: self.address_hi,
             data: self.data,
+            requester,
         }
     }
 }
@@ -125,13 +135,14 @@ struct State {
 }
 
 pub struct Msix {
+    requester: u32,
     routes: Arc<Routes>,
     vectors: Vec<Vector>,
     state: Mutex<State>,
 }
 
 impl Msix {
-    pub fn new(routes: Arc<Routes>, count: u16) -> io::Result<Self> {
+    pub fn new(routes: Arc<Routes>, count: u16, requester: u32) -> io::Result<Self> {
         let vectors = (0..count)
             .map(|_| {
                 let vector = Vector {
@@ -148,6 +159,7 @@ impl Msix {
         let count = usize::from(count);
         Ok(Self {
             routes,
+            requester,
             vectors,
             state: Mutex::new(State {
                 enabled: false,
@@ -286,7 +298,7 @@ impl Msix {
         let mut changes = Vec::new();
         for index in 0..state.entries.len() {
             let entry = state.entries[index];
-            let route = deliverable(state, &entry).then(|| entry.message());
+            let route = deliverable(state, &entry).then(|| entry.message(self.requester));
             if route != entry.msi {
                 state.entries[index].msi = route;
                 changes.push((self.vectors[index].gsi, route));

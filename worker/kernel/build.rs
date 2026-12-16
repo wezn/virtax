@@ -30,6 +30,10 @@ fn zig_as_c() -> impl Iterator<Item = &'static str> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // ARM64 uses file-backed storage and RAM. The out-of-tree host module targets x86 only.
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        return Ok(());
+    }
     println!("cargo::rerun-if-env-changed={HEADERS}");
     println!("cargo::rerun-if-env-changed={TEST_HOOKS}");
     let hooks = match std::env::var_os(TEST_HOOKS) {

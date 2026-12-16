@@ -320,9 +320,10 @@ impl Transport {
         windows: Arc<Windows>,
         memory: GuestMemoryMmap,
         bar: u64,
+        requester: u32,
     ) -> anyhow::Result<Self> {
         let queues = backend.queues();
-        let msix = Arc::new(Msix::new(routes.clone(), queues + 1)?);
+        let msix = Arc::new(Msix::new(routes.clone(), queues + 1, requester)?);
         let mut config = Config::new(&Identity {
             vendor: 0x1af4,
             device: 0x1040 + backend.id(),

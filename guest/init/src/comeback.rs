@@ -66,6 +66,33 @@ pub fn start() {
     }
 }
 
+/// On a local worker the host sends time and entropy over the authenticated
+/// host end of virtio-vsock. Never act on a sample outside the guest's PID 1.
+pub fn wake(wake: virtax_init_proto::init::Wake) -> io::Result<()> {
+    use std::io::Write;
+    if std::process::id() != 1 || wake.seed.len() != 64 || wake.unix_ns == 0 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut random = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/urandom")?;
+    random.write_all(&wake.seed)?;
+    const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
+    // SAFETY: Linux RNDRESEEDCRNG takes no argument. The random device is open.
+    if unsafe { libc::ioctl(random.as_raw_fd(), RNDRESEEDCRNG) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let time = libc::timespec {
+        tv_sec: (wake.unix_ns / 1_000_000_000) as _,
+        tv_nsec: (wake.unix_ns % 1_000_000_000) as _,
+    };
+    // SAFETY: time is an initialized, readable timespec.
+    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &time) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
