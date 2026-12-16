@@ -185,6 +185,7 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
         let info = store.gateway(&net, json!({})).await.ok();
         networks.push(json!({
             "name": net.name,
+            "serial": net.serial,
             "cidr": format!("{}/24", net.ip(0)),
             "gateway": net.ip(1),
             "gpu": net.gpu,
@@ -208,7 +209,9 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
             "cpus": p.machine.cpus,
             "image": image(&p.disk),
             "network": p.machine.network,
+            "network_serial": p.network_serial,
             "disk_mib": p.disk.size_mib,
+            "data_mib": p.data.as_ref().map(|d| d.size_mib),
             "allocated": bytes,
         }));
     }
@@ -357,6 +360,7 @@ async fn capture(
 struct ClonePoint {
     name: String,
     network: Option<String>,
+    network_serial: Option<String>,
 }
 async fn clone(
     State(state): State<Shared>,
@@ -367,7 +371,7 @@ async fn clone(
         let other = store.clone();
         let id = req.name.clone();
         tokio::task::spawn_blocking(move || {
-            other.clone_point(&point, &req.name, req.network, None)
+            other.clone_point(&point, &req.name, req.network, req.network_serial, None)
         })
         .await??;
         store.start(&id).await?;

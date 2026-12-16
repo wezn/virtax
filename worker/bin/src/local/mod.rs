@@ -36,6 +36,7 @@ pub struct Create {
     pub disk: Option<String>,
     pub data: Option<String>,
     pub network: Option<String>,
+    pub network_serial: Option<String>,
     pub cpus: Option<u32>,
     pub memory_mib: Option<u64>,
     pub disk_mib: Option<u64>,
@@ -50,8 +51,8 @@ impl Catalog {
         let id = &spec.name;
         let path = self.dir("machines", id)?;
         ensure!(!path.exists(), "machine {id} already exists");
-        let network = spec.network.unwrap_or_else(|| "lab".into());
-        let host = self.next_host(&network)?;
+        let (network, host) =
+            self.attachment(spec.network.as_deref(), spec.network_serial.as_deref())?;
         let cpus = spec.cpus.unwrap_or(1);
         let memory_mib = spec.memory_mib.unwrap_or(512);
         ensure!((1..=8).contains(&cpus), "select 1–8 vCPUs");

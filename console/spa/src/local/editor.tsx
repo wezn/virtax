@@ -1,6 +1,6 @@
 import { LoaderCircle, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { alive, single, type Inventory, type Kind } from "./api";
+import { alive, single, type Inventory, type Kind, type Point } from "./api";
 
 export type Edit = {
   kind: Kind;
@@ -32,11 +32,28 @@ function Image() {
     </Field>
   );
 }
-function Network({ data, selected }: { data: Inventory; selected?: string }) {
-  const def = data.networks.some((n) => n.name === selected) ? selected : "lab";
+function Network({ data, point }: { data: Inventory; point?: Point }) {
+  const [chosen, choose] = useState(() =>
+    data.networks.find((n) =>
+      point
+        ? n.name === point.network && n.serial === point.network_serial
+        : n.name === "lab" && !n.internet && !n.gpu,
+    ),
+  );
+  // An inventory refresh can remove the selected option while this form is open.
+  // Never let the browser fall back to the first network in the list.
+  const selected = data.networks.find((n) => n.name === chosen?.name && n.serial === chosen.serial);
   return (
     <Field label="Private network">
-      <select name="network" defaultValue={def} required>
+      <select
+        name="network"
+        value={selected?.name ?? ""}
+        onChange={(event) => choose(data.networks.find((n) => n.name === event.target.value))}
+        required
+      >
+        <option value="" disabled>
+          {data.networks.length ? "Choose a network" : "Create a network first"}
+        </option>
         {data.networks.map((n) => (
           <option key={n.name} value={n.name}>
             {n.name} · {n.cidr}
@@ -45,6 +62,10 @@ function Network({ data, selected }: { data: Inventory; selected?: string }) {
           </option>
         ))}
       </select>
+      <input type="hidden" name="network_serial" value={selected?.serial ?? ""} />
+      {!selected && (chosen || point) && (
+        <span className="hint">The original network is no longer available. Choose a network to continue.</span>
+      )}
     </Field>
   );
 }
@@ -164,8 +185,8 @@ export function Editor({
   }[action];
   const destructive = action === "delete" || action === "force-stop";
   const naming = ["create", "capture", "clone"].includes(action);
-  const max = action === "clone" ? 27 : 32;
   const point = data.points.find((p) => p.name === id);
+  const max = action === "clone" && point?.data_mib ? 27 : 32;
   const defaultName =
     action === "capture"
       ? `${id?.slice(0, 20)}-${Math.floor(Date.now() / 1000)}`
@@ -178,14 +199,14 @@ export function Editor({
     const f = new FormData(event.currentTarget);
     const value = (k: string) => String(f.get(k) ?? "").trim();
     const name = value("name");
-    const network = value("network");
+    const attachment = { network: value("network"), network_serial: value("network_serial") };
     const image = value("image") || undefined;
     const newBody = {
       networks: { name, gpu: f.has("gpu"), internet: f.has("internet") },
       disks: { name, size_mib: +value("size"), image },
       machines: {
         name,
-        network,
+        ...attachment,
         image,
         disk: value("disk") || undefined,
         data: value("data") || undefined,
@@ -209,7 +230,7 @@ export function Editor({
         mutation = { path: `machines/${id}/capture`, body: { name }, title, next: ["points", name] };
         break;
       case "clone":
-        mutation = { path: `points/${id}/clone`, body: { name, network }, title, next: ["machines", name] };
+        mutation = { path: `points/${id}/clone`, body: { name, ...attachment }, title, next: ["machines", name] };
         break;
       default:
         mutation = { path: `machines/${id}/${action}`, body: {}, title };
@@ -281,7 +302,7 @@ export function Editor({
               />
             </Field>
           )}
-          {action === "clone" && <Network data={data} selected={point?.network} />}
+          {action === "clone" && <Network data={data} point={point} />}
           {action === "create" && kind === "machines" && <NewMachine data={data} />}
           {action === "create" && kind === "disks" && <NewDisk />}
           {action === "create" && kind === "networks" && (

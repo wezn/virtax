@@ -410,6 +410,7 @@ function OtherInfo({ item, data, visit }: { item: Exclude<Item, Machine>; data: 
       />
     );
   }
+  const network = data.networks.find((n) => n.name === item.network && n.serial === item.network_serial);
   return (
     <Facts
       entries={[
@@ -419,8 +420,12 @@ function OtherInfo({ item, data, visit }: { item: Exclude<Item, Machine>; data: 
         ["vCPUs", item.cpus],
         ["Memory", memory(item.memory_mib)],
         ["Boot disk", memory(item.disk_mib)],
+        ["/data", item.data_mib ? memory(item.data_mib) : "None"],
         ["Host space", bytes(item.allocated)],
-        ["Network", item.network],
+        [
+          "Network",
+          network ? <Link kind="networks" name={network.name} visit={visit} /> : `${item.network} (removed)`,
+        ],
       ]}
     />
   );

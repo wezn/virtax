@@ -95,6 +95,10 @@ pub fn allocated(path: &Path) -> u64 {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Network {
     pub name: String,
+    /// Persist an identity across restarts. Names and subnets can be reused.
+    /// The empty identity belongs to networks from before this field existed.
+    #[serde(default)]
+    pub serial: String,
     pub index: u8,
     pub gpu: bool,
     #[serde(default)]
@@ -156,6 +160,8 @@ pub struct Disk {
 pub struct Point {
     pub name: String,
     pub machine: Machine,
+    #[serde(default)]
+    pub network_serial: String,
     pub disk: Disk,
     pub data: Option<Disk>,
     pub created: u64,
@@ -206,17 +212,30 @@ impl Catalog {
         }
         Ok(())
     }
-    pub fn next_host(&self, network: &str) -> Result<u8> {
-        self.network(network)?;
+    /// Only an isolated lab may be selected implicitly for new machines.
+    /// A saved point or an open console form may still refer to a network
+    /// which has been removed and replaced under the same name.
+    pub fn attachment(&self, selected: Option<&str>, serial: Option<&str>) -> Result<(String, u8)> {
+        let network = self.network(selected.unwrap_or("lab"))?;
+        ensure!(
+            selected.is_some() || !(network.gpu || network.internet),
+            "lab has internet or CUDA access, choose a network explicitly"
+        );
+        ensure!(
+            serial.is_none_or(|id| id == network.serial),
+            "network {} has been replaced, choose a network explicitly",
+            network.name
+        );
         let machines = self.machines()?;
-        SLOTS
+        let host = SLOTS
             .into_iter()
             .find(|i| {
                 !machines
                     .iter()
-                    .any(|m| m.network == network && m.host == *i)
+                    .any(|m| m.network == network.name && m.host == *i)
             })
-            .context("this private network is full")
+            .context("this private network is full")?;
+        Ok((network.name, host))
     }
     pub fn add_network(&self, id: &str, gpu: bool, internet: bool) -> Result<Network> {
         let path = self.dir("networks", id)?;
@@ -227,6 +246,10 @@ impl Catalog {
             .context("network address space is full")?;
         let network = Network {
             name: id.to_owned(),
+            serial: format!(
+                "{:016x}",
+                getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?
+            ),
             index,
             gpu,
             internet,
@@ -377,15 +400,32 @@ mod tests {
         assert_eq!(b.ip(2), "10.77.1.2");
         assert!(store.network("downloads").unwrap().internet);
         for host in SLOTS {
-            assert_eq!(store.next_host("lab").unwrap(), host);
+            assert_eq!(store.attachment(None, None).unwrap(), ("lab".into(), host));
             machine(&store, host);
         }
-        assert!(store.next_host("lab").is_err());
-        assert_eq!(store.next_host("downloads").unwrap(), 2);
+        assert!(store.attachment(None, None).is_err());
+        assert_eq!(store.attachment(Some("downloads"), None).unwrap().1, 2);
         assert!(store.unused("root-7").is_err() && store.unused("data-7").is_err());
         fs::remove_dir_all(store.dir("machines", "vm-7").unwrap()).unwrap();
-        assert_eq!(store.next_host("lab").unwrap(), 7);
+        assert_eq!(store.attachment(None, None).unwrap().1, 7);
         assert!(store.unused("root-7").is_ok() && store.unused("data-7").is_ok());
+    }
+
+    #[tokio::test]
+    async fn replacing_a_network_requires_a_fresh_choice() {
+        let (_temp, store) = catalog();
+        let mut net = store.add_network("lab", false, false).unwrap();
+        assert!(!net.serial.is_empty());
+        for (gpu, internet) in [(true, false), (false, true), (true, true), (false, false)] {
+            let old = net.serial;
+            store.remove("networks", "lab").await.unwrap();
+            net = store.add_network("lab", gpu, internet).unwrap();
+            assert_eq!(store.attachment(None, None).is_err(), gpu || internet);
+            assert!(store.attachment(Some("lab"), Some(&old)).is_err());
+            assert!(store.attachment(Some("lab"), Some("")).is_err());
+            assert!(store.attachment(Some("lab"), Some(&net.serial)).is_ok());
+            assert!(store.attachment(Some("lab"), None).is_ok());
+        }
     }
 
     #[test]
@@ -393,6 +433,7 @@ mod tests {
         let net: Network =
             serde_json::from_str(r#"{"name":"lab","index":0,"gpu":true,"created":123}"#).unwrap();
         assert!(net.gpu && !net.internet);
+        assert!(net.serial.is_empty());
     }
 
     #[tokio::test]

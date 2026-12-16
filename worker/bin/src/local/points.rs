@@ -42,6 +42,7 @@ impl Catalog {
             .into_inner();
             let meta = Point {
                 name: point.to_owned(),
+                network_serial: self.network(&machine.network)?.serial,
                 disk: self.disk(&machine.disk)?,
                 data: machine
                     .data
@@ -104,6 +105,7 @@ impl Catalog {
         point: &str,
         id: &str,
         network: Option<String>,
+        network_serial: Option<String>,
         boot_copy: Option<String>,
     ) -> Result<()> {
         let dest = self.dir("machines", id)?;
@@ -119,10 +121,10 @@ impl Catalog {
         m.name = id.to_owned();
         m.origin = Some(point.to_owned());
         m.created = now();
-        if let Some(network) = network {
-            m.network = network;
-        }
-        m.host = self.next_host(&m.network)?;
+        (m.network, m.host) = match network {
+            Some(ref chosen) => self.attachment(Some(chosen), network_serial.as_deref())?,
+            None => self.attachment(Some(&m.network), Some(&meta.network_serial))?,
+        };
         let boot = if let Some(disk) = boot_copy {
             self.unused(&disk)?;
             let existing = self.disk(&disk)?;

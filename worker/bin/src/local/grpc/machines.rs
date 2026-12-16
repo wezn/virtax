@@ -215,7 +215,7 @@ fn create(store: &Catalog, name: String, q: api::CreateRequest) -> Result<Machin
         }
         model::start::From::Point(p) => {
             ensure!(data.is_none(), "a point already includes its data disk");
-            store.clone_point(&p.point, &name, network, Some(p.disk))?;
+            store.clone_point(&p.point, &name, network, None, Some(p.disk))?;
             store.machine(&name)
         }
         model::start::From::Efi(_) => {

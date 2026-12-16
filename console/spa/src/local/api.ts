@@ -17,6 +17,7 @@ export type Machine = Resource & {
 };
 export type Disk = Resource & { machine: string | null; allocated: number; size_mib: number; image: Image | null };
 export type Network = Resource & {
+  serial: string;
   cidr: string;
   gateway: string;
   gpu: boolean;
@@ -30,7 +31,9 @@ export type Point = Resource & {
   cpus: number;
   allocated: number;
   disk_mib: number;
+  data_mib: number | null;
   network: string;
+  network_serial: string;
 };
 export type Inventory = {
   machines: Machine[];

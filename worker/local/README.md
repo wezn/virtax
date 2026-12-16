@@ -44,7 +44,11 @@ vx-local machine start example-copy
 
 `machine fs` also supports list, stat, mkdir, realpath, rename and remove. `machine console` connects to serial output. Use `shell` for a login shell inside the OCI root. The console's Shell tab requires `/bin/sh`. Images can specify their own user and working directory. `vx-local --help` lists the supported local commands. The underlying native client also documents cluster-only operations.
 
-Each network has a separate Linux network namespace and 16 machine slots. Addressing is automatic. Machines on the same network can communicate. New networks are isolated by default. The host pulls public ARM64 OCI images, so private guests can boot without internet access. Use a guest tunnel for applications.
+Each network has a separate Linux network namespace and 16 machine slots. Addressing is automatic. Machines on the same network can communicate. New networks are isolated by default. The host pulls public ARM64 OCI images, so private guests can boot without internet access.
+
+New machines default to the isolated `lab` network. If you remove it or recreate it with internet or CUDA access, choose a network explicitly. Clones inherit their snapshot's network while it still exists. If that network was removed, choose a replacement in the console or pass `--network NAME` to `vx-local clone`, even if the replacement has the same name. A clone with a data disk needs a name of at most 27 characters to leave room for the `-data` disk suffix.
+
+Use a guest tunnel for applications.
 
 ```sh
 vx-local disk from-image docker.io/library/nginx:alpine --name web-root
@@ -104,7 +108,9 @@ Use an `Authorization` header with a Bearer token read from the private `token` 
 | `POST /points/ID/clone` | `{"name":"fork","network":"team"}` |
 | `DELETE /KIND/ID` | Delete an unused disk, network, snapshot or stopped machine |
 
-For a machine, supply one of `image` or `disk`. Optional fields include `cpus` (1–8), `memory_mib` (256–16384), `disk_mib` (64–65536), `data`, `network`, `command` and `start`. Fixed shapes only. Public OCI images only. The default network is `lab`. The native cluster scheduler, live migration, DKMS storage pool, public ingress, cluster identity and secrets are outside local mode.
+For a machine, supply one of `image` or `disk`. Optional fields include `cpus` (1–8), `memory_mib` (256–16384), `disk_mib` (64–65536), `data`, `network`, `command` and `start`. When creating a machine or clone from a network selection in an inventory, pass the network's `serial` as `network_serial` alongside its name. The worker checks the selection again before allocating disks. Older networks have an empty serial, which is a valid value.
+
+Local mode supports fixed shapes and public OCI images. The native cluster scheduler, live migration, DKMS storage pool, public ingress, cluster identity and secrets are outside local mode.
 
 ## Build from the fork
 
@@ -126,10 +132,13 @@ Run as an ordinary account with existing noninteractive sudo access. The install
 
 ## Verify and update
 
-`worker/local/smoke` runs the installed worker and guest in a temporary catalog on a separate loopback port. It downloads Alpine and checks disk persistence, file transfers, access control, live and paused captures, isolated network clones, CPU timers and guest time. Optional switches exercise outbound HTTPS and the GPU. To check the dashboard, install Playwright and Chromium in your test environment and add `--console`. Set `VIRTAX_TEST_CHROMIUM` to a Chromium executable to use a specific local browser. Use `--cpus 1` through `--cpus 8` to check another CPU count. The worker running on port 7412 can stay up during this test.
+`worker/local/smoke` runs the installed worker and guest in a temporary catalog on a separate loopback port. It downloads Alpine and checks disk persistence, file transfers, access control, live and paused captures, isolated network clones, CPU timers and guest time. The worker running on port 7412 can stay up during this test.
+
+Add `--writes` to capture a machine while it repeatedly writes a file to the data disk and its SHA-256 digest to the boot disk. The test checks that the restored process keeps writing, then pauses the writer in the clone and checks the digest. Use `--cpus 1` through `--cpus 8` to check another CPU count. Optional switches exercise outbound HTTPS and the GPU. To check the dashboard, install Playwright and Chromium in your test environment and add `--console`. Set `VIRTAX_TEST_CHROMIUM` to a Chromium executable to use a specific local browser.
 
 ```sh
 worker/local/smoke --cycles 4
+worker/local/smoke --writes --cpus 4 --cycles 6
 worker/local/smoke --gpu --internet --cycles 10
 ```
 

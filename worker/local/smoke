@@ -13,6 +13,31 @@ import urllib.request
 from contextlib import suppress
 from pathlib import Path
 
+# Keep committing a data file and a digest on different disks. Stop only at a
+# transaction boundary when the restored guest receives its own freeze marker.
+WRITER = """set -eu
+trap 'exit 0' TERM INT
+cd /data
+echo ready
+i=0
+while :; do
+    i=$((i + 1))
+    dd if=/dev/urandom of=next bs=8192 count=16 2>/dev/null
+    mv next record
+    sha256sum record >/digest.new
+    mv /digest.new /digest
+    echo "$i" >/tmp/count.next
+    mv /tmp/count.next /tmp/count
+    sync
+    if test -f /tmp/freeze; then
+        echo "$i" >/tmp/frozen
+        while :; do sleep 0.1; done
+    fi
+    sleep 0.02
+done"""
+
+IDLE = """trap 'exit 0' TERM INT; echo ready; while :; do sleep 600 & wait "$!"; done"""
+
 
 class Worker:
     def __init__(self, home):
@@ -72,7 +97,7 @@ class Worker:
             with suppress(Exception):
                 self.api("networks/" + network["name"], delete=True)
 
-    def console(self, gpu):
+    def console(self, gpu, internet):
         """Optional end-to-end check using a local headless Chromium."""
         from playwright.sync_api import expect, sync_playwright
 
@@ -95,6 +120,20 @@ class Worker:
                 page.goto((self.home / "open.html").as_uri())
                 expect(page.get_by_role("heading", name="Machines", exact=True)).to_be_visible()
                 assert page.evaluate("location.hash === ''")
+                button("New machine").click()
+                network = page.locator("select[name=network]")
+                expect(network).to_have_value("lab")
+                self.api("networks/lab", delete=True)
+                self.api("networks", {"name": "lab", "gpu": gpu, "internet": internet})
+                # The open form must lose its selection on the next refresh,
+                # even when the replacement has the same name and subnet.
+                expect(network).to_have_value("", timeout=12000)
+                button("Cancel").click()
+                button("New machine").click()
+                expect(network).to_have_value("" if gpu or internet else "lab")
+                network.select_option("other")
+                expect(network).to_have_value("other")
+                button("Cancel").click()
                 page.get_by_role("table").get_by_role("button", name="source", exact=True).click()
                 button("Shell").click()
                 output = page.locator(".xterm-rows")
@@ -123,12 +162,12 @@ class Worker:
                 assert not errors, errors
             finally:
                 browser.close()
-        print("Verified the console, shell, logs, mobile width and logout.", flush=True)
+        print("Verified network selection, shell, logs, mobile width and logout.", flush=True)
 
-    def test(self, gpu, internet, cycles, console, cpus):
+    def test(self, gpu, internet, cycles, console, cpus, writes):
         self.api(auth=False, expect=401)
         self.api("disks", {"name": "../escape", "size_mib": 64}, expect=400)
-        self.api("networks", {"name": "first", "gpu": gpu, "internet": internet})
+        first = self.api("networks", {"name": "first", "gpu": gpu, "internet": internet})
         self.vx("network", "create", "--name", "other")
         self.api("disks", {"name": "scratch", "size_mib": 128})
         self.api(
@@ -137,15 +176,12 @@ class Worker:
                 "name": "source",
                 "image": "docker.io/library/alpine:3.22",
                 "network": "first",
+                "network_serial": first["serial"],
                 "data": "scratch",
                 "cpus": cpus,
                 "memory_mib": 512,
                 "disk_mib": 512,
-                "command": [
-                    "/bin/sh",
-                    "-c",
-                    """trap 'exit 0' TERM INT; echo ready; while :; do sleep 600 & wait "$!"; done""",
-                ],
+                "command": ["/bin/sh", "-c", WRITER if writes else IDLE],
             },
         )
         self.api("disks/scratch", delete=True, expect=400)
@@ -153,7 +189,7 @@ class Worker:
         assert b"ready" in self.vx("machine", "logs", "source")
         assert self.run("source", "uname -m; nproc") == f"aarch64\n{cpus}"
         if console:
-            self.console(gpu)
+            self.console(gpu, internet)
         if internet:
             assert self.run("source", "cat /etc/resolv.conf") == "nameserver 10.0.2.3"
             assert "Example Domain" in self.run("source", "wget -T 5 -qO- https://example.com/")
@@ -174,6 +210,10 @@ class Worker:
                 "source",
                 f"echo {token} >/tmp/ram; echo {token} >/data/state; cat /proc/sys/kernel/random/boot_id",
             )
+            if writes:
+                before = int(
+                    self.run("source", "until test -s /tmp/count; do sleep 0.02; done; cat /tmp/count")
+                )
             if i % 2:
                 self.api("machines/source/pause", {})
             self.api("machines/source/capture", {"name": "point"})
@@ -189,6 +229,17 @@ class Worker:
             assert result.splitlines()[:4] == [token, token, boot, "copy"]
             assert abs(time.time() - int(result.splitlines()[4])) < 5
             assert int(result.splitlines()[5]) == cpus
+            if writes:
+                verified = self.run(
+                    "copy",
+                    f"""until test "$(cat /tmp/count)" -gt {before}; do sleep 0.02; done
+                    touch /tmp/freeze
+                    until test -s /tmp/frozen; do sleep 0.02; done
+                    cd /data && sha256sum -c /digest""",
+                )
+                assert verified == "record: OK"
+                assert int(self.run("source", "test ! -e /tmp/freeze; cat /tmp/count")) > before
+                print("Verified ongoing cross-disk writes and independent clone progress.", flush=True)
             self.run("copy", f"ping -c1 -W1 {src['address']} >/dev/null; echo separate >/data/state")
             assert self.run("source", "cat /data/state") == "changed"
             if gpu:
@@ -228,12 +279,28 @@ class Worker:
                     == "isolated"
                 )
                 self.remove_machine("island")
-            self.api("points/point", delete=True)
+            if i + 1 < cycles:
+                self.api("points/point", delete=True)
             print(
                 f"Verified clone {i + 1}/{cycles} including memory, clock, timers and private network.",
                 flush=True,
             )
         self.remove_machine("source")
+        point = self.api()["points"][0]
+        assert point["network_serial"] == first["serial"] and point["data_mib"] == 128
+        self.api("networks/first", delete=True)
+        replacement = self.api("networks", {"name": "first"})
+        assert replacement["serial"] != first["serial"]
+        clone = "points/point/clone"
+        assert "replaced" in self.api(clone, {"name": "stale"}, expect=400)
+        stale = {"name": "stale", "network": "first", "network_serial": first["serial"]}
+        assert "replaced" in self.api(clone, stale, expect=400)
+        assert not self.api()["machines"] and not self.api()["disks"]
+        self.api(clone, {**stale, "name": "chosen", "network_serial": replacement["serial"]})
+        assert self.run("chosen", "cat /data/state") == token
+        self.remove_machine("chosen")
+        self.api("points/point", delete=True)
+        print("Verified a replaced network requires an explicit choice before restore.", flush=True)
         assert not self.api()["machines"] and not self.api()["disks"] and not self.api()["points"]
 
 
@@ -241,6 +308,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path, default=Path.home() / "infrastructure/virtax")
     parser.add_argument("--gpu", action="store_true")
+    parser.add_argument(
+        "--writes", action="store_true", help="capture during sustained guest disk writes"
+    )
     parser.add_argument(
         "--console", action="store_true", help="test the UI with Playwright and Chromium"
     )
@@ -268,7 +338,7 @@ def main():
                     break
                 time.sleep(0.05)
             worker = Worker(home)
-            worker.test(args.gpu, args.internet, args.cycles, args.console, args.cpus)
+            worker.test(args.gpu, args.internet, args.cycles, args.console, args.cpus, args.writes)
         finally:
             if worker is not None:
                 with suppress(Exception):
