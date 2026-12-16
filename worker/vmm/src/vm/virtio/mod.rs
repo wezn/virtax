@@ -880,6 +880,7 @@ impl Transport {
                 .msix
                 .as_ref()
                 .with_context(|| format!("the state of {name} has no interrupts"))?,
+            device.slot,
         )?;
         let narrow = |value: u32| u16::try_from(value).context("a saved number is out of range");
         let byte = |value: u32| u8::try_from(value).context("a saved number is out of range");

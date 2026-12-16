@@ -128,6 +128,7 @@ impl Entry {
 }
 
 struct State {
+    requester: u32,
     enabled: bool,
     masked: bool,
     entries: Vec<Entry>,
@@ -135,7 +136,6 @@ struct State {
 }
 
 pub struct Msix {
-    requester: u32,
     routes: Arc<Routes>,
     vectors: Vec<Vector>,
     state: Mutex<State>,
@@ -159,9 +159,9 @@ impl Msix {
         let count = usize::from(count);
         Ok(Self {
             routes,
-            requester,
             vectors,
             state: Mutex::new(State {
+                requester,
                 enabled: false,
                 masked: false,
                 entries: vec![
@@ -298,7 +298,7 @@ impl Msix {
         let mut changes = Vec::new();
         for index in 0..state.entries.len() {
             let entry = state.entries[index];
-            let route = deliverable(state, &entry).then(|| entry.message(self.requester));
+            let route = deliverable(state, &entry).then(|| entry.message(state.requester));
             if route != entry.msi {
                 state.entries[index].msi = route;
                 changes.push((self.vectors[index].gsi, route));
@@ -335,21 +335,40 @@ impl Msix {
         }
     }
 
-    pub fn restore(&self, saved: &saved::Msix) -> anyhow::Result<()> {
-        let mut guard = lock(&self.state);
-        let state = &mut *guard;
+    pub fn restore(&self, saved: &saved::Msix, slot: u32) -> anyhow::Result<()> {
+        let mut state = lock(&self.state);
+        state.restore(saved, slot)?;
+        self.sync(&mut state);
+        Ok(())
+    }
+}
+
+impl State {
+    fn restore(&mut self, saved: &saved::Msix, slot: u32) -> anyhow::Result<()> {
+        // A prepared machine enumerates disks before nets. A hot-plugged
+        // disk can therefore change every later device's provisional slot.
+        // The ARM ITS routes by the saved PCI requester ID. Update it before
+        // publishing any routes or signaling pending vectors. A zero slot
+        // means an older image that restores devices in enumeration order.
         anyhow::ensure!(
-            saved.vectors.len() == state.entries.len(),
+            (slot as usize) < super::pci::SLOTS,
+            "invalid MSI-X slot {slot}"
+        );
+        if slot != 0 {
+            self.requester = slot << 3;
+        }
+        anyhow::ensure!(
+            saved.vectors.len() == self.entries.len(),
             "the state has {} interrupt vectors for a device that has {}",
             saved.vectors.len(),
-            state.entries.len()
+            self.entries.len()
         );
-        state.enabled = saved.enabled;
-        state.masked = saved.masked;
-        for ((entry, pending), vector) in state
+        self.enabled = saved.enabled;
+        self.masked = saved.masked;
+        for ((entry, pending), vector) in self
             .entries
             .iter_mut()
-            .zip(state.pending.iter_mut())
+            .zip(self.pending.iter_mut())
             .zip(&saved.vectors)
         {
             *entry = Entry {
@@ -361,7 +380,6 @@ impl Msix {
             };
             *pending = vector.pending;
         }
-        self.sync(state);
         Ok(())
     }
 }
@@ -380,5 +398,31 @@ impl Drop for Msix {
         }
         self.routes
             .update(self.vectors.iter().map(|vector| (vector.gsi, None)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupt_routes_follow_saved_slots_after_hotplug() {
+        let mut state = State {
+            requester: 4 << 3,
+            enabled: false,
+            masked: false,
+            entries: vec![Entry::default()],
+            pending: vec![false],
+        };
+        let saved = saved::Msix {
+            enabled: true,
+            masked: false,
+            vectors: vec![Default::default()],
+        };
+        state.restore(&saved, 0).unwrap();
+        assert_eq!(state.requester, 4 << 3);
+        state.restore(&saved, 3).unwrap();
+        assert_eq!(state.entries[0].message(state.requester).requester, 3 << 3);
+        assert!(state.restore(&saved, 32).is_err());
     }
 }
