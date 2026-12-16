@@ -47,10 +47,10 @@ Quickstart:
        virtax-install up cluster.toml
 
 Requirements:
-  - Target hosts: Ubuntu 24.04 x86_64 with systemd
+  - Target hosts: Ubuntu 24.04 with systemd, all matching the release (x86_64 or arm64)
   - Access: non-interactive SSH (~/.ssh/config, ssh-agent, ProxyJump) and passwordless sudo
-  - Workers: /dev/kvm, NVMe-oF storage (a file pool only in a cluster of one worker), and exactly
-    a kernel the release carries virtax_host.ko for (6.17 or later; no Debian kernel)
+  - Workers: /dev/kvm, NVMe-oF storage (a file pool only in a cluster of one worker), and
+    Linux 6.17 or later with 4 KiB pages and matching headers for the DKMS package
 
 State & Releases:
   - Generated cluster secrets (kek, node-key, default CA, operator api-key) are saved in

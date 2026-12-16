@@ -12,10 +12,11 @@ The license texts named below are in LICENSES/ in every archive and package of
 a release. In this repository, those of the licenses no file of it is under
 are kept in release/licenses/.
 
-Linux kernel (the guest kernel, bzImage)
+Linux kernel (the guest kernel, bzImage on x86_64 or Image on ARM64)
   Version 6.18.66, built unmodified from
   https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.66.tar.xz
-  with the configuration in guest/linux/config (see guest/linux/build).
+  with guest/linux/config and the matching architecture fragment
+  (see guest/linux/build).
   License: GPL-2.0-only, with the Linux-syscall-note (LICENSES/GPL-2.0-only.txt,
   LICENSES/Linux-syscall-note.txt).
   Its source is published beside every release, for as long as the release
@@ -26,14 +27,15 @@ Linux kernel (the guest kernel, bzImage)
   files, https://storage.googleapis.com/virtax-releases/releases/<version>/.
 
 The GNU C library and GCC's runtime library (in the guest's assets, beside
-init: libc.so.6, libm.so.6, ld-linux-x86-64.so.2 and libgcc_s.so.1)
+init, including ld-linux-x86-64.so.2 on x86_64 or ld-linux-aarch64.so.1
+on ARM64)
   Unmodified, from Ubuntu's packages libc6 2.39-0ubuntu8.12 (source package
   glibc) and libgcc-s1 14.2.0-4ubuntu2~24.04.1 (source package gcc-14), as
   the Ubuntu snapshot of 2026-12-01 has them (release/guest-libraries pins
   each file).
   Copyright (C) Free Software Foundation, Inc. and the GNU C library's and
   GCC's contributors.
-  License: libc.so.6, libm.so.6 and ld-linux-x86-64.so.2, LGPL-2.1-or-later
+  License: libc.so.6, libm.so.6 and the dynamic loader, LGPL-2.1-or-later
   (LICENSES/LGPL-2.1-or-later.txt); libgcc_s.so.1, GPL-3.0-or-later with the
   GCC Runtime Library Exception 3.1 (LICENSES/GPL-3.0-or-later.txt,
   LICENSES/GCC-exception-3.1.txt).
@@ -44,8 +46,10 @@ init: libc.so.6, libm.so.6, ld-linux-x86-64.so.2 and libgcc_s.so.1)
   files, as the kernel's source above.
 
 UEFI firmware (firmware.fd, for machines that boot with UEFI)
-  CLOUDHV.fd, the Cloud Hypervisor build of EDK II, from
+  On x86_64, CLOUDHV.fd, the Cloud Hypervisor build of EDK II, from
   https://github.com/cloud-hypervisor/edk2/releases/tag/ch-97eeb7b09
+  On ARM64, QEMU_EFI.fd from Ubuntu's qemu-efi-aarch64 2024.02-2ubuntu0.10.
+  The notices from this package are in LICENSES/edk2-ubuntu.txt.
   Copyright (c) 2019, TianoCore and contributors. All rights reserved.
   License: BSD-2-Clause-Patent (LICENSES/BSD-2-Clause-Patent.txt).
 

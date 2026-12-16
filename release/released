@@ -11,6 +11,8 @@ if [ $# -ne 1 ] || [ ! -d "$1" ]; then
     echo "usage: release/released <release directory>" >&2
     exit 2
 fi
+here=$(cd "$(dirname "$0")" && pwd)
+arch=$("$here/linux-arch" "$1")
 cd "$1"
 
 # Each pattern names exactly one file: the packages' names carry the version as a .deb's and a .rpm's version is
@@ -22,14 +24,14 @@ for pattern in \
     manifest.json \
     virtax-guest-libraries-source.tar \
     virtax-guest-linux-source.tar \
-    virtax-guest-x86_64.tar.gz \
+    virtax-guest-$arch.tar.gz \
     'virtax-host-dkms-*.noarch.rpm' \
     'virtax-host-dkms_*_all.deb' \
     virtax-install-darwin-arm64 \
-    virtax-install-linux-x86_64 \
-    virtax-server-linux-x86_64.tar.gz \
+    virtax-install-linux-$arch \
+    virtax-server-linux-$arch.tar.gz \
     vx-darwin-arm64.tar.gz \
-    vx-linux-x86_64.tar.gz; do
+    vx-linux-$arch.tar.gz; do
     # Word splitting and globbing on purpose: the pattern is matched against the directory.
     # shellcheck disable=SC2206
     found=($pattern)

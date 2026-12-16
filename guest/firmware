@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Fetch and verify the firmware for a native guest. Print the image digest,
+# which is part of the guest's source digest even when using a local mirror.
+set -euo pipefail
+dest=${1:?usage: guest/firmware OUTPUT}
+package=""
+case $(uname -m) in
+    x86_64)
+        url=https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd
+        digest=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
+        ;;
+    aarch64)
+        url=https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/e/edk2/qemu-efi-aarch64_2024.02-2ubuntu0.10_all.deb
+        package=fad8e80e929cd00dae8c5c8e5dd3ec85f37d9a832eea776957e5e2cf86ef2ab5
+        digest=d2d1228a664adbaed2148c2661e30c930af9bf09f03b6d5aa2a8bbc9cb5cab43
+        ;;
+    *) echo "unsupported guest architecture $(uname -m)" >&2; exit 1 ;;
+esac
+if [ -n "${VIRTAX_FIRMWARE_URL:-}" ]; then
+    url=$VIRTAX_FIRMWARE_URL
+    package=""
+fi
+digest=${VIRTAX_FIRMWARE_SHA256:-$digest}
+[[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid firmware digest" >&2; exit 1; }
+if ! { [ -f "$dest" ] && [ "$(sha256sum <"$dest" | cut -d' ' -f1)" = "$digest" ]; }; then
+    mkdir -p "$(dirname "$dest")"
+    work=$(mktemp -d "$dest.XXXXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    curl -fsSL --retry 3 -o "$work/download" "$url"
+    if [ -n "$package" ]; then
+        echo "$package  $work/download" | sha256sum --check --quiet
+        dpkg-deb -x "$work/download" "$work/package"
+        mv "$work/package/usr/share/qemu-efi-aarch64/QEMU_EFI.fd" "$work/firmware"
+    else
+        mv "$work/download" "$work/firmware"
+    fi
+    echo "$digest  $work/firmware" | sha256sum --check --quiet
+    mv "$work/firmware" "$dest"
+fi
+echo "$digest"

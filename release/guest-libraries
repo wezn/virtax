@@ -22,3 +22,12 @@ library libc.so.6 libc6_2.39-0ubuntu8.12_amd64.deb usr/lib/x86_64-linux-gnu/libc
 library libm.so.6 libc6_2.39-0ubuntu8.12_amd64.deb usr/lib/x86_64-linux-gnu/libm.so.6
 library ld-linux-x86-64.so.2 libc6_2.39-0ubuntu8.12_amd64.deb usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
 library libgcc_s.so.1 libgcc-s1_14.2.0-4ubuntu2~24.04.1_amd64.deb usr/lib/x86_64-linux-gnu/libgcc_s.so.1
+
+# ARM64 uses the same snapshot, glibc and GCC sources. release/guest-libraries-for
+# selects one architecture's binaries and libraries for the build and its check.
+arm64-binary 2578bc27d4e077f5e93c283d2502bc693c516d9590a20a27840b548a4d436820 pool/main/g/glibc/libc6_2.39-0ubuntu8.12_arm64.deb
+arm64-binary 5b191f79ad985a9a653dbba45214619f729f9178a9bdf92f7c68db06c50d070b pool/main/g/gcc-14/libgcc-s1_14.2.0-4ubuntu2~24.04.1_arm64.deb
+arm64-library libc.so.6 libc6_2.39-0ubuntu8.12_arm64.deb usr/lib/aarch64-linux-gnu/libc.so.6
+arm64-library libm.so.6 libc6_2.39-0ubuntu8.12_arm64.deb usr/lib/aarch64-linux-gnu/libm.so.6
+arm64-library ld-linux-aarch64.so.1 libc6_2.39-0ubuntu8.12_arm64.deb usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+arm64-library libgcc_s.so.1 libgcc-s1_14.2.0-4ubuntu2~24.04.1_arm64.deb usr/lib/aarch64-linux-gnu/libgcc_s.so.1

@@ -458,11 +458,15 @@ PYTHON
     local version
     version=$(sed -n 's/^version=//p' "$src/guest/linux/build")
     "$src/guest/linux/build" "$guestlinux"
-    install -m 0644 "$guestlinux/bzImage" "$out.part/guest-bzImage"
+    local image=bzImage
+    if [ "$(uname -m)" = aarch64 ]; then image=Image; fi
+    install -m 0644 "$guestlinux/$image" "$out.part/guest-bzImage"
     local library
     library=$("$src/guest/init/try/assets" "$out.part/assets" "$guestlinux/linux-$version" | tail -n 1)
     mkdir -p "$home/cache"
-    if ! { [ -f "$home/cache/firmware.fd" ] && echo "$firmware_sha256  $home/cache/firmware.fd" | sha256sum --check --quiet; }; then
+    if [ -x "$src/guest/firmware" ]; then
+        firmware_sha256=$("$src/guest/firmware" "$home/cache/firmware.fd")
+    elif ! { [ -f "$home/cache/firmware.fd" ] && echo "$firmware_sha256  $home/cache/firmware.fd" | sha256sum --check --quiet; }; then
         curl -fsSL --retry 3 -o "$home/cache/firmware.fd.part" "$firmware_url"
         echo "$firmware_sha256  $home/cache/firmware.fd.part" | sha256sum --check --quiet
         mv "$home/cache/firmware.fd.part" "$home/cache/firmware.fd"
@@ -474,9 +478,9 @@ PYTHON
     local guest_source="" guest_files="" guest_release=""
     if [ -x "$src/guest/init/try/source" ]; then
         guest_source=$("$src/guest/init/try/source" "firmware $firmware_sha256")
-        guest_files=$(cd "$out.part" && { find assets -type f; echo firmware.fd; echo bzImage; } | LC_ALL=C sort |
+        guest_files=$(cd "$out.part" && { find assets -type f; echo firmware.fd; echo "$image"; } | LC_ALL=C sort |
             while read -r file; do
-                case "$file" in bzImage) printf '%s  bzImage\n' "$(sha256sum <guest-bzImage | cut -d' ' -f1)" ;; *) sha256sum "$file" ;; esac
+                case "$file" in "$image") printf '%s  %s\n' "$(sha256sum <guest-bzImage | cut -d' ' -f1)" "$image" ;; *) sha256sum "$file" ;; esac
             done | sha256sum | cut -d' ' -f1)
         guest_release=$(guest_against_release "$guest_source" "$guest_files")
     fi

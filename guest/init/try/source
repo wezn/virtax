@@ -103,7 +103,7 @@ if [ "$mode" = crates ]; then
 fi
 
 covered=$({
-    printf '%s\n' Cargo.lock Cargo.toml rust-toolchain.toml .cargo guest/crates guest/init/builder guest/init/try guest/linux
+    printf '%s\n' Cargo.lock Cargo.toml rust-toolchain.toml .cargo guest/crates guest/firmware guest/init/builder guest/init/try guest/linux
     printf '%s\n' "$own"
 } | LC_ALL=C sort -u)
 if [ "$mode" = paths ]; then

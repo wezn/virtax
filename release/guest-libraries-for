@@ -1,0 +1,8 @@
+#!/bin/sh
+# Select from release/guest-libraries on stdin. The source pins are common.
+set -eu
+case "$1" in
+    x86_64) sed '/^arm64-/d' ;;
+    arm64) sed -e '/^binary /d' -e '/^library /d' -e 's/^arm64-//' ;;
+    *) echo "unsupported guest library architecture: $1" >&2; exit 1 ;;
+esac

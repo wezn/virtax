@@ -397,6 +397,24 @@ ensure_packages() {
     fi
 }
 
+# Shared with virtax-install's preflight. A manifest without linux_arch is
+# from the x86-only releases. The host module ABI counts 4 KiB pages.
+check_architecture() {
+    case "$(uname -m)" in
+        x86_64) linux_arch=x86_64; kernel_image=bzImage ;;
+        aarch64) linux_arch=arm64; kernel_image=Image ;;
+        *) echo "unsupported architecture: $(uname -m)" >&2; return 1 ;;
+    esac
+    if [ "$linux_arch" != "${1:-x86_64}" ]; then
+        echo "this host needs a Linux $linux_arch release, got ${1:-x86_64}" >&2
+        return 1
+    fi
+    if [ "$2" = worker ] && [ "$(getconf PAGESIZE)" != 4096 ]; then
+        echo "Virtax workers require a kernel with 4 KiB pages" >&2
+        return 1
+    fi
+}
+
 fetch_sums() {
     curl -fsSL --retry 3 -o "$scratch/SHA256SUMS" "$release_url/SHA256SUMS"
 }
@@ -543,7 +561,7 @@ install_server_bundle() {
 
     local unpack=$scratch/server
     mkdir -p "$unpack"
-    fetch_verified "virtax-server-linux-x86_64.tar.gz" "$scratch/server.tar.gz"
+    fetch_verified "virtax-server-linux-$linux_arch.tar.gz" "$scratch/server.tar.gz"
     tar -xzf "$scratch/server.tar.gz" -C "$unpack"
 
     local lines=$scratch/installed-server
@@ -615,8 +633,6 @@ kernel_new_enough() {
 # release that has none (one before 0.1.10) is refused before anything on the host is changed, and so is a host the
 # module cannot be built on.
 check_worker_kernel() {
-    fetch_sums
-    fetch_verified "manifest.json" "$scratch/manifest.json"
     if [ -z "$(manifest_string host_module_deb)" ]; then
         echo "release $version carries no package of the host module's source, and this installer installs the module only from that package: install release $version with its own virtax-install" >&2
         exit 1
@@ -956,11 +972,11 @@ install_guest_bundle() {
     local staging=/usr/share/virtax/guest.new
     rm -rf "$staging"
     mkdir -p "$staging"
-    fetch_verified "virtax-guest-x86_64.tar.gz" "$scratch/guest.tar.gz"
+    fetch_verified "virtax-guest-$linux_arch.tar.gz" "$scratch/guest.tar.gz"
     tar -xzf "$scratch/guest.tar.gz" -C "$staging"
 
-    if [ ! -f "$staging/bzImage" ] || [ ! -f "$staging/manifest" ]; then
-        echo "guest bundle is missing bzImage or manifest" >&2
+    if [ ! -f "$staging/$kernel_image" ] || [ ! -f "$staging/firmware.fd" ] || [ ! -f "$staging/manifest" ]; then
+        echo "guest bundle is missing $kernel_image, firmware.fd or manifest" >&2
         exit 1
     fi
 
@@ -1147,23 +1163,28 @@ fi
 
 # A worker the host module cannot be built on from the release's package, or a release without one, is refused before
 # anything on it is changed.
-kernel_checked=0
-if [ "$role" = "worker" ]; then
+if [ "$role" = worker ]; then
     kernel_new_enough "$(uname -r)" || exit 1
-    if command -v curl >/dev/null 2>&1; then
-        check_worker_kernel
-        kernel_checked=1
-    fi
+fi
+
+# Check the exact release before installing files. virtax-install has
+# already checked every host, including those that still need curl.
+check_release() {
+    fetch_sums
+    fetch_verified "manifest.json" "$scratch/manifest.json"
+    check_architecture "$(manifest_string linux_arch)" "$role" || exit 1
+    if [ "$role" = worker ]; then check_worker_kernel; fi
+}
+checked=0
+if command -v curl >/dev/null 2>&1; then
+    check_release
+    checked=1
 fi
 
 mkdir -p /etc/virtax /var/lib/virtax /usr/share/virtax
 chmod 0700 /etc/virtax
-
 ensure_packages
-if [ "$role" = "worker" ] && [ "$kernel_checked" -eq 0 ]; then
-    check_worker_kernel
-fi
-fetch_sums
+if [ "$checked" -eq 0 ]; then check_release; fi
 install_server_bundle
 
 if [ "$role" = "worker" ]; then
@@ -1171,8 +1192,10 @@ if [ "$role" = "worker" ]; then
     if ! grep -q '^virtax_host ' /proc/modules; then
         /sbin/modprobe virtax_host
     fi
-    ensure_amd_avic
-    ensure_intel_apicv
+    if [ "$linux_arch" = x86_64 ]; then
+        ensure_amd_avic
+        ensure_intel_apicv
+    fi
     ensure_bpffs
     install_guest_bundle
 fi

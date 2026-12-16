@@ -21,6 +21,8 @@ echo "the kernel" >"$scratch/linux-1.0/Makefile"
 tar --sort=name --mtime=@0 --owner=0 --group=0 -C "$scratch" -cJf "$scratch/linux-1.0.tar.xz" linux-1.0
 printf '#!/bin/bash\nversion=1.0\nsha256=%s\n' "$(sha256sum <"$scratch/linux-1.0.tar.xz" | cut -d' ' -f1)" >"$repo/guest/linux/build"
 echo "CONFIG_ONE=y" >"$repo/guest/linux/config"
+echo "CONFIG_X86_64=y" >"$repo/guest/linux/config.x86_64"
+echo "CONFIG_ARM64=y" >"$repo/guest/linux/config.aarch64"
 # The open parts' license, and each part's LICENSE (the Rust SDK's is its parent's, sdk/LICENSE).
 echo "the apache text" >"$repo/LICENSES/Apache-2.0.txt"
 for part in sdk/typescript sdk client cluster/protocol control/api machine; do
@@ -152,7 +154,7 @@ tar -C "$texts" -czf "$whole/LICENSES.tar.gz" LICENSES
 
 mkdir -p "$scratch/source/guest/linux"
 cp "$scratch/linux-1.0.tar.xz" "$scratch/source/"
-cp "$repo/guest/linux/build" "$repo/guest/linux/config" "$scratch/source/guest/linux/"
+cp "$repo/guest/linux/build" "$repo/guest/linux/config"* "$scratch/source/guest/linux/"
 tar -C "$scratch/source" -cf "$whole/virtax-guest-linux-source.tar" linux-1.0.tar.xz guest
 tar -C "$snapshot/pool/m/made" -cf "$whole/virtax-guest-libraries-source.tar" made_1.0.dsc made_1.0.orig.tar.xz
 

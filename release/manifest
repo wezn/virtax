@@ -17,7 +17,11 @@ if not commit:
     sys.exit("release: the commit the release is built from is empty: manifest.json is not written")
 if not re.fullmatch(r"[A-Za-z0-9._/-]+", source_ref):
     sys.exit(f"release: the source ref {source_ref!r} is not a branch's name: manifest.json is not written")
+linux_arch = os.environ.get("VIRTAX_LINUX_ARCH", "x86_64")
+if linux_arch not in ("arm64", "x86_64"):
+    sys.exit("release: unsupported Linux architecture")
 manifest = {
+    "linux_arch": linux_arch,
     "version": version,
     "commit": commit,
     "source_ref": source_ref,

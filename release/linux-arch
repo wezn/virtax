@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""Linux target of a native build, or of an existing release directory."""
+import json
+import os
+from pathlib import Path
+import sys
+
+if len(sys.argv) == 1:
+    arch = {"x86_64": "x86_64", "aarch64": "arm64"}.get(os.uname().machine)
+elif len(sys.argv) == 2:
+    manifest = Path(sys.argv[1]) / "manifest.json"
+    # Before the first arm64 bundle all Linux releases were x86_64.
+    arch = json.loads(manifest.read_text()).get("linux_arch", "x86_64") if manifest.exists() else "x86_64"
+else:
+    sys.exit("usage: release/linux-arch [RELEASE-DIRECTORY]")
+if arch not in ("x86_64", "arm64"):
+    sys.exit("unsupported Linux architecture")
+print(arch)

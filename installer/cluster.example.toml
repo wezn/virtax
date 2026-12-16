@@ -197,7 +197,8 @@ at = "192.0.2.10"
 # -----------------------------------------------------------------------------
 # Worker nodes (optional — omit to test a control-only cluster first)
 # -----------------------------------------------------------------------------
-# Ubuntu 24.04 x86_64 hosts with KVM (/dev/kvm) and a kernel of 6.17 or later.
+# Ubuntu 24.04 hosts matching the release (x86_64 or arm64), with KVM (/dev/kvm)
+# and a kernel of 6.17 or later with 4 KiB pages.
 # The host module is built on the worker by DKMS from the release's package of
 # its source, whatever the kernel, and `up` adds the kernel's headers and its
 # compiler when they are not there. Checked in preflight.

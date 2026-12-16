@@ -13,13 +13,16 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 out="$repo/dist/$version"
 
-if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
-    echo "release/build must run on Linux x86_64 (use release/build-cli on macOS for client binaries)" >&2
+if [ "$(uname -s)" != Linux ]; then
+    echo "release/build needs Linux (use release/build-cli on macOS for client binaries)" >&2
     exit 1
 fi
-
-firmware_url=${VIRTAX_FIRMWARE_URL:-https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd}
-firmware_sha256=${VIRTAX_FIRMWARE_SHA256:-dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624}
+arch=$("$here/linux-arch")
+machine=$(uname -m)
+case "$arch" in
+    arm64) image=Image ;;
+    x86_64) image=bzImage ;;
+esac
 
 say() {
     printf 'release: %s\n' "$*"
@@ -88,16 +91,16 @@ host_module_source=$("$here/build-host-dkms" "$version" "$out")
 say "the host module's source is sha256 $host_module_source"
 host_module_deb=$(cd "$out" && ls virtax-host-dkms_*_all.deb)
 package_digest=$("$here/package-digest" "$host_module_source")
-passed=$(awk -v package="package=$package_digest" '$1 == package' "$here/module-passed")
+passed=$(awk -v package="package=$package_digest" -v arch="arch=$machine" '$1 == package && $NF == arch' "$here/module-passed")
 if [ -z "$passed" ]; then
-    echo "release/module-passed holds no pass of the module's gate for this package (source $host_module_source, package $package_digest: the source with the dkms.conf and the scripts the package runs as root): run worker/kernel/try/gate and commit the line it writes there; a release publishes no package the module's tests did not run against" >&2
+    echo "release/module-passed holds no $machine pass of the module's gate for this package (source $host_module_source, package $package_digest: the source with the dkms.conf and the scripts the package runs as root): run worker/kernel/try/gate and commit the line it writes there; a release publishes no package the module's tests did not run against" >&2
     exit 1
 fi
 while read -r line; do
     say "the module's gate passed this source: $line"
 done <<<"$passed"
 
-say "packaging virtax-server-linux-x86_64.tar.gz"
+say "packaging virtax-server-linux-$arch.tar.gz"
 server_stage="$scratch/server"
 mkdir -p "$server_stage/bin" "$server_stage/systemd"
 for bin in virtax-control virtax-console virtax-worker virtax-vmm virtax-ingress; do
@@ -107,8 +110,11 @@ install -m 0755 "$repo/installer/node/install-node.sh" "$server_stage/install-no
 for unit in "$repo"/installer/node/systemd/*.service; do
     install -m 0644 "$unit" "$server_stage/systemd/$(basename "$unit")"
 done
+if [ "$image" != bzImage ]; then
+    sed -i "s|/guest/bzImage|/guest/$image|g" "$server_stage/systemd/virtax-worker.service"
+fi
 "$here/license-files" "$server_stage"
-tar -C "$server_stage" -czf "$out/virtax-server-linux-x86_64.tar.gz" .
+tar -C "$server_stage" -czf "$out/virtax-server-linux-$arch.tar.gz" .
 
 say "building guest kernel and assets"
 guest_linux_dir=${VIRTAX_GUEST_LINUX:-$target_dir/guestlinux}
@@ -117,19 +123,13 @@ guest_linux_version=$(sed -n 's/^version=//p' "$repo/guest/linux/build")
 
 guest_stage="$scratch/guest"
 mkdir -p "$guest_stage"
-install -m 0644 "$guest_linux_dir/bzImage" "$guest_stage/bzImage"
+install -m 0644 "$guest_linux_dir/$image" "$guest_stage/$image"
 guest_library=$("$repo/guest/init/try/assets" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version" | tail -n 1)
 say "proving the guest's files change only with the guest's crates"
 "$repo/guest/init/try/steady" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version"
 
-firmware_cache="$target_dir/release-cache/firmware.fd"
-mkdir -p "$(dirname "$firmware_cache")"
-if ! { [ -f "$firmware_cache" ] && echo "$firmware_sha256  $firmware_cache" | sha256sum --check --quiet; }; then
-    say "downloading pinned UEFI firmware"
-    curl -fsSL --retry 3 -o "$firmware_cache.part" "$firmware_url"
-    echo "$firmware_sha256  $firmware_cache.part" | sha256sum --check --quiet
-    mv "$firmware_cache.part" "$firmware_cache"
-fi
+firmware_cache="$target_dir/release-cache/firmware-$arch.fd"
+firmware_sha256=$("$repo/guest/firmware" "$firmware_cache")
 install -m 0644 "$firmware_cache" "$guest_stage/firmware.fd"
 printf 'VIRTAX_GUEST_LIBRARY=%s\n' "$guest_library" >"$guest_stage/manifest"
 
@@ -181,9 +181,9 @@ say "guest: $guest_change"
 
 # The license texts go in only now: they are no part of the guest's files (guest_files above, which a release compares
 # with the release before and the rollout tool with its own build) and the worker reads none of them.
-say "packaging virtax-guest-x86_64.tar.gz"
+say "packaging virtax-guest-$arch.tar.gz"
 "$here/license-files" "$guest_stage"
-tar -C "$guest_stage" -czf "$out/virtax-guest-x86_64.tar.gz" .
+tar -C "$guest_stage" -czf "$out/virtax-guest-$arch.tar.gz" .
 
 # The guest kernel is GPL-2.0-only: its source goes beside every release, the very tarball the build used (its sha256
 # checked again against the pin of guest/linux/build at this commit), with the configuration and the script it was
@@ -196,9 +196,11 @@ echo "$linux_sha256  $linux_archive" | sha256sum --check --quiet ||
 linux_stage="$scratch/linux-source"
 mkdir -p "$linux_stage/guest/linux"
 install -m 0644 "$linux_archive" "$linux_stage/linux-$guest_linux_version.tar.xz"
-git show HEAD:guest/linux/config >"$linux_stage/guest/linux/config"
+for fragment in config config.x86_64 config.aarch64; do
+    git show "HEAD:guest/linux/$fragment" >"$linux_stage/guest/linux/$fragment"
+    chmod 0644 "$linux_stage/guest/linux/$fragment"
+done
 git show HEAD:guest/linux/build >"$linux_stage/guest/linux/build"
-chmod 0644 "$linux_stage/guest/linux/config"
 chmod 0755 "$linux_stage/guest/linux/build"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$linux_stage" \
     -cf "$out/virtax-guest-linux-source.tar" "linux-$guest_linux_version.tar.xz" guest
@@ -208,17 +210,20 @@ tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$linux_stage"
 # release/guest-libraries, goes beside every release too.
 say "packaging virtax-guest-libraries-source.tar, the source of the guest's C and runtime libraries"
 guest_libraries_cache="$target_dir/release-cache/guest-libraries"
-mapfile -t guest_libraries_source < <("$here/guest-libraries-fetch" "$here/guest-libraries" "$guest_libraries_cache" source)
+pins=$scratch/pins
+"$here/guest-libraries-for" "$arch" <"$here/guest-libraries" >"$pins"
+"$here/guest-libraries-fetch" "$pins" "$guest_libraries_cache" source >"$scratch/sources"
+mapfile -t guest_libraries_source <"$scratch/sources"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$guest_libraries_cache" \
     -cf "$out/virtax-guest-libraries-source.tar" "${guest_libraries_source[@]##*/}"
 
-say "packaging vx and virtax-install for linux-x86_64"
+say "packaging vx and virtax-install for linux-$arch"
 cli_stage="$scratch/cli"
 mkdir -p "$cli_stage"
 install -m 0755 "$bin_dir/vx" "$cli_stage/vx"
 "$here/license-files" "$cli_stage"
-tar -C "$cli_stage" -czf "$out/vx-linux-x86_64.tar.gz" vx LICENSE LICENSES NOTICE
-install -m 0755 "$bin_dir/virtax-install" "$out/virtax-install-linux-x86_64"
+tar -C "$cli_stage" -czf "$out/vx-linux-$arch.tar.gz" vx LICENSE LICENSES NOTICE
+install -m 0755 "$bin_dir/virtax-install" "$out/virtax-install-linux-$arch"
 
 say "packaging virtax (TypeScript)"
 "$here/build-sdk" "$version"
@@ -233,7 +238,7 @@ say "packaging virtax, the Rust SDK"
 say "writing manifest.json and SHA256SUMS"
 # The branch the build is made from (main for a release; a preview's own branch, which its version names).
 source_ref=$("$here/preview" source-ref "$version" "${VIRTAX_SOURCE_REF:-$(git rev-parse --abbrev-ref HEAD)}")
-VIRTAX_APPLIES=$applies "$here/manifest" "$out/manifest.json" "$version" "$commit" "$source_ref" "$cluster" \
+VIRTAX_LINUX_ARCH=$arch VIRTAX_APPLIES=$applies "$here/manifest" "$out/manifest.json" "$version" "$commit" "$source_ref" "$cluster" \
     "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb"
 
 (
@@ -253,7 +258,7 @@ check_dir="$repo/dist/check-$version"
 rm -rf "$check_dir"
 mkdir -p "$check_dir/guest-libraries"
 "$here/published-files" --sources >"$check_dir/package-sources.json"
-"$here/guest-libraries-fetch" "$here/guest-libraries" "$guest_libraries_cache" binary | xargs -d '\n' cp -t "$check_dir/guest-libraries"
+"$here/guest-libraries-fetch" "$pins" "$guest_libraries_cache" binary | xargs -d '\n' cp -t "$check_dir/guest-libraries"
 VIRTAX_GUEST_LIBRARIES_CACHE=$check_dir/guest-libraries "$here/carries-licenses" --sources "$check_dir/package-sources.json" "$out"
 
 say "done: $out"

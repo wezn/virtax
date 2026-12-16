@@ -4,18 +4,9 @@ control_files=/var/tmp/virtax-control
 
 declare -A addresses=([worker-0]=10.20.63.20 [worker-1]=10.20.63.21)
 
-firmware_url=${VIRTAX_FIRMWARE_URL-https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd}
-firmware_sha256=${VIRTAX_FIRMWARE_SHA256-dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624}
-
 firmware() {
-    [ -n "$firmware_url" ] || return 0
-    [ -n "$firmware_sha256" ] || { echo "VIRTAX_FIRMWARE_URL is given without VIRTAX_FIRMWARE_SHA256" >&2; exit 1; }
-    local file=$cache/firmware.fd
-    if ! { [ -f "$file" ] && echo "$firmware_sha256  $file" | sha256sum --check --quiet; }; then
-        curl -fsSL --retry 3 -o "$file.part" "$firmware_url"
-        echo "$firmware_sha256  $file.part" | sha256sum --check --quiet || { echo "the firmware at $firmware_url is not the one pinned" >&2; exit 1; }
-        mv "$file.part" "$file"
-    fi
+    [ -n "${VIRTAX_FIRMWARE_URL-native}" ] || return 0
+    "$repository/guest/firmware" "$cache/firmware.fd" >/dev/null
 }
 
 guest() {
@@ -29,7 +20,9 @@ guest() {
     fi
     version=$(sed -n 's/^version=//p' "$repository/guest/linux/build")
     "$repository/guest/linux/build" "$work" >&2
-    cp "$work/bzImage" "$cache/guest-bzImage"
+    local image=bzImage
+    if [ "$(uname -m)" = aarch64 ]; then image=Image; fi
+    cp "$work/$image" "$cache/guest-bzImage"
     rm -rf "$assets"
     library=$("$repository/guest/init/try/assets" "$assets" "$work/linux-$version" | tail -n 1)
 }
@@ -61,7 +54,7 @@ ship_control() {
         ssh "$host" "umask 077 && cat >$remote/bin/api-key"
     tar -C "$cache/control" -czf - grpcurl proto | ssh "$host" "tar -C $remote/bin -xzf -"
     scp -q "$cache/guest-bzImage" "$host:$remote/bin/guest-bzImage"
-    if [ -n "$firmware_url" ]; then
+    if [ -n "${VIRTAX_FIRMWARE_URL-native}" ]; then
         scp -q "$cache/firmware.fd" "$host:$remote/bin/firmware.fd"
     fi
     tar -C "$cache" -czf - assets | ssh "$host" "tar -C $remote/bin -xzf -"

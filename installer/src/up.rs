@@ -22,8 +22,19 @@ const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(120);
 const HOLDS_APART: Duration = Duration::from_secs(5);
 const HOLDS_POLL: Duration = Duration::from_secs(2);
 
+#[derive(Debug, Deserialize, Default)]
+enum LinuxArch {
+    #[default]
+    #[serde(rename = "x86_64")]
+    X86,
+    #[serde(rename = "arm64")]
+    Arm64,
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReleaseManifest {
+    #[serde(default)]
+    linux_arch: LinuxArch,
     pub(crate) version: String,
     #[allow(dead_code)]
     guest_library: String,
@@ -104,6 +115,19 @@ pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
 }
 
 impl ReleaseManifest {
+    pub(crate) fn architecture_check(&self, role: &str) -> String {
+        let function = install_node_function("check_architecture")
+            .expect("install-node.sh defines check_architecture");
+        let arch = match self.linux_arch {
+            LinuxArch::X86 => "x86_64",
+            LinuxArch::Arm64 => "arm64",
+        };
+        format!(
+            "{function}check_architecture {arch} {} || exit 1\n",
+            shell_quote(role)
+        )
+    }
+
     pub(crate) fn knows(&self, key: &str) -> bool {
         self.knows.iter().any(|known| known == key)
     }
@@ -443,10 +467,11 @@ async fn preflight(
         }
     }
     let strict_checks = |role: &str| {
-        strict
-            .iter()
-            .map(|key| strict_check(key, role, &manifest.version))
-            .collect::<String>()
+        let mut script = manifest.architecture_check(role);
+        for key in &strict {
+            script.push_str(&strict_check(key, role, &manifest.version));
+        }
+        script
     };
     let mut ask = |name: &str| {
         asked
@@ -801,14 +826,13 @@ async fn preflight_host(
     let mut script = String::from(
         r#"set -eu
 sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit 1; }
-arch=$(uname -m)
-[ "$arch" = "x86_64" ] || { echo "unsupported architecture: $arch (need x86_64)" >&2; exit 1; }
 os_id=$(. /etc/os-release && echo "${ID:-}")
 case "$os_id" in ubuntu|debian) ;; *) echo "unsupported OS: $os_id (need ubuntu or debian)" >&2; exit 1 ;; esac
 command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required" >&2; exit 1; }
 "#,
     );
 
+    script.push_str(strict_checks);
     if let Some(kernel_check) = worker_kernel {
         script.push_str(
             r#"[ -e /dev/kvm ] || { echo "/dev/kvm is missing on worker host" >&2; exit 1; }
@@ -817,8 +841,6 @@ command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required"
         script.push_str(WAY_BACK_CHECK);
         script.push_str(kernel_check);
     }
-    script.push_str(strict_checks);
-
     let output = ssh::run_stdin(target, "sh -s", script.as_bytes())
         .await
         .with_context(|| format!("preflight failed on node '{name}' ({target})"))?;

@@ -82,7 +82,10 @@ pub(crate) fn install_node_as_worker(
     };
     let record = |name: &str| format!("echo {name} \"$@\" >> {}; exit 0", called.display());
     script("id", "echo 0");
-    script("uname", &format!("echo {running}"));
+    script(
+        "uname",
+        &format!(r#"if [ "$1" = -m ]; then echo x86_64; else echo {running}; fi"#),
+    );
     script("dpkg", "exit 0");
     script(
         "curl",
@@ -204,4 +207,38 @@ fn every_worker_the_preflight_finds_wrong_is_named_in_one_refusal() {
     );
     assert!(said.contains("'w1'") && said.contains("'w2'"), "{said}");
     assert!(crate::up::preflight_refusal(Vec::new()).is_ok());
+}
+
+#[test]
+fn all_nodes_must_match_the_release_and_workers_need_four_kib_pages() {
+    let legacy = r#"{"version":"old","guest_library":"g"}"#;
+    let arm = r#"{"version":"new","guest_library":"g","linux_arch":"arm64"}"#;
+    let intel = r#"{"version":"new","guest_library":"g","linux_arch":"x86_64"}"#;
+    for (json, cpu, role, page, passes) in [
+        (legacy, "x86_64", "control", 4096, true),
+        (legacy, "aarch64", "worker", 4096, false),
+        (arm, "aarch64", "control", 65536, true),
+        (arm, "aarch64", "worker", 4096, true),
+        (arm, "aarch64", "worker", 65536, false),
+        (arm, "x86_64", "ingress", 4096, false),
+        (intel, "x86_64", "worker", 4096, true),
+        (intel, "aarch64", "control", 4096, false),
+        (intel, "riscv64", "ingress", 4096, false),
+    ] {
+        let manifest: ReleaseManifest = serde_json::from_str(json).expect("manifest");
+        let result = Command::new("sh")
+            .arg("-ec")
+            .arg(format!(
+                "uname() {{ echo {cpu}; }}\ngetconf() {{ echo {page}; }}\n{}",
+                manifest.architecture_check(role)
+            ))
+            .output()
+            .expect("preflight runs");
+        assert_eq!(
+            result.status.success(),
+            passes,
+            "{json} {cpu} {role} {page}: {result:?}"
+        );
+    }
+    assert!(serde_json::from_str::<ReleaseManifest>(&arm.replace("arm64", "unknown")).is_err());
 }
