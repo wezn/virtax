@@ -1,0 +1,178 @@
+#!/usr/bin/python3 -I
+"""Upgrade a private evaluation cluster from a trusted native release."""
+
+import contextlib
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+# State, imported images, login secrets and CLI credentials stay in place.
+FILES = (
+    "bin",
+    "lib",
+    "guest",
+    "manifest.json",
+    "SHA256SUMS",
+    "alpine.tar.gz",
+    "LICENSE",
+    "LICENSES",
+    "NOTICE",
+    "README.md",
+)
+
+
+def check_bundle(base, stage):
+    old, new = (json.loads((d / "manifest.json").read_text()) for d in (base, stage))
+    if new["linux_arch"] != old["linux_arch"]:
+        raise SystemExit("The installed and new Linux architectures differ.")
+    before, after = old["applies"], new["applies"]
+    if (
+        after["from"] > before["from"]
+        or after["to"] < before["to"]
+        or not set(old["knows"]).issubset(new["knows"])
+    ):
+        raise SystemExit("The release does not cover the installed cluster rules.")
+    for name in FILES:
+        for path in (stage / name, base / name):
+            if (
+                not path.exists()
+                or path.is_symlink()
+                or path.stat().st_uid != os.getuid()
+            ):
+                raise SystemExit(
+                    f"Expected a file or directory owned by this user at {path}"
+                )
+
+    # A hibernated machine or a point may still refer to an earlier init.
+    for library in (base / "guest/assets/init").iterdir():
+        if re.fullmatch("[0-9a-f]{64}", library.name):
+            if (
+                library.is_symlink()
+                or hashlib.sha256(library.read_bytes()).hexdigest() != library.name
+            ):
+                raise SystemExit(f"Invalid guest library {library.name}")
+            target = stage / "guest/assets/init" / library.name
+            if not target.exists():
+                shutil.copyfile(library, target)
+    print(f"Upgrading {old['version']} to {new['version']}", flush=True)
+
+
+def exchange(a, b):
+    # Both directories are on the installation's filesystem. Linux swaps
+    # two names atomically, including non-empty directories.
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    if (
+        rename(-100, os.fsencode(a), -100, os.fsencode(b), 2) != 0
+    ):  # AT_FDCWD, RENAME_EXCHANGE
+        n = ctypes.get_errno()
+        raise OSError(n, os.strerror(n), a, None, b)
+
+
+def activate(base, stage):
+    # Called under sudo only to use the same lock and stop path as the
+    # installed supervisor. Drop privileges before touching the release.
+    owner = base.stat()
+    state = base / "state"
+    if (
+        not owner.st_uid
+        or str(owner.st_uid) != os.environ.get("SUDO_UID")
+        or state.is_symlink()
+        or state.stat().st_uid
+        or state.stat().st_mode & 0o077
+    ):
+        raise SystemExit(
+            "Expected an initialized private installation owned by the calling user."
+        )
+    with (state / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        manage = runpy.run_path(str(base / "lib/manage.py"))
+        running = manage["current"]()
+        if running:
+            if not (state / "ready").is_file():
+                raise SystemExit("Cluster startup or shutdown in progress.")
+            manage["stop"]()
+        if (state / "ready").exists() or manage["current"]():
+            raise SystemExit("Cannot verify a clean shutdown. No files replaced.")
+        os.setgroups([])
+        os.setgid(owner.st_gid)
+        os.setuid(owner.st_uid)
+        if running:
+            (stage / ".restart").touch()
+        with contextlib.ExitStack() as undo:
+            for name in FILES:
+                exchange(base / name, stage / name)
+                undo.callback(exchange, base / name, stage / name)
+            undo.pop_all()
+
+
+def main(args):
+    os.umask(0o077)
+    if not os.geteuid() and len(args) == 3 and args[0] == "--activate":
+        activate(Path(args[1]), Path(args[2]))
+        return
+    if not os.geteuid() or len(args) not in (1, 2):
+        raise SystemExit(
+            "usage: worker/single-host/upgrade RELEASE_DIRECTORY [DESTINATION]"
+        )
+    base = (
+        Path(args[1] if len(args) == 2 else "~/infrastructure/virtax-cluster")
+        .expanduser()
+        .resolve()
+    )
+    if base.stat().st_uid != os.getuid() or base.stat().st_mode & 0o077:
+        raise SystemExit("Use a private installation owned by your user.")
+    if not (base / "state").is_dir() or not (base / "client/client-secret").is_file():
+        raise SystemExit(
+            "Expected a single-host cluster that has already been started."
+        )
+    # Serialize staging too. Never interrupt a running guest for a bad bundle.
+    directory = os.open(base, os.O_DIRECTORY)
+    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    backup = Path(tempfile.mkdtemp(prefix="previous-", dir=base))
+    stage = backup / "release"
+    try:
+        subprocess.run(
+            [HERE / "install", args[0], stage],
+            env=dict(os.environ, VIRTAX_TRY_CACHE=str(base)),
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        check_bundle(base, stage)
+        shutil.rmtree(stage / "client")
+    except BaseException:
+        shutil.rmtree(backup)
+        raise
+    subprocess.run(
+        [
+            "sudo",
+            "-n",
+            "--",
+            sys.executable,
+            "-I",
+            Path(__file__).resolve(),
+            "--activate",
+            base,
+            stage,
+        ],
+        check=True,
+    )
+    print(f"Previous release files kept at {stage}", flush=True)
+    if (stage / ".restart").exists():
+        subprocess.run([base / "bin/vx-cluster", "start"], check=True)
+        (stage / ".restart").unlink()
+    else:
+        print("Upgraded. Cluster remains stopped.")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

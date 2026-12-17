@@ -1,0 +1,174 @@
+#!/usr/bin/python3 -I
+"""Test the installed two-worker cluster with temporary resources of our own."""
+
+import json
+import os
+import platform
+import secrets
+import subprocess
+import sys
+import time
+
+CLI = sys.argv[1] if len(sys.argv) > 1 else "vx-cluster"
+IMAGE = "10.79.0.10:5443/local/alpine:latest"
+
+
+def vx(*args):
+    result = subprocess.check_output([CLI, "--json", *args], timeout=180)
+    return json.loads(result or "{}")
+
+
+def guest(machine, script):
+    return subprocess.check_output(
+        [CLI, "machine", "exec", machine, "--", "sh", "-ec", script],
+        text=True,
+        timeout=40,
+    ).strip()
+
+
+def running(machine):
+    vx("machine", "wait", machine, "running")
+    assert guest(machine, "uname -m") == platform.machine()
+
+
+def main():
+    if os.geteuid() == 0 or not __debug__:
+        raise SystemExit("Run as the installation owner with assertions enabled.")
+    label = "try-" + secrets.token_hex(6)
+    created = []
+
+    def make(kind, action, *args, suffix=""):
+        obj = vx(
+            "machine" if action == "capture" else kind,
+            action,
+            *args,
+            "--name",
+            label + suffix,
+        )
+        created.append((kind, obj["id"]))
+        print(f"Created {kind} {obj['id']} for {label}", flush=True)
+        return obj["id"]
+
+    try:
+        disk = make("disk", "from-image", IMAGE)
+        vx("disk", "wait", disk)
+        machine = make(
+            "machine",
+            "create",
+            disk,
+            "--on",
+            "worker-1",
+            "--cpus",
+            "1",
+            "--memory",
+            "512M",
+            "--most-cpus",
+            "3",
+            "--most-memory",
+            "2G",
+        )
+        running(machine)
+        marker = "cat /proc/sys/kernel/random/boot_id"
+        boot = guest(machine, marker)
+        assert boot
+        guest(
+            machine,
+            f"echo {label} >/root/persistent; echo {label} >/dev/shm/live; sync",
+        )
+        check = f"test $(cat /root/persistent) = {label}; test $(cat /dev/shm/live) = {label}"
+        point = make("point", "capture", machine)
+        vx("point", "wait", point)
+        frozen = vx("point", "get", point)["disks"]
+        copy = make(
+            "disk",
+            "copy",
+            next(d["disk"] for d in frozen if d["name"] == "boot"),
+            suffix="-clone",
+        )
+        vx("disk", "wait", copy)
+        clone = make(
+            "machine",
+            "create",
+            copy,
+            "--point",
+            point,
+            "--on",
+            "worker-2",
+            suffix="-clone",
+        )
+        running(clone)
+        guest(
+            clone, check + "; echo clone >/root/persistent; echo clone >/dev/shm/live"
+        )
+        guest(machine, check)
+        print("Point and independent clone passed", flush=True)
+        vx("machine", "pause", machine, "--wait")
+        assert vx("machine", "get", machine)["phase"] == "paused"
+        vx("machine", "resume", machine, "--wait")
+        vx("machine", "resize", machine, "--cpus", "3", "--memory", "1G")
+        for _ in range(60):
+            count, ram = guest(
+                machine, "nproc; awk '/MemTotal/ {print $2}' /proc/meminfo"
+            ).split()
+            if count == "3" and int(ram) > 800000:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("Guest did not see the new CPU and memory sizes")
+        data = make("disk", "create", "1G", suffix="-data")
+        vx("disk", "wait", data)
+        net = make("network", "create")
+        vx("machine", "plug", machine, "block", "data", data, "--mount", "/data")
+        vx("machine", "plug", machine, "net", "eth0", net)
+        guest(
+            machine, f"grep -q ' /data ' /proc/mounts; echo {label} >/data/value; sync"
+        )
+        for destination in ["worker-2", "worker-1"]:
+            vx("machine", "move", machine, "--to", destination, "--wait")
+            assert vx("machine", "get", machine)["on"] == destination
+            assert (
+                guest(
+                    machine,
+                    check
+                    + f"; test $(cat /data/value) = {label}; test -d /sys/class/net/eth0; "
+                    + marker,
+                )
+                == boot
+            )
+        print(
+            "Pause, resume, resize, disk, network and two live moves passed", flush=True
+        )
+        vx("machine", "hibernate", machine, "--wait")
+        assert vx("machine", "get", machine)["phase"] == "hibernated"
+        vx("machine", "wake", machine, "--wait")
+        assert (
+            guest(machine, check + f"; test $(cat /data/value) = {label}; " + marker)
+            == boot
+        )
+        vx("machine", "unplug", machine, "eth0")
+        vx("machine", "unplug", machine, "data")
+        vx("machine", "resize", machine, "--cpus", "1", "--memory", "512M")
+        assert guest(machine, check + "; " + marker) == boot
+        print("Hibernate, wake, unplug and shrink passed", flush=True)
+    finally:
+        # Never discover cleanup targets by name. Names are not unique.
+        failed = []
+        for kind in ("machine", "point", "disk", "network"):
+            for resource, item in reversed(created):
+                if resource != kind:
+                    continue
+                try:
+                    if kind == "machine":
+                        phase = vx(kind, "get", item)["phase"]
+                        if phase not in {"stopped", "hibernated"}:
+                            vx(kind, "stop", item, "--force", "--wait")
+                    vx(kind, "remove", item)
+                except (subprocess.SubprocessError, KeyError, ValueError):
+                    failed.append(item)
+        if failed:
+            raise RuntimeError("Could not remove test resources: " + ", ".join(failed))
+        print("Temporary resources removed.", flush=True)
+
+
+if __name__ == "__main__":
+    main()

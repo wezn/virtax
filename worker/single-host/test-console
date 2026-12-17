@@ -1,0 +1,88 @@
+#!/usr/bin/python3 -I
+"""Exercise the installed SPA, one-time login, console, and command-line API together."""
+
+import http.cookiejar
+import json
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONSOLE = "http://127.0.0.1:7480"
+AUTH = "http://127.0.0.1:7481"
+CLI = sys.argv[1] if len(sys.argv) == 2 else "vx-cluster"
+JAR = http.cookiejar.CookieJar()
+CLIENT = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(JAR)
+)
+LIST = {"area": "machine", "operation": "list", "request": {}}
+
+
+def read(url, status=200, **kwargs):
+    try:
+        reply = CLIENT.open(urllib.request.Request(url, **kwargs), timeout=15)
+    except urllib.error.HTTPError as error:
+        reply = error
+    if reply.status != status:
+        raise ValueError(
+            f"{urllib.parse.urlsplit(url).path} returned {reply.status}, wanted {status}"
+        )
+    return reply
+
+
+def console(method, data=None, status=200, origin=CONSOLE):
+    reply = read(
+        CONSOLE + "/console/" + method,
+        status,
+        data=json.dumps(data or {}).encode(),
+        headers={"Content-Type": "application/json", "Origin": origin},
+    )
+    return json.load(reply)
+
+
+def main():
+    page = read(CONSOLE + "/").read().decode()
+    assert '<div id="root"></div>' in page
+    script = re.search(r'<script[^>]* src="(/[^"]+\.js)"', page)
+    assert script and read(CONSOLE + script[1]).read()
+    console("ask", LIST, 403)
+    at = console("signIn")["at"]
+    assert at.startswith(AUTH + "/approve?")
+    body = read(at).read().decode()
+    args = urllib.parse.parse_qs(urllib.parse.urlsplit(at).query)
+    form = {name: args[name][0] for name in ("nonce", "state")}
+    for name, value in form.items():
+        assert f'name={name} value="{value}"' in body
+
+    def approve(code, expected=200, origin=AUTH):
+        return read(
+            AUTH + "/approve",
+            expected,
+            headers={"Origin": origin},
+            data=urllib.parse.urlencode({**form, "pass": code}).encode(),
+        )
+
+    key = subprocess.check_output([CLI, "code"], text=True).split()[-1]
+    approve("wrong", 403)
+    approve(key, 403, "http://unrelated.test")
+    answer = approve(key).geturl()
+    assert answer.startswith(CONSOLE + "/?") and "code=" in answer
+    approve(key, 403)
+    signed = console("signedIn", {"answer": answer})
+    assert signed["person"]["email"] == "user@virtax.test"
+    assert "token" not in signed
+    console("ask", LIST, 403, origin="http://unrelated.test")
+    listed = console("ask", LIST)
+    cli = json.loads(subprocess.check_output([CLI, "--json", "machine", "list"]))
+    assert {m["id"] for m in listed["machines"]} == {m["id"] for m in cli["machines"]}
+    console("signOut")
+    console("ask", LIST, 403)
+    print(
+        "Console assets, sign-in, single use, origin checks, machine list and sign-out passed."
+    )
+
+
+if __name__ == "__main__":
+    main()

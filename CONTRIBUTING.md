@@ -28,7 +28,7 @@ Open an issue that describes the problem you want solved, before any solution. A
 
 ## Building from source
 
-To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs. Then run `./check`, which builds every program and runs its tests. Workers need Linux on x86-64 with KVM; see [Install a cluster](https://docs.virtax.dev/setup/install).
+To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs. Then run `./check`, which builds every program and runs its tests. Workers need Linux with KVM on x86-64 or ARM64. See the [native build and single-host guide](worker/single-host/README.md) for this fork and [Install a cluster](https://docs.virtax.dev/setup/install) for the upstream deployment model.
 
 ## Licensing
 

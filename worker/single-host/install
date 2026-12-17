@@ -1,0 +1,50 @@
+#!/bin/bash
+# Install a *trusted, locally built* Linux release without installing a
+# kernel module, assigning host addresses or enabling a boot-time service.
+set -euo pipefail
+umask 077
+export PATH="$PATH:/usr/sbin:/sbin"
+here=$(cd "$(dirname "$0")" && pwd)
+dist=$(realpath "${1:?usage: worker/single-host/install RELEASE_DIRECTORY [DESTINATION]}")
+base=${2:-$HOME/infrastructure/virtax-cluster}
+[[ $# -le 2 && $EUID != 0 && ! -e "$base" && ! -L "$base" ]] || { echo "run as your user and choose a new directory" >&2; exit 1; }
+if [[ $# == 1 && ( -L "$HOME/.local/bin/vx-cluster" || -e "$HOME/.local/bin/vx-cluster" ) ]]; then
+    echo "vx-cluster already installed. Specify a separate destination." >&2
+    exit 1
+fi
+for cmd in openssl sudo unshare nsenter ip setpriv python3 curl tar sha256sum; do command -v "$cmd" >/dev/null; done
+[[ -c /dev/kvm && -c /dev/net/tun && $(getconf PAGESIZE) = 4096 ]]
+/usr/bin/python3 -I -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11 or newer required"'
+arch=$("$here/../../release/linux-arch")
+[[ $arch = "$("$here/../../release/linux-arch" "$dist")" ]] || { echo 'release architecture differs from this host' >&2; exit 1; }
+# shellcheck source=guest/try/platform
+. "$here/../../guest/try/platform"
+mkdir -p "$(dirname "$base")"
+stage=$(mktemp -d "$(dirname "$base")/.virtax.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage"/{guest,client,lib}
+cp "$dist"/{manifest.json,SHA256SUMS} "$stage/"
+for archive in manifest.json "virtax-server-linux-$arch.tar.gz" "virtax-guest-$arch.tar.gz" "vx-linux-$arch.tar.gz" "virtax-install-linux-$arch"; do
+    (cd "$dist"; awk -v f="$archive" '$2 == f { print }' SHA256SUMS | sha256sum --check --strict --quiet)
+done
+tar -xzf "$dist/virtax-server-linux-$arch.tar.gz" -C "$stage" ./bin ./LICENSE ./LICENSES ./NOTICE
+tar -xzf "$dist/virtax-guest-$arch.tar.gz" -C "$stage/guest"
+tar -xzf "$dist/vx-linux-$arch.tar.gz" -C "$stage/bin" vx
+install -m700 "$dist/virtax-install-linux-$arch" "$stage/bin/virtax-install"
+install -m700 "$here/vx-cluster" "$stage/bin/"
+install -m600 "$here/"*.py "$stage/lib/"
+install -m600 "$here/README.md" "$stage/"
+# A working OCI registry and image are available without an internet route.
+if [[ -n ${VIRTAX_TRY_CACHE:-} && -f ${VIRTAX_TRY_CACHE:-}/alpine.tar.gz ]]; then
+    cp "$VIRTAX_TRY_CACHE/alpine.tar.gz" "$stage/alpine.tar.gz"
+    echo "$root_sha256  $stage/alpine.tar.gz" | sha256sum --check --quiet
+else
+    alpine_root "$stage/alpine.tar.gz"
+fi
+openssl rand -hex 32 | tr -d '\n' >"$stage/client/client-secret"
+mv -T "$stage" "$base"
+if [[ $# = 1 ]]; then
+    mkdir -p "$HOME/.local/bin"
+    ln -s "$base/bin/vx-cluster" "$HOME/.local/bin/vx-cluster"
+fi
+echo "Installed. Start with $base/bin/vx-cluster start"

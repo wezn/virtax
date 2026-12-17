@@ -6,3 +6,4 @@ node_modules/
 dist/
 .virtax-state/
 .ruff_cache/
+__pycache__/

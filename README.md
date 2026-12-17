@@ -1,7 +1,7 @@
 ![Virtax](.github/assets/virtax-logo-light.png#gh-light-mode-only)
 ![Virtax](.github/assets/virtax-logo-dark.png#gh-dark-mode-only)
 
-> **ARM64 fork** · [Install and use Virtax Local on Linux ARM64](worker/local/README.md) for single-host KVM, OCI images, persistent disks, private networking, live snapshots and the local dashboard. The upstream cluster instructions follow below.
+> **ARM64 fork** · [Build an ARM64 release and run a private cluster](worker/single-host/README.md) with the Virtax console, API, CLI, two KVM workers, storage and ingress. The same release includes the SSH installer and host module for dedicated Linux nodes. [Virtax Local](worker/local/README.md) is the smaller standalone option with its own dashboard and separate machine state.
 
 <p align="center">
   Virtax is a source-available, fully integrated, and performance focused virtualization platform, built to be built on.<br>
@@ -211,7 +211,7 @@ The SDKs come with short programs for the things people build most:
 | `virtax` on npm | your programs | `sdk/typescript/` |
 | `virtax` on crates.io | your Rust programs | `sdk/rust/` |
 
-Every node runs Linux on x86-64, and workers need KVM and a kernel the release has virtax's host module for. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
+Use Linux nodes of the same architecture as the release, either x86-64 or ARM64. Workers need KVM and a kernel supported by the release's host module. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
 
 ## Documentation
 
@@ -255,7 +255,6 @@ The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each pa
 **Making Virtax run on more hardware**
 
 - GPU virtualization with live migration support
-- arm64 hosts
 
 **Making Virtax faster**
 

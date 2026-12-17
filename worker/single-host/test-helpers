@@ -1,0 +1,100 @@
+#!/usr/bin/python3 -I
+"""Restart the three unprivileged helpers of a running evaluation cluster."""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CLI = Path(sys.argv[1] if len(sys.argv) > 1 else shutil.which("vx-cluster")).resolve()
+HOME = CLI.parents[1]
+HELPERS = {"identity", "registry", "relay"}
+
+
+def find():
+    processes = {}
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if proc.stat().st_uid != os.getuid():
+                continue
+            args = (proc / "cmdline").read_bytes().split(b"\0")
+            if args[:2] != [b"/usr/bin/python3", b"-I"] or len(args) < 3:
+                continue
+            entry = Path(os.fsdecode(args[2]))
+            if (
+                entry.parent == HOME / "lib"
+                and entry.stem in HELPERS
+                and entry.suffix == ".py"
+            ):
+                parent = (proc / "stat").read_text().split()[3]
+                if entry.stem in processes:
+                    raise RuntimeError("multiple helpers found")
+                processes[entry.stem] = (int(proc.name), parent)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return processes
+
+
+def members():
+    answer = subprocess.check_output([CLI, "--json", "machine", "list"], timeout=15)
+    return {
+        m["id"]: (m["phase"], m.get("on"))
+        for m in json.loads(answer).get("machines", [])
+    }
+
+
+def main():
+    if not os.getuid() or not __debug__:
+        raise SystemExit(
+            "Run as the installation owner with Python assertions enabled."
+        )
+    before = members()
+    old = find()
+    assert old.keys() == HELPERS and len({parent for _, parent in old.values()}) == 1
+    for name, (pid, _) in old.items():
+        handle = os.pidfd_open(pid)
+        try:
+            assert find().get(name) == old[name]
+            signal.pidfd_send_signal(handle, signal.SIGTERM)
+        finally:
+            os.close(handle)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        new = find()
+        if new.keys() == HELPERS and all(
+            new[k][0] != old[k][0] and new[k][1] == old[k][1] for k in HELPERS
+        ):
+            break
+        time.sleep(0.2)
+    else:
+        raise SystemExit("The supervisor did not replace all three helpers.")
+    assert members() == before
+    subprocess.run(
+        [
+            CLI,
+            "inside",
+            "curl",
+            "--retry",
+            "3",
+            "--retry-connrefused",
+            "-fsS",
+            "https://10.79.0.10:5443/v2/local/alpine/manifests/latest",
+        ],
+        stdout=subprocess.DEVNULL,
+        check=True,
+        timeout=15,
+    )
+    subprocess.run(
+        [Path(__file__).with_name("test-console"), CLI], check=True, timeout=60
+    )
+    print(
+        "The same supervisor replaced all three helpers and kept the machines in place."
+    )
+
+
+if __name__ == "__main__":
+    main()

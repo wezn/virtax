@@ -1,0 +1,151 @@
+#!/usr/bin/python3 -I
+"""Access the standard vx and console without changing any global CLI settings."""
+
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+import webbrowser
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parents[1]
+CLIENT = BASE / "client"
+URL = "http://127.0.0.1:7480"
+HELP = """Usage: vx-cluster COMMAND
+
+  start                 Start the isolated control, console, two workers and ingress
+  status                Check the nodes and machines
+  stop                  Hibernate running machines and shut down the cluster
+  open                  Open the web console and issue a one-time code
+  code                  Issue a new sign-in code, valid for two minutes
+  exec MACHINE -- CMD   Run a command in a guest by name or ID
+  shell MACHINE         Open a shell in a guest by name or ID
+  import NAME IMAGE     Publish a local Docker image to the private registry
+  run PROGRAM [ARGS]    Run an SDK client with this cluster's credentials
+  inside PROGRAM [ARGS] Run as your user on the private network
+  vx [ARGS]             Run the packaged vx, for example vx-cluster vx --help
+
+All other commands go directly to vx. Examples: vx-cluster machine list, vx-cluster disk list.
+"""
+
+
+def manage(*args):
+    command = ["/usr/bin/python3", "-I", str(BASE / "lib/manage.py"), *args]
+    if args == ("start",) and Path("/run/systemd/system").is_dir():
+        # A terminal, IDE or remote session may reap everything in its own
+        # cgroup when it exits. A transient scope lasts only until stop.
+        command = ["/usr/bin/systemd-run", "--quiet", "--scope", "--collect", *command]
+    os.execvp("sudo", ["sudo", "-n", "--", *command])
+
+
+def live():
+    # Never hand our API key to another program that took the port after
+    # shutdown. The supervisor records the inode of the host-side listener.
+    try:
+        key, inode = (CLIENT / "session").read_text().split()
+        for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+            fields = line.split()
+            if (
+                fields[1] == "0100007F:1CE8"
+                and fields[3] == "0A"
+                and fields[9] == inode
+            ):
+                return key
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def machine_id(vx, name):
+    try:
+        data = subprocess.check_output([vx, "--json", "machine", "list"], timeout=15)
+    except subprocess.TimeoutExpired:
+        raise SystemExit("Timed out listing machines.")
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(error.returncode)
+    machines = json.loads(data).get("machines", [])
+    if any(m["id"] == name for m in machines):
+        return name
+    found = [m["id"] for m in machines if m.get("name") == name]
+    if not found:
+        raise SystemExit(f"No machine named {name!r}. Use vx-cluster machine list.")
+    if len(found) > 1:
+        raise SystemExit(f"Several machines named {name!r}. Use a machine ID.")
+    return found[0]
+
+
+def main(args):
+    os.umask(0o077)
+    if not args or args[0] in {"help", "--help", "-h"}:
+        print(HELP)
+        return
+    command, *tail = args
+    if command in {"start", "stop"}:
+        if tail:
+            raise SystemExit(f"usage: vx-cluster {command}")
+        manage(command)
+    if command == "inside":
+        if not tail:
+            raise SystemExit("usage: vx-cluster inside PROGRAM [ARGS]")
+        manage(command, *tail)
+    if command == "import":
+        if len(tail) != 2:
+            raise SystemExit("usage: vx-cluster import NAME IMAGE")
+        os.execv(
+            sys.executable, [sys.executable, "-I", BASE / "lib/registry.py", *tail]
+        )
+    key = live()
+    if not key:
+        raise SystemExit("The isolated cluster is offline. Run vx-cluster start.")
+    if command in {"open", "code"}:
+        token = secrets.token_urlsafe(15)
+        temp = CLIENT / (".pass-" + secrets.token_hex(8))
+        temp.write_text(
+            f"{int(time.time()) + 120} {hashlib.sha256(token.encode()).hexdigest()}"
+        )
+        temp.replace(CLIENT / "pass")
+        print(f"{URL}\nOne-time code (2 minutes)  {token}")
+        if command == "open":
+            webbrowser.open(URL)
+        return
+    os.environ.pop("VIRTAX_LOCAL_SOCKET", None)
+    os.environ["VIRTAX_API"] = "127.0.0.1"
+    os.environ["VIRTAX_API_KEY"] = key
+    vx = str(BASE / "bin/vx")
+    if command in {"shell", "exec"}:
+        if command == "shell" and len(tail) != 1:
+            raise SystemExit("usage: vx-cluster shell MACHINE")
+        if command == "exec" and (len(tail) < 2 or tail[1:] == ["--"]):
+            raise SystemExit("usage: vx-cluster exec MACHINE -- COMMAND [ARGS]")
+        machine = machine_id(vx, tail[0])
+        words = ["--", "/bin/sh"] if command == "shell" else tail[1:]
+        args = ["machine", "exec", machine, *words]
+    elif command == "status":
+        print(
+            f"Virtax {json.loads((BASE / 'manifest.json').read_text())['version']}   {URL}",
+            flush=True,
+        )
+        try:
+            for resource in ("node", "machine"):
+                subprocess.run([vx, resource, "list"], check=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            raise SystemExit(
+                f"Timed out waiting for the cluster. Check {BASE}/state/cluster.log."
+            )
+        except subprocess.CalledProcessError as error:
+            raise SystemExit(error.returncode)
+        return
+    elif command == "run":
+        if not tail:
+            raise SystemExit("usage: vx-cluster run PROGRAM [ARGS]")
+        os.execvp(tail[0], tail)
+    elif command == "vx":
+        args = tail
+    os.execv(vx, [vx, *args])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
