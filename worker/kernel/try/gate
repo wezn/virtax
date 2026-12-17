@@ -90,7 +90,7 @@ run() {
 }
 
 echo "virtax-gate: the suite on $release with the module's test hooks"
-run "$scratch/hooks.out"
+run "$scratch/hooks.out" VIRTAX_TRY_PACKAGE_SOURCE="$source"
 hooks_source=$(sed -n 's/^virtax-try: the module.s source is sha256 \([0-9a-f]*\).*/\1/p' "$scratch/hooks.out" | head -n 1)
 [ "$hooks_source" = "$source" ] ||
     { echo "the run with the test hooks built the module from source ${hooks_source:-unknown}, not the package's $source" >&2; exit 1; }

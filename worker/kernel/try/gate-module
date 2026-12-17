@@ -34,7 +34,7 @@ choose_module() {
     export VIRTAX_MODULE_TEST_HOOKS=1
     # VIRTAX_TRY_TEST runs another test binary in place of the module's suite,
     # such as the worker's, for its tests that need the module loaded.
-    local said
+    local said built_source
     said=$(cargo test --package virtax-host-module --test memory --no-run --message-format=json </dev/null)
     test=${VIRTAX_TRY_TEST:-$(grep -o '"executable":"[^"]*/memory-[^"]*"' <<<"$said" | cut -d'"' -f4)}
     skips=()
@@ -59,7 +59,12 @@ choose_module() {
         echo "virtax-try: the module, built with its test hooks, is sha256 $(sha256sum "$module" | cut -d' ' -f1); every test runs"
         # The source it is built from, as a package carries it and the release names it (worker/kernel/dkms/source):
         # the hooks are a word on make's command line, no file of it.
-        echo "virtax-try: the module's source is sha256 $("$repository/worker/kernel/dkms/source" "$(dirname "$module")" | sha256sum | cut -d' ' -f1)"
+        built_source=$("$repository/worker/kernel/dkms/source" "$(dirname "$module")" | sha256sum | cut -d' ' -f1)
+        echo "virtax-try: the module's source is sha256 $built_source"
+        if [ -n "${VIRTAX_TRY_PACKAGE_SOURCE:-}" ] && [ "$built_source" != "$VIRTAX_TRY_PACKAGE_SOURCE" ]; then
+            echo "test module source differs from the package's $VIRTAX_TRY_PACKAGE_SOURCE, stopping before boot" >&2
+            exit 1
+        fi
     else
         mode=shipped
         module=$VIRTAX_TRY_MODULE
