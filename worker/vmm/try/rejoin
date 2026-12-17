@@ -1,0 +1,20 @@
+#!/bin/bash
+# Run the vhost-user reconnection suite on local KVM. The writer fsyncs
+# half a MiB per file for several seconds. Give it room on fast hosts.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../.."
+cache=${VIRTAX_TRY_CACHE:-$PWD/target/virtax-try}/rejoin-$(uname -m)
+mkdir -p "$cache"
+cache=$(realpath "$cache")
+VIRTAX_TRY_ROOT_MIB=${VIRTAX_TRY_ROOT_MIB:-2048} "$here/guest" "$cache" >&2
+test=$(cargo test --locked --package virtax-vmm --test rejoin --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/rejoin-[^"]*"' | cut -d'"' -f4)
+sudo -n unshare --net --mount --pid --fork --mount-proc --kill-child --propagation private \
+    env VIRTAX_TRY_KERNEL="$cache/vmlinuz" VIRTAX_TRY_ROOT="$cache/root.ext4" \
+    VIRTAX_LOG="${VIRTAX_LOG:-info}" TMPDIR=/run bash -ec '
+        mount -t tmpfs -o mode=700 tmpfs /run
+        mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys
+        ip link set lo up
+        exec "$@" --ignored --nocapture --test-threads 1
+    ' _ "$test" "$@"

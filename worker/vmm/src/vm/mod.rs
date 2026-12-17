@@ -122,6 +122,7 @@ pub struct Maker {
     windows: Arc<Windows>,
     guest: vm_memory::GuestMemoryMmap,
     root: Arc<Mutex<pci::Root>>,
+    gate: Arc<Gate>,
     cpus: u8,
 }
 
@@ -138,23 +139,55 @@ impl Maker {
         u16::from(self.cpus)
     }
 
-    fn place(&self, slot: usize, label: Label, mut device: Box<dyn Backend>) -> anyhow::Result<()> {
-        let on = |act: fn(&mut pci::Root, usize)| {
-            let root = Arc::downgrade(&self.root);
+    fn watch(&self, label: Label) -> Changes {
+        let root = Arc::downgrade(&self.root);
+        let gate = Arc::downgrade(&self.gate);
+        let change = {
+            let root = root.clone();
             let label = label.clone();
             move || {
                 if let Some(root) = root.upgrade() {
                     let mut root = lock(&root);
                     if let Some(slot) = root.slot_of(label.kind, &label.name) {
-                        act(&mut root, slot);
+                        root.config_changed(slot);
                     }
                 }
             }
         };
-        device.watch(Changes::with_broken(
-            on(pci::Root::config_changed),
-            on(pci::Root::repair),
-        ));
+        Changes::with_broken(change, move || {
+            // The old listener reports a hangup only once. The storage
+            // service may still be restarting on the first attempt. Wait
+            // on that listener thread without holding the PCI lock or
+            // keeping the VM alive. Resume handles a paused VM's lost disks.
+            let repair = |retry| {
+                let Some(root) = root.upgrade() else {
+                    return false;
+                };
+                let mut root = lock(&root);
+                if retry
+                    && gate
+                        .upgrade()
+                        .is_none_or(|gate| gate.wanted() != Wanted::Run)
+                {
+                    return false;
+                }
+                root.slot_of(label.kind, &label.name)
+                    .is_some_and(|slot| root.repair(slot, retry))
+            };
+            if !repair(false) {
+                return;
+            }
+            for delay in [100, 200, 400, 800, 1600, 3200, 6400, 12800] {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                if !repair(true) {
+                    return;
+                }
+            }
+        })
+    }
+
+    fn place(&self, slot: usize, label: Label, mut device: Box<dyn Backend>) -> anyhow::Result<()> {
+        device.watch(self.watch(label.clone()));
         let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
         let transport = Transport::new(
             label,
@@ -609,11 +642,13 @@ impl Built {
             Some(identity) => pci::Root::with_host_bridge(&identity),
             None => pci::Root::new(),
         }));
+        let gate = Arc::new(Gate::new(Wanted::Pause, present.clone()));
         let maker = Arc::new(Maker {
             routes: routes.clone(),
             windows,
             guest: guest.clone(),
             root: root.clone(),
+            gate: gate.clone(),
             cpus: queues,
         });
         let add = |label: Label, device: Box<dyn Backend>| -> anyhow::Result<()> {
@@ -706,7 +741,6 @@ impl Built {
             vm.clone(),
             arch::EVENT_INTERRUPT,
         ));
-        let gate = Arc::new(Gate::new(Wanted::Pause, present.clone()));
         let presence = Arc::new(Presence::new(gate.clone(), hotplug.clone(), telling));
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
         let mut ports = Bus::default();

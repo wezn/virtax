@@ -360,6 +360,8 @@ struct Try {
 
 impl Try {
     async fn new() -> Self {
+        static LOGS: std::sync::Once = std::sync::Once::new();
+        LOGS.call_once(virtax_program::logs);
         let directory = tempfile::tempdir().expect("the try is set up");
         let disk = directory.path().join("root.ext4");
         std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).expect("the try is set up");
@@ -474,17 +476,27 @@ impl Try {
         }
     }
 
+    // The saved virtqueue pointers are guest physical addresses. RAM on
+    // ARM starts above the device window, while the file begins at zero.
+    fn offset(&self, at: u64) -> u64 {
+        let span = virtax_vmm::vm::arch::ram(self.machine.memory.0)
+            .into_iter()
+            .find(|span| (span.at..span.at + span.size).contains(&at))
+            .expect("the virtqueue lies in RAM");
+        span.offset + (at - span.at)
+    }
+
     fn read16(&self, at: u64) -> u16 {
         let mut bytes = [0u8; 2];
         self.memory()
-            .read_exact_at(&mut bytes, at)
+            .read_exact_at(&mut bytes, self.offset(at))
             .expect("the machine's memory reads");
         u16::from_le_bytes(bytes)
     }
 
     fn write16(&self, at: u64, value: u16) {
         self.memory()
-            .write_all_at(&value.to_le_bytes(), at)
+            .write_all_at(&value.to_le_bytes(), self.offset(at))
             .expect("the machine's memory is written");
     }
 
@@ -723,7 +735,6 @@ fn saved(vm: &Vm) -> saved::State {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_block_let_go_while_its_machine_is_paused_is_joined_again_on_resume() {
-    virtax_program::logs();
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;
@@ -741,7 +752,6 @@ async fn a_block_let_go_while_its_machine_is_paused_is_joined_again_on_resume() 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_block_let_go_before_its_machine_is_saved_goes_on_where_it_is_carried_on() {
-    virtax_program::logs();
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;
@@ -761,7 +771,6 @@ async fn a_block_let_go_before_its_machine_is_saved_goes_on_where_it_is_carried_
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_state_saved_with_its_block_needing_a_reset_goes_on_where_the_requests_stood() {
-    virtax_program::logs();
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;
@@ -796,7 +805,6 @@ async fn a_state_saved_with_its_block_needing_a_reset_goes_on_where_the_requests
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_block_whose_link_breaks_while_its_machine_runs_is_joined_again() {
-    virtax_program::logs();
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let attached = *machine
@@ -827,8 +835,32 @@ async fn a_block_whose_link_breaks_while_its_machine_runs_is_joined_again() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+async fn a_running_machine_recovers_when_the_storage_server_is_absent_at_first() {
+    let machine = Try::new().await;
+    let (vm, mut console) = machine.booted_and_writing().await;
+    let before = written(&vm, &mut console, "before").await;
+    machine.stand_in.refusing.store(true, Ordering::SeqCst);
+    machine.stand_in.let_go();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while vm.lost().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(vm.lost(), ["root"]);
+        machine.stand_in.refusing.store(false, Ordering::SeqCst);
+        while !vm.lost().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the block goes on without pausing or resuming the machine");
+    goes_on(&vm, &mut console, before).await;
+    drop_vm(vm).await;
+    machine.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_block_that_cannot_be_had_back_is_named_and_its_machine_does_not_run_on() {
-    virtax_program::logs();
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;
@@ -896,7 +928,6 @@ impl Try {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_machine_built_ahead_is_restored_with_its_disk_joined_in_milliseconds() {
-    virtax_program::logs();
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;

@@ -301,11 +301,17 @@ impl Root {
         }
     }
 
-    /// Sets the function in `slot` going again after its link broke.
-    pub fn repair(&mut self, slot: usize) {
-        if let Some(Some(function)) = self.functions.get_mut(slot) {
-            function.repair();
+    /// Return true only while the link still needs repair. A later retry
+    /// must leave a healthy device alone, including a replacement in the slot.
+    pub fn repair(&mut self, slot: usize, retry: bool) -> bool {
+        let Some(Some(function)) = self.functions.get_mut(slot) else {
+            return false;
+        };
+        if retry && !function.lost() {
+            return false;
         }
+        function.repair();
+        function.lost()
     }
 
     /// The name and queue count of each function of `kind`.

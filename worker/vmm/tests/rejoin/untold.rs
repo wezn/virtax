@@ -11,7 +11,6 @@ const READER: &str =
 #[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn answers_the_machine_was_not_told_of_and_requests_it_still_waits_on_are_both_seen_to_when_its_block_is_joined_again()
  {
-    virtax_program::logs();
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;
@@ -43,7 +42,6 @@ async fn answers_the_machine_was_not_told_of_and_requests_it_still_waits_on_are_
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn answers_the_machine_was_not_told_of_are_told_when_its_link_breaks_while_it_runs() {
-    virtax_program::logs();
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;
