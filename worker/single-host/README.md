@@ -143,7 +143,7 @@ images and dependencies from the host before you need them in a guest.
 - The default directory is `~/infrastructure/virtax-cluster`. Keep it
   private. The `client` directory holds credentials and imported images.
   Root owns `state`, including service logs, the control database, keys,
-  worker memory and a sparse 64 GiB shared storage pool. Monitor free
+  worker memory and a sparse shared storage pool starting at 64 GiB. Monitor free
   space on the underlying filesystem. Disk, memory and point data can all
   consume space. A point in the same pool is vulnerable to the same disk
   failure. Stop the cluster before backing up the whole directory, preserving
@@ -152,6 +152,18 @@ images and dependencies from the host before you need them in a guest.
   the corresponding service log in `state`. Logs can include private data.
   A failed hibernation leaves the cluster running. Check each machine's
   phase before retrying. Avoid killing individual processes.
+
+## Grow the shared storage pool
+
+Inspect the current size and the workers' allocations with `vx-cluster cluster pool`.
+To grow a 64 GiB pool to 128 GiB, run `vx-cluster grow-pool 128`. Supply
+the new total in GiB, in multiples of 64. Growth is permanent. Never
+shrink or replace the pool file.
+
+The file stays sparse and uses host disk space as data is written. Running
+workers check the size once a minute. Verify the new total with
+`vx-cluster cluster pool`. The original two 32 GiB allocations stay in
+place. Additional space is shared until Virtax assigns it to a worker.
 
 ## Build and install
 

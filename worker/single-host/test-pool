@@ -1,0 +1,65 @@
+#!/usr/bin/python3 -I
+"""Check single-host pool growth on a disposable sparse file, without sudo."""
+
+import os
+import runpy
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+manage = runpy.run_path(str(Path(__file__).with_name("manage.py")))
+GIB = 1 << 30
+
+
+class PoolTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.path = self.root / "pool"
+        with self.path.open("xb") as file:
+            file.write(b"first")
+            file.seek(64 * GIB - 4)
+            file.write(b"last")
+        for node in ("worker-1", "worker-2"):
+            (self.root / node).mkdir()
+            manage["write_storage"](self.root, node, 64 * GIB)
+
+    def test_growth_keeps_open_files_data_and_sparse_allocation(self):
+        with self.path.open("rb") as reader:
+            before = os.fstat(reader.fileno())
+            manage["grow_pool"](self.root, "128")
+            after = os.fstat(reader.fileno())
+            self.assertEqual(after.st_size, 128 * GIB)
+            self.assertEqual(after.st_blocks, before.st_blocks)
+            self.assertTrue(os.path.samestat(self.path.stat(), after))
+            self.assertEqual(reader.read(5), b"first")
+            reader.seek(64 * GIB - 4)
+            self.assertEqual(reader.read(8), b"last\0\0\0\0")
+        self.assertEqual(manage["pool_size"](self.root), 128 * GIB)
+        for node in ("worker-1", "worker-2"):
+            config = self.root / node / "storage.toml"
+            storage = tomllib.loads(config.read_text())
+            self.assertEqual(storage["node"], node)
+            self.assertEqual(storage["pools"]["pool"]["size"], 128 * GIB)
+            self.assertEqual(storage["pools"]["pool"]["file"], "/tmp/virtax/pool")
+
+    def test_reject_invalid_targets_and_truncated_pools(self):
+        for target in ("", "-1", "0", "32", "64", "96", "128G", "9999999999"):
+            with self.subTest(target=target), self.assertRaises(SystemExit):
+                manage["grow_pool"](self.root, target)
+        self.assertEqual(self.path.stat().st_size, 64 * GIB)
+        manage["write_storage"](self.root, "worker-1", 128 * GIB)
+        with self.assertRaises(RuntimeError):
+            manage["pool_size"](self.root)
+
+    def test_reject_linked_pool(self):
+        os.link(self.path, self.root / "alias")
+        with self.assertRaises(RuntimeError):
+            manage["grow_pool"](self.root, "128")
+        self.assertEqual(self.path.stat().st_size, 64 * GIB)
+
+
+if __name__ == "__main__":
+    unittest.main()

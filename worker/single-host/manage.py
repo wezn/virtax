@@ -13,9 +13,12 @@ import pwd
 import secrets
 import signal
 import socket
+import stat
 import subprocess as sp
 import sys
+import tempfile
 import time
+import tomllib
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve()
@@ -44,7 +47,9 @@ CONTROL = "10.79.0.10"
 PORTS = "10.79.0.20"
 HOSTS = "10.79.0.21"
 REGISTRY = CONTROL + ":5443"
-POOL_SIZE = 64 << 30
+# The initial 32 GiB stretches never move. The control plane hands out
+# additional space in whole 64 GiB pieces after the workers report growth.
+POOL_PIECE = 64 << 30
 
 
 def command(*args, **kwargs):
@@ -69,6 +74,63 @@ os.replace(f.name, p)
         path,
         input=value,
         cwd=BASE,
+    )
+
+
+def pool_size(root):
+    path = root / "pool"
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        raise RuntimeError("expected a private storage pool file")
+    size = metadata.st_size
+    if size < POOL_PIECE or size % POOL_PIECE:
+        raise RuntimeError("unexpected storage pool size")
+    for worker in ("worker-1", "worker-2"):
+        config = root / worker / "storage.toml"
+        if config.exists():
+            previous = tomllib.loads(config.read_text())["pools"]["pool"]["size"]
+            if size < previous:
+                raise RuntimeError("the storage pool is smaller than its recorded size")
+    return size
+
+
+def write_storage(root, node, size):
+    # The supervisor may relaunch a storage process during live growth.
+    # Replace its configuration as a whole, using the namespace's paths.
+    config = root / node / "storage.toml"
+    with tempfile.NamedTemporaryFile(dir=config.parent, mode="w", delete=False) as tmp:
+        tmp.write(f"""
+node = "{node}"
+local = "{DATA / node}/local"
+[pools.pool]
+file = "{DATA}/pool"
+size = {size}
+""")
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, config)
+
+
+def grow_pool(root, target):
+    if not target.isascii() or not target.isdecimal() or len(target) > 6:
+        raise SystemExit("Use a total size in GiB, for example 128.")
+    size = int(target) << 30
+    if not (root / "pool").exists():
+        raise SystemExit("Start the cluster once before growing its pool.")
+    old = pool_size(root)
+    if size <= old or size % POOL_PIECE:
+        raise SystemExit("Choose a larger total size in multiples of 64 GiB.")
+    # The lifecycle lock serializes this with startup and other resizes.
+    # Extend the same inode the storage processes have open. Never shrink it.
+    with (root / "pool").open("r+b") as pool:
+        if os.fstat(pool.fileno()).st_size != old:
+            raise SystemExit("Pool size changed. Check it again.")
+        pool.truncate(size)
+        os.fsync(pool.fileno())
+    for worker in ("worker-1", "worker-2"):
+        write_storage(root, worker, size)
+    print(
+        f"Pool grew from {old >> 30} to {size >> 30} GiB. Workers refresh within a minute."
     )
 
 
@@ -167,11 +229,12 @@ secret = "{(CLIENT / "client-secret").read_text()}"
 console = "http://127.0.0.1:7480"
 admit = {{emails = ["user@virtax.test"]}}
 """
-    if not Path("pool").exists():
-        with open("pool", "xb") as pool:
-            pool.truncate(POOL_SIZE)
-    if Path("pool").stat().st_size != POOL_SIZE:
-        raise RuntimeError("unexpected storage pool size")
+    if not (DATA / "pool").exists():
+        if any(DATA.glob("worker-*/storage.toml")):
+            raise RuntimeError("the existing storage pool is missing")
+        with (DATA / "pool").open("xb") as pool:
+            pool.truncate(POOL_PIECE)
+    size = pool_size(DATA)
     for i, node in enumerate(["ctl-0", "worker-1", "worker-2", "ingress-0"]):
         d = DATA / node
         (d / "keep").mkdir(parents=True, exist_ok=True)
@@ -190,13 +253,7 @@ keep = "{d}/keep"
             own += "spare = 1\n"
             for folder in ("vmms", "memory", "local", "scratch", "shown"):
                 (d / folder).mkdir(mode=0o700, exist_ok=True)
-            (d / "storage.toml").write_text(f"""
-node = "{node}"
-local = "{d}/local"
-[pools.pool]
-file = "{DATA}/pool"
-size = {POOL_SIZE}
-""")
+            write_storage(DATA, node, size)
         (d / "node.toml").write_text(common + own)
 
 
@@ -418,7 +475,7 @@ class Cluster:
             environment=env,
         )
         self.wait(f"{name} storage", (d / "link.sock").is_socket)
-        half = POOL_SIZE // 2
+        half = POOL_PIECE // 2
         library = (GUEST / "manifest").read_text().strip().split("=", 1)[1]
         image = "Image" if (GUEST / "Image").exists() else "bzImage"
         self.launch(
@@ -814,6 +871,8 @@ def main(action, *args):
             start()
         elif action == "stop" and not args:
             stop()
+        elif action == "grow-pool" and len(args) == 1:
+            grow_pool(STATE, args[0])
         else:
             raise SystemExit("Use vx-cluster help for usage.")
 

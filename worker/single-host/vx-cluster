@@ -19,6 +19,7 @@ HELP = """Usage: vx-cluster COMMAND
   start                 Start the isolated control, console, two workers and ingress
   status                Check the nodes and machines
   stop                  Hibernate running machines and shut down the cluster
+  grow-pool GIB         Permanently grow the sparse pool to this total size
   open                  Open the web console and issue a one-time code
   code                  Issue a new sign-in code, valid for two minutes
   exec MACHINE -- CMD   Run a command in a guest by name or ID
@@ -83,6 +84,10 @@ def main(args):
         print(HELP)
         return
     command, *tail = args
+    if command == "grow-pool":
+        if len(tail) != 1 or not tail[0].isdecimal():
+            raise SystemExit("usage: vx-cluster grow-pool TOTAL_GIB")
+        manage(command, *tail)
     if command in {"start", "stop"}:
         if tail:
             raise SystemExit(f"usage: vx-cluster {command}")
