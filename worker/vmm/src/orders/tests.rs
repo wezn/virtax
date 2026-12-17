@@ -255,6 +255,59 @@ async fn a_state_that_names_no_assets_is_refused_for_a_machine_with_assets() {
 }
 
 #[tokio::test]
+async fn a_storage_volume_has_only_one_link_even_under_another_block_name() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = orders_in(cache.path());
+    orders
+        .take(Request::new(taking(&two.first, None, None)))
+        .await
+        .expect("taken");
+    let plug = |file| {
+        Request::new(proto::PlugRequest {
+            plug: Some(proto::plug_request::Plug::Block(proto::PlugBlock {
+                block: Some(machine::Block {
+                    name: "other".into(),
+                    volume: "boot".into(),
+                }),
+                file,
+            })),
+        })
+    };
+    let error = orders.plug(plug(None)).await.expect_err("already attached");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(error.message().contains("boot"));
+    // A local file needs no link to the storage server.
+    orders
+        .plug(plug(Some("/other".into())))
+        .await
+        .expect("a file");
+}
+
+#[tokio::test]
+async fn taking_two_blocks_of_one_storage_volume_is_refused_before_start() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = orders_in(cache.path());
+    let mut request = taking(&two.first, None, None);
+    request
+        .machine
+        .as_mut()
+        .unwrap()
+        .blocks
+        .push(machine::Block {
+            name: "other".into(),
+            volume: "boot".into(),
+        });
+    let error = orders
+        .take(Request::new(request))
+        .await
+        .expect_err("two links");
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(error.message().contains("boot"));
+}
+
+#[tokio::test]
 async fn what_a_machine_gained_is_seen_under_a_new_name_and_carries_on() {
     let two = two();
     let cache = tempfile::tempdir().expect("a directory");

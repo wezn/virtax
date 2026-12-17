@@ -1015,6 +1015,7 @@ impl vmm_server::Vmm for Orders {
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let fittings = Fittings::try_from(request.fittings.unwrap_or_default())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        check_storage_volumes(&machine, &fittings, None)?;
         let assets = match taken_on(&fittings)? {
             Some(taken) => {
                 let (fittings, cache) = (fittings.clone(), self.shared.assets.clone());
@@ -1685,6 +1686,9 @@ impl vmm_server::Vmm for Orders {
                     if in_use(&held.machine, block.name.as_str()) {
                         return Err(name_in_use(block.name.as_str()));
                     }
+                    if file.is_none() {
+                        check_storage_volumes(&held.machine, &held.fittings, Some(&block))?;
+                    }
                     let file = file.map(virtax_machine::HostFile::from);
                     if let Some(vm) = running {
                         vm.plug_block(&block, file.as_ref(), &shared.storage)
@@ -1823,6 +1827,35 @@ impl vmm_server::Vmm for Orders {
         })
         .await
     }
+}
+
+/// A new attachment for the same VMM and volume rejoins the existing link.
+/// A second device would wait for that link while the first still owns it.
+fn check_storage_volumes(
+    machine: &Machine,
+    fittings: &Fittings,
+    adding: Option<&virtax_machine::Block>,
+) -> Result<(), Status> {
+    let mut volumes = std::collections::BTreeSet::new();
+    for block in machine
+        .blocks
+        .iter()
+        .filter(|block| !fittings.files.contains_key(&block.name))
+        .chain(adding)
+    {
+        if !volumes.insert(&block.volume) {
+            let reason = format!(
+                "the machine already has a block for volume {}",
+                block.volume
+            );
+            return Err(if adding.is_some() {
+                Status::failed_precondition(reason)
+            } else {
+                Status::invalid_argument(reason)
+            });
+        }
+    }
+    Ok(())
 }
 
 fn in_use(machine: &Machine, name: &str) -> bool {

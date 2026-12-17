@@ -192,6 +192,63 @@ async fn running(most: Option<crate::state::Most>) -> Trial {
 }
 
 #[tokio::test]
+async fn a_mounted_volume_changes_block_name_only_after_init_and_the_vmm_let_go() {
+    let trial = running(None).await;
+    let (local, processes) = (&trial.local, &trial.processes);
+    let mount = |block: &str, volume: &str| {
+        change_machine(local, &|m| {
+            m.disks.retain(|disk| disk.name == m.shape.boot);
+            m.disks.push(Disk {
+                name: block.into(),
+                volume: volume.into(),
+            });
+            m.begin = Some(begin_mounting("m", &[block]));
+        });
+    };
+    mount("data", "m.data");
+    let mounted = began(&["eth0"], &["data"]);
+    until_did(processes, "m", |did| did.contains(&mounted)).await;
+
+    // Unplug and replug may reach the worker in the same revision.
+    mount("spare", "m.data");
+    let released = began(&["eth0"], &[]);
+    let unplugged = Did::Unplugged("data".into());
+    let plugged = Did::Plugged("spare".into());
+    let next = began(&["eth0"], &["spare"]);
+    let did = until_did(processes, "m", |did| {
+        after(did, &mounted, &released) || did.contains(&plugged)
+    })
+    .await;
+    assert!(
+        !did.contains(&plugged) || after(&did, &unplugged, &plugged),
+        "{did:?}"
+    );
+    change_machine(local, &|_| {});
+    let did = until_did(processes, "m", |did| did.contains(&next)).await;
+    assert!(after(&did, &released, &unplugged), "{did:?}");
+    assert!(after(&did, &unplugged, &plugged), "{did:?}");
+    assert!(after(&did, &plugged, &next), "{did:?}");
+
+    // A new volume under the same name must also be unmounted first.
+    want(
+        local,
+        Want::Volume {
+            volume: "m.other".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    mount("spare", "m.other");
+    until_did(processes, "m", |did| after(did, &next, &released)).await;
+    change_machine(local, &|_| {});
+    let unplugged = Did::Unplugged("spare".into());
+    let did = until_did(processes, "m", |did| after(did, &unplugged, &next)).await;
+    assert!(after(&did, &unplugged, &plugged), "{did:?}");
+    trial.end().await;
+}
+
+#[tokio::test]
 async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_a_block_first() {
     let trial = running(None).await;
     let (directory, local, here, processes) = (

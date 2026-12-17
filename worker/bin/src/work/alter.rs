@@ -23,6 +23,17 @@ pub struct Has {
     pub nets: Vec<Net>,
 }
 
+impl Has {
+    fn can_plug(&self, disk: &Disk) -> bool {
+        // Init may still be letting go of the old mount when the same volume
+        // comes back under a new name. It has only one link to this VMM.
+        !self
+            .blocks
+            .iter()
+            .any(|held| held.name == disk.name || held.volume == disk.volume)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Altered {
     sizes: BTreeMap<VolumeName, u64>,
@@ -109,9 +120,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         {
             return true;
         }
-        if wanted.disks.iter().any(|disk| {
-            disk.name != wanted.shape.boot && !had.blocks.iter().any(|held| held.name == disk.name)
-        }) {
+        if wanted
+            .disks
+            .iter()
+            .any(|disk| disk.name != wanted.shape.boot && had.can_plug(disk))
+        {
             return true;
         }
         if had.blocks.iter().any(|disk| {
@@ -234,10 +247,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let coming: Vec<Disk> = wanted
             .disks
             .iter()
-            .filter(|disk| {
-                disk.name != wanted.shape.boot
-                    && !has.blocks.iter().any(|held| held.name == disk.name)
-            })
+            .filter(|disk| disk.name != wanted.shape.boot && has.can_plug(disk))
             .cloned()
             .collect();
         if !coming.is_empty() {
@@ -346,7 +356,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             crate::inside::told(begin, self.parts.nets.settings(&nets)).map(|mut told| {
                 told.mounts.retain(|mount| {
                     let block = BlockName::from(mount.block.as_str());
-                    has.blocks.iter().any(|disk| disk.name == block)
+                    // A replacement can reuse a name. Omit the old mount so
+                    // init releases it before the new volume is plugged in.
+                    wanted
+                        .disks
+                        .iter()
+                        .any(|disk| disk.name == block && has.blocks.contains(disk))
                 });
                 told
             }),
