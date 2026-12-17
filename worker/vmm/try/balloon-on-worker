@@ -2,35 +2,30 @@
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
-kernel=${1:?usage: balloon-on-worker GUEST-KERNEL [HOST]}
+kernel=$(realpath "${1:?usage: balloon-on-worker GUEST-KERNEL [HOST or here]}")
 host=${2:-worker-0}
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 work=/var/tmp/virtax-inside/balloon
 
-"$here/guest" "$cache" >/dev/null
+# shellcheck source=guest/try/platform
+. "$repository/guest/try/platform"
+mkdir -p "$cache"
+alpine_root "$cache/alpine.tar.gz"
 cd "$repository"
 balloon=$(cargo test --release --package virtax-vmm --test balloon --no-run --message-format=json |
     grep -o '"executable":"[^"]*/balloon-[^"]*"' | cut -d'"' -f4)
 
 root=$(mktemp -d)
 trap 'rm -rf "$root" "$root.ext4"' EXIT
-tar -xzf "$cache/alpine.tar.gz" -C "$root"
-cat >"$root/init" <<'INIT'
-#!/bin/sh
-mount -t proc proc /proc
-mount -t sysfs sys /sys
-hostname virtax-guest
-setsid sh -c 'exec sh -i </dev/ttyS0 >/dev/ttyS0 2>&1' &
-echo "virtax-guest: up with $(nproc) processors"
-while true; do
-    sleep 1 &
-    wait $!
-done
-INIT
-chmod 755 "$root/init"
-mkfs.ext4 -q -F -L virtax-root -d "$root" "$root.ext4" 256M
+"$here/kernel-root" "$cache/alpine.tar.gz" "$kernel" "$root"
+
+if [[ $host == here ]]; then
+    "$repository/guest/try/kvm" VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_ROOT="$root.ext4" \
+        "$balloon" --ignored --nocapture
+    exit
+fi
 
 ssh "$host" "test ! -e $work && mkdir -p $work"
 scp -q "$balloon" "$kernel" "$host:$work/"

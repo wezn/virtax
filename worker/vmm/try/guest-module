@@ -1,0 +1,26 @@
+#!/bin/bash
+# Resolve the module from this build and the exact guest tree. Accept a
+# guest/linux/build image with its version record or a tree directly.
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+source_path=$(realpath "${1:?usage: guest-module GUEST-KERNEL-TREE-OR-IMAGE}")
+if [[ -d $source_path ]]; then
+    tree=$source_path
+elif [[ -n ${VIRTAX_TRY_GUEST_TREE:-} ]]; then
+    tree=$(realpath "$VIRTAX_TRY_GUEST_TREE")
+elif [[ -f $source_path.from ]]; then
+    version=$(awk '$1 == "version" {print $2}' "$source_path.from")
+    tree=$(dirname "$source_path")/linux-$version
+elif [[ $source_path == */arch/arm64/boot/Image ]]; then
+    tree=${source_path%/arch/arm64/boot/Image}
+else
+    echo 'Set VIRTAX_TRY_GUEST_TREE to the configured kernel tree for this image.' >&2
+    exit 1
+fi
+release=$(cat "$tree/include/config/kernel.release")
+cd "$(dirname "$0")/../../.."
+built=$(VIRTAX_KERNEL_HEADERS="$tree" cargo build --package virtax-guest-module --message-format=json)
+module=$(sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*guest\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' <<<"$built" | tail -n 1)/module/virtax_guest.ko
+[[ -f $module && $(modinfo -F vermagic "$module" | cut -d' ' -f1) == "$release" ]] ||
+    { echo "no guest module was built for $release" >&2; exit 1; }
+printf '%s\n' "$module"

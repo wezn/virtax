@@ -2,11 +2,15 @@
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
-tree=${1:?usage: together-in-vm KERNEL-TREE [boot|frozen]}
+tree=${1:?usage: together-in-vm KERNEL-TREE [boot|frozen|saved_across]}
 tree=$(cd "$tree" && pwd)
 which=${2:-boot}
 case "$which" in
     boot | frozen) ;;
+    saved_across)
+        before=$(realpath "${VIRTAX_TRY_BEFORE_VMM:?set VIRTAX_TRY_BEFORE_VMM to virtax-vmm from a previous release}")
+        test -f "$before" && test -x "$before" || { echo "missing executable $before" >&2; exit 1; }
+        ;;
     *) echo "not a test: $which" >&2; exit 2 ;;
 esac
 here=$(cd "$(dirname "$0")" && pwd)
@@ -18,8 +22,8 @@ case $(uname -m) in
     aarch64)
         # A stock arm64 kernel has KVM built in. Provide EL2 even on
         # systems whose hardware cannot run nested guests.
-        qemu=(qemu-system-aarch64 -machine virt,gic-version=3,virtualization=on
-              -accel tcg,thread=multi -cpu max -nodefaults -display none -serial stdio)
+        qemu=(qemu-system-aarch64 -machine "virt,gic-version=3,virtualization=on"
+              -accel "tcg,thread=multi" -cpu max -nodefaults -display none -serial stdio)
         console=ttyAMA0
         ;;
     x86_64)
@@ -39,6 +43,10 @@ done
 cd "$repository"
 target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import sys,json;print(json.load(sys.stdin)["target_directory"])')
 vmm=$target/release/virtax-vmm
+if [[ $which == saved_across && "$before" -ef "$vmm" ]]; then
+    echo "copy the previous VMM outside the build target first" >&2
+    exit 1
+fi
 cargo build --release --package virtax-vmm
 test=$(cargo test --release --package virtax-vmm --test "$which" --no-run --message-format=json |
     grep -o "\"executable\":\"[^\"]*/$which-[^\"]*\"" | cut -d'"' -f4)
@@ -61,7 +69,12 @@ cp "$host_module" "$initramfs/try/virtax_host.ko"
 if [ "${#kvm[@]}" -gt 0 ]; then cp "${kvm[@]}" "$initramfs/try/"; fi
 cp "$vmm" "$test" "$cache/vmlinuz" "$cache/root.ext4" "$initramfs/try/"
 mv "$initramfs/try/$(basename "$test")" "$initramfs/try/test"
-for binary in "$vmm" "$test"; do
+binaries=("$vmm" "$test")
+if [[ $which == saved_across ]]; then
+    cp "$before" "$initramfs/try/before"
+    binaries+=("$before")
+fi
+for binary in "${binaries[@]}"; do
     for library in $(ldd "$binary" | grep -o '/[^ ]*'); do
         mkdir -p "$initramfs$(dirname "$library")"
         cp -L "$library" "$initramfs$library"
@@ -83,9 +96,10 @@ insmod /try/virtax_host.ko || poweroff -f
 [ -c /dev/kvm ] || { echo "virtax-try: missing /dev/kvm"; poweroff -f; }
 echo "virtax-try: loaded: $(grep -E '^(kvm_amd|virtax_host) ' /proc/modules | cut -d' ' -f1 | tr '\n' ' ')"
 cd /try
+if [ -x /try/before ]; then export VIRTAX_TRY_BEFORE_VMM=/try/before; fi
 VIRTAX_LOG=info VIRTAX_TRY_VMM=/try/virtax-vmm VIRTAX_TRY_KERNEL=/try/vmlinuz VIRTAX_TRY_ROOT=/try/root.ext4 \
 VIRTAX_TRY_MODULE=1 VIRTAX_TRY_CPUS=2 VIRTAX_TRY_MEMORY_MIB=512 VIRTAX_TRY_RESTARTS=1 \
-    ./test --ignored --nocapture && echo "virtax-try: the test passed"
+    ./test --ignored --nocapture --test-threads=1 && echo "virtax-try: the test passed"
 rmmod virtax_host && echo "virtax-try: unloaded"
 dmesg | grep -iE "virtax|bug:|warning|oops|bad page" | tail -n 20
 poweroff -f

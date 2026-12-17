@@ -16,11 +16,7 @@ work=/var/tmp/virtax-inside/comeback
 
 "$here/guest" "$cache" >/dev/null
 cd "$repository"
-built=$(VIRTAX_KERNEL_HEADERS="$tree" cargo build --package virtax-guest-module --message-format=json)
-module=$(sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*guest\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' <<<"$built" | tail -n 1)/module/virtax_guest.ko
-release=$(cat "$tree/include/config/kernel.release")
-[[ -f $module && $(modinfo -F vermagic "$module" | cut -d' ' -f1) == "$release" ]] ||
-    { echo "no guest module was built for $release" >&2; exit 1; }
+module=$("$here/guest-module" "$tree")
 comeback=$(cargo test --release --package virtax-vmm --test comeback --no-run --message-format=json |
     grep -o '"executable":"[^"]*/comeback-[^"]*"' | cut -d'"' -f4)
 

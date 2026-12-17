@@ -1,0 +1,42 @@
+#!/bin/bash
+# Alpine with a serial shell and the hotplug driver used by Linux guests.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+alpine=${1:?usage: kernel-root ALPINE GUEST-KERNEL ROOT [online]}
+kernel=${2:?}
+root=${3:?}
+tar -xzf "$alpine" -C "$root"
+if [[ $(uname -m) == aarch64 ]]; then
+    module=$("$here/guest-module" "$kernel")
+    cp "$module" "$root/virtax_guest.ko"
+elif [[ ${4:-} == online ]]; then
+    touch "$root/online"
+fi
+cat >"$root/init" <<'INIT'
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+hostname virtax-guest
+if [ -e /virtax_guest.ko ]; then
+    # The ARM driver decides which of the possible CPUs are present.
+    trap : 40
+    insmod /virtax_guest.ko || poweroff -f
+elif [ -e /online ]; then
+    (
+        while true; do
+            for online in /sys/devices/system/cpu/cpu*/online; do
+                [ "$(cat "$online" 2>/dev/null)" = 0 ] && echo 1 >"$online" 2>/dev/null
+            done
+            sleep 1
+        done
+    ) &
+fi
+setsid sh -c 'exec sh -i </dev/ttyS0 >/dev/ttyS0 2>&1' &
+echo "virtax-guest: up with $(nproc) processors"
+while true; do
+    sleep 1 &
+    wait $!
+done
+INIT
+chmod 755 "$root/init"
+mkfs.ext4 -q -F -L virtax-root -d "$root" "$root.ext4" 256M

@@ -91,18 +91,25 @@ impl Console {
 
     /// What the guest says of its marker and counter: "mark count".
     async fn said(&mut self) -> (String, u64) {
-        self.type_line("echo virtax-said: $(cat /m/mark) $(cat /m/count)")
+        // A serial terminal echoes the command before the shell runs it.
+        // Only its output must contain the complete prefix we wait for.
+        self.type_line("printf 'virtax-%s: %s %s\\n' said $(cat /m/mark) $(cat /m/count)")
             .await;
         let line = self.wait("virtax-said: ").await;
         let mut words = line
             .trim_start_matches(|c| c != 'v')
             .trim_start_matches("virtax-said: ")
             .split_whitespace();
-        let mark = words.next().unwrap_or_default().to_owned();
+        let mark = words.next().expect("the guest's marker").to_owned();
+        assert!(
+            mark.len() == 32 && mark.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{line}"
+        );
         let count = words
             .next()
-            .and_then(|count| count.parse().ok())
-            .unwrap_or(0);
+            .expect("the guest's counter")
+            .parse()
+            .expect("the counter is a number");
         (mark, count)
     }
 }
@@ -167,7 +174,7 @@ async fn vmm_at(
 
 /// Boots the machine with the vmm `program` over `memory`, has the guest
 /// keep a marker and a counter in a tmpfs, holds it still and saves it:
-/// its state, its marker and its count when held still.
+/// its state, its marker and the last count observed before the pause.
 async fn boot_and_save(
     program: &str,
     directory: &std::path::Path,
@@ -184,11 +191,11 @@ async fn boot_and_save(
         .expect("the first vmm starts it");
     console.wait(UP).await;
     console
-        .type_line("mkdir -p /m && mount -t tmpfs m /m && head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /m/mark; (i=0; while true; do i=$((i + 1)); echo $i > /m/count; sleep 0.2; done) &")
+        .type_line("mkdir -p /m && mount -t tmpfs m /m && head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /m/mark; (i=0; while true; do i=$((i + 1)); echo $i > /m/new && mv /m/new /m/count; sleep 0.2; done) &")
         .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let (mark, _) = console.said().await;
-    assert!(!mark.is_empty(), "the guest keeps a marker");
+    let (mark, count) = console.said().await;
+    assert!(count > 0, "the guest's counter started");
     vmm.pause(PauseRequest::default())
         .await
         .expect("the first vmm holds it still");
@@ -198,15 +205,9 @@ async fn boot_and_save(
         .expect("the first vmm saves it")
         .into_inner()
         .bytes;
-    let count_at_hold = {
-        vmm.resume(ResumeRequest::default())
-            .await
-            .expect("resumed to read the count");
-        let (_, count) = console.said().await;
-        vmm.pause(PauseRequest::default()).await.expect("held");
-        count
-    };
-    (saved, mark, count_at_hold)
+    // Both VMMs use the same memory region. Resuming the first here would
+    // leave the second with CPU state older than its stacks and page tables.
+    (saved, mark, count)
 }
 
 /// Carries the machine on from `saved` with the vmm `program` over the same
