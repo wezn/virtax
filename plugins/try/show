@@ -74,7 +74,7 @@ until_phase() {
 # message is virtax.echo.Said, a string in field 1.
 echo_says() {
     local machine=$1 text=$2
-    { printf '\x0a'; printf "\\x$(printf %02x ${#text})"; printf '%s' "$text"; } |
+    printf '\x0a%b%s' "\\x$(printf '%02x' "${#text}")" "$text" |
         "$vx" machine call "$machine" "$guest" "$say_method" |
         python3 -c '
 import sys
@@ -95,6 +95,8 @@ inside() {
     "$vx" machine exec --no-terminal "$1" -- sh -c "$2"
 }
 
+# Called by the EXIT trap.
+# shellcheck disable=SC2317
 clean() {
     [ "${KEEP:-}" = 1 ] && { say "KEEP=1: everything made is left"; return; }
     say "removing what was made"
@@ -122,14 +124,15 @@ trap clean EXIT
 say "a network and a disk from $image"
 network=$(json network create --name services-net | jq -r .id)
 echo "network $network"
-made() {
+make_disk() {
     local disk
-    disk=$(json disk from-image "$image" --name "$1" | jq -r .id)
+    disk=$(json disk from-image "$image" --name "$1" | jq -er .id)
     disks+=("$disk")
     "$vx" disk wait "$disk" >/dev/null
-    echo "$disk"
 }
-root=$(made services-echo-root)
+# Keep the cleanup list in this shell, including when disk wait fails.
+make_disk services-echo-root
+root=${disks[-1]}
 echo "disk $root"
 
 say "1. a machine with the guest service $guest, called through the control API"
@@ -171,7 +174,8 @@ check "a machine that hibernated and woke was told before and after" \
     "HOOK_BEFORE_CAPTURE, HOOK_BEFORE_CAPTURE, HOOK_AFTER_WAKE" "$(told "$echo_machine")"
 
 say "3. a guest service given to a running machine"
-later_root=$(made services-later-root)
+make_disk services-later-root
+later_root=${disks[-1]}
 later=$(json machine create "$later_root" --name services-later --net "eth0=$network" \
     --command /bin/sleep -- infinity | jq -r .id)
 machines=("$later" "${machines[@]}")
