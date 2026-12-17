@@ -296,7 +296,7 @@ impl Blocks {
     async fn attach(&self, pid: Pid, volume: VolumeName, block: BlockName) -> Result<u64, Refused> {
         let engine = self.inner.engine.clone();
         let warming = volume.clone();
-        let disk = tokio::task::spawn_blocking(move || engine.warm(&warming))
+        let disk = tokio::task::spawn_blocking(move || engine.warm_for_attach(&warming))
             .await
             .map_err(|_| Cause::Stopping)?
             .map_err(|error| match error {

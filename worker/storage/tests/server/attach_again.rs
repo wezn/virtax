@@ -12,6 +12,44 @@ fn open_on(to: answered::To, node: &str) -> answered::To {
     }
 }
 
+/// After a storage restart the running VMM can reopen its disk before
+/// any Warm order. A worker restarted too needs the live layer to freeze
+/// the right chain for a point or hibernation.
+#[tokio::test]
+async fn a_disk_reopened_by_its_vmm_is_told_warm_also_on_the_next_link() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    let attaching = tokio::spawn({
+        let mut storage = server.storage();
+        async move {
+            storage
+                .attach(AttachRequest {
+                    volume: "disk-reopen".to_owned(),
+                    r#as: "data".to_owned(),
+                })
+                .await
+        }
+    });
+    let asked = worker.asked().await;
+    worker.answer(
+        asked.question,
+        open_on(worker.cluster.volume("disk-reopen", 1 << 20), "worker-test"),
+    );
+    attaching.await.unwrap().expect("the VMM attaches again");
+    let warm = told::Told::Warm(virtax_storage::TellWarm {
+        volume: "disk-reopen".to_owned(),
+        live: "disk-reopen-live".to_owned(),
+        held: false,
+    });
+    assert_eq!(worker.told().await, warm);
+    drop(worker);
+
+    let mut again = server.talk().await;
+    assert_eq!(again.told().await, warm);
+    drop(again);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn a_volume_the_cluster_has_open_on_another_worker_is_not_served_to_a_vmm_that_attaches() {
     let server = Server::start().await;

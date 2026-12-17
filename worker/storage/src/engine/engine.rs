@@ -28,6 +28,12 @@ pub use follow::{Followed, Released, Tail};
 
 type Slot = Arc<Mutex<Option<Arc<Disk>>>>;
 
+enum Warm {
+    Ordered,
+    UntilResumed,
+    Attach,
+}
+
 const CHUNKS_EVERY: Duration = Duration::from_secs(10);
 /// What a warm read of a frozen layer from the pool before opening it, with
 /// the engine's leave to hold it until the layer is opened.
@@ -469,7 +475,11 @@ impl Engine {
     }
 
     pub fn warm(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
-        self.warm_as(volume, false)
+        self.warm_as(volume, Warm::Ordered)
+    }
+
+    pub(crate) fn warm_for_attach(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
+        self.warm_as(volume, Warm::Attach)
     }
 
     /// Warms `volume` for a machine on its way here that has not run here: a
@@ -477,10 +487,10 @@ impl Engine {
     /// one taken over is, and nothing of it is given back. A volume warm here
     /// already is answered as it is.
     pub fn warm_until_resumed(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
-        self.warm_as(volume, true)
+        self.warm_as(volume, Warm::UntilResumed)
     }
 
-    fn warm_as(&self, volume: &VolumeName, until_resumed: bool) -> Result<Arc<Disk>, EngineError> {
+    fn warm_as(&self, volume: &VolumeName, how: Warm) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -533,7 +543,7 @@ impl Engine {
                 name,
                 record.left.as_ref(),
                 &segments,
-                until_resumed,
+                matches!(how, Warm::UntilResumed),
                 record.open.as_ref() == Some(&self.shared.pools.node) && record.left.is_none(),
             )?),
             None => None,
@@ -556,6 +566,17 @@ impl Engine {
             "a volume is warm"
         );
         *slot = Some(Arc::clone(&disk));
+        // After a restart a running VMM can reopen the disk without a
+        // worker's Warm order. Record that first open on the link, so even
+        // a worker that reconnects later knows which layer to freeze.
+        // Tell it under the slot lock, before a freeze or drop can pass it.
+        if matches!(how, Warm::Attach) {
+            self.shared.tell(Told::Warm {
+                volume: volume.clone(),
+                live: chain.live,
+                held: disk.held(),
+            });
+        }
         drop(slot);
         drop(opening);
         self.unfollow(volume);
