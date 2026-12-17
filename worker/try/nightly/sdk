@@ -66,8 +66,9 @@ RANGE = os.environ.get("NET_RANGE", "public")
 # operations stage uses it every night, so staging has it.
 IMAGE = "docker.io/library/python:3.12-alpine"
 # A small raw image the firmware boots: Alpine's virt ISO (hybrid, EFI), 60 MiB from a public address.
-RAW_URL = os.environ.get("NIGHTLY_SDK_URL",
-                         "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-virt-3.21.3-x86_64.iso")
+_, ALPINE_ARCH = nightly.linux_arch()
+RAW_URL = os.environ.get("NIGHTLY_SDK_URL", f"https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/{ALPINE_ARCH}/"
+                         f"alpine-virt-3.21.3-{ALPINE_ARCH}.iso")
 # What the stage sweeps beyond nightly.KINDS: (vx words, the list's key, the remove's words), in the order they go.
 MORE_KINDS = (
     (("zone",), "zones", ("zone", "remove")),

@@ -84,8 +84,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nightly  # noqa: E402
 
-IPERF_URL = "https://github.com/userdocs/iperf3-static/releases/download/3.22.1/iperf3-amd64"
-IPERF_SHA256 = "97db65751a261eec301ddc0d575a1c36b31e2b165f534ab2dcef775c32d2ce9c"
+ARCH, _ = nightly.linux_arch()
+IPERF_BUILD, IPERF_SHA256 = {
+    "amd64": ("amd64", "97db65751a261eec301ddc0d575a1c36b31e2b165f534ab2dcef775c32d2ce9c"),
+    "arm64": ("arm64v8", "1c31caf598b4b6320d516fae262fe2cce3733187d8bcd55f616d7f559cfe6de6"),
+}[ARCH]
+IPERF_URL = f"https://github.com/userdocs/iperf3-static/releases/download/3.22.1/iperf3-{IPERF_BUILD}"
 ZONE = os.environ.get("NIGHTLY_ZONE", "staging.virtax.dev")
 ISSUER = os.environ.get("NIGHTLY_ISSUER", "zerossl")
 HOME = os.environ.get("NIGHTLY_HOME", "worker-0")
@@ -274,7 +278,7 @@ def iperf3(stage):
     """A static iperf3 that runs here and on the outside host, fetched once and checked by its sha256."""
     cache = Path.home() / ".cache/virtax-nightly"
     cache.mkdir(parents=True, exist_ok=True)
-    binary = cache / "iperf3-3.22.1"
+    binary = cache / f"iperf3-3.22.1-{IPERF_BUILD}"
     if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest() != IPERF_SHA256:
         stage.say(f"fetching iperf3 from {IPERF_URL}")
         with urllib.request.urlopen(IPERF_URL, timeout=120) as answer:
@@ -545,10 +549,10 @@ def bulk_server():
     digest = hashlib.sha256(b"".join(f.name.encode() + b"\0" + f.read_bytes() + b"\0" for f in files)).hexdigest()
     cache = Path.home() / ".cache/virtax-nightly"
     cache.mkdir(parents=True, exist_ok=True)
-    binary = cache / f"bulk-{digest[:16]}"
+    binary = cache / f"bulk-{ARCH}-{digest[:16]}"
     if binary.exists():
         return binary
-    env = dict(os.environ, CGO_ENABLED="0", GOOS="linux", GOARCH="amd64", GOTOOLCHAIN="local", GOPROXY="off",
+    env = dict(os.environ, CGO_ENABLED="0", GOOS="linux", GOARCH=ARCH, GOTOOLCHAIN="local", GOPROXY="off",
                GOFLAGS="", GOWORK="off")
     try:
         done = subprocess.run(["go", "build", "-trimpath", "-o", f"{binary}.new", "."], cwd=BULK_SOURCE, env=env,

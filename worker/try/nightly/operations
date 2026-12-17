@@ -61,7 +61,8 @@ IMAGE = "docker.io/library/alpine:3.21"
 REGISTRY = "10.20.63.10:5000"
 REPOSITORY = "virtax-nightly/prepare"
 CRANE = "/var/tmp/virtax-registry/crane"
-EFI_IMAGE = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-amd64.raw"
+ARCH, _ = nightly.linux_arch()
+EFI_IMAGE = f"https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-{ARCH}.raw"
 EFI_DOWNLOAD = 1800
 RANDOM_LAYER = 128 << 20
 PATIENCE = 240
@@ -222,7 +223,7 @@ class Operations:
             f"set -e; rm -rf {work}; mkdir -p {work}/layer/nightly; cd {work}; "
             f"echo {shlex.quote(ref)} > layer/nightly/run; date -u +%FT%TZ >> layer/nightly/run; "
             f"head -c {RANDOM_LAYER} /dev/urandom > layer/nightly/random; tar cf layer.tar -C layer nightly; "
-            f"{CRANE} append --insecure -b {IMAGE} -f layer.tar -t {shlex.quote(ref)} >/dev/null; "
+            f"{CRANE} append --platform linux/{ARCH} --insecure -b {IMAGE} -f layer.tar -t {shlex.quote(ref)} >/dev/null; "
             f"{CRANE} manifest --insecure {shlex.quote(ref)} | jq -c '[.config.size + ([.layers[].size] | add), "
             f".config.digest, ([.layers[].digest] | .[1:])]'; cd /; rm -rf {work}"
         )

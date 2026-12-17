@@ -43,6 +43,16 @@ LISTED = {"machine": "machines", "point": "points", "disk": "disks", "network": 
 LOG_LIMIT = 15 << 20
 
 
+def linux_arch():
+    """OCI/Go and Alpine names. The runner copies native programs to the nodes."""
+    machine = os.uname().machine
+    if machine == "x86_64":
+        return "amd64", "x86_64"
+    if machine in ("aarch64", "arm64"):
+        return "arm64", "aarch64"
+    raise SystemExit(f"unsupported nightly architecture {machine}")
+
+
 def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
