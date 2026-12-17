@@ -558,6 +558,7 @@ impl Held {
 struct Running {
     socket: PathBuf,
     orders: Orders,
+    check_previous_wait: bool,
     phase: Phase,
     has: alter::Has,
     altered: alter::Altered,
@@ -1471,6 +1472,7 @@ fn found_running(
     Running {
         socket,
         orders,
+        check_previous_wait: true,
         phase,
         has,
         boots,
@@ -5827,6 +5829,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             == wanted.wanted
                         {
                             waiting::over(id, waiting::Source::Worker);
+                            // A block may have reconnected while the worker
+                            // was down. In that case no local reason changed,
+                            // but the cluster can still show the old wait.
+                            if let Some(running) = self.running.as_mut()
+                                && running.check_previous_wait
+                                && self.shared.parts.cluster.follows_now()
+                            {
+                                running.check_previous_wait = false;
+                                self.shared.parts.cluster.clear_previous_wait(id);
+                            }
                         }
                     }
                     Err(error) if self.stopping.is_cancelled() && self.running.is_none() => {
@@ -7546,6 +7558,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(Running {
             socket,
             orders,
+            check_previous_wait: false,
             phase,
             has: busy
                 .holding
@@ -7674,6 +7687,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Ok((phase, has, boots)) => Ok(Running {
                 socket: socket.handed(),
                 orders,
+                check_previous_wait: false,
                 phase,
                 has,
                 boots,

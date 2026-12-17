@@ -2202,6 +2202,24 @@ impl Cluster for Real {
             })
     }
 
+    fn clear_previous_wait(&self, id: &MachineId) {
+        let light = self.cluster.repository().merged_light();
+        if let Some(placed) = light.table::<virtax_cluster::state::Machines>().get(&id.0)
+            && placed.on.as_deref() == Some(self.node.0.as_str())
+            && placed.phase == placed.wanted
+            && placed.moving.is_none()
+            && placed.arriving.is_none()
+            && placed.waiting.is_some()
+        {
+            crate::waiting::if_clear(id, || {
+                self.register(Change::Waiting {
+                    machine: id.clone(),
+                    why: None,
+                });
+            });
+        }
+    }
+
     fn granted_to(&self, layer: &AnyLayer) -> Vec<Placed> {
         let granted = self.granted.lock().expect("the grants are not poisoned");
         granted.to.get(layer).map_or_else(Vec::new, |places| {

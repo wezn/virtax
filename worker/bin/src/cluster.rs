@@ -192,6 +192,11 @@ pub trait Cluster: Send + Sync + 'static {
             .map(|machine| (machine.on.clone(), machine.phase))
     }
 
+    /// Once a worker has taken a surviving VMM back and checked its
+    /// devices, retire a wait left by the previous worker. The local
+    /// stand-in does not persist machine waiting reports.
+    fn clear_previous_wait(&self, _id: &MachineId) {}
+
     fn changes(&self) -> watch::Receiver<u64>;
 
     fn position(&self) -> u64;

@@ -138,6 +138,19 @@ pub fn over(machine: &MachineId, source: Source) {
     set(machine, source, None);
 }
 
+/// The previous worker may have exited before it could say a wait was
+/// over. Serialize that correction with new reports so it can never
+/// overwrite a reason this worker has already seen.
+pub fn if_clear(machine: &MachineId, report: impl FnOnce()) {
+    let reasons = waiting()
+        .reasons
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !reasons.0.contains_key(machine) {
+        report();
+    }
+}
+
 /// Whether `source` holds `machine` back.
 #[cfg(test)]
 pub fn holds(machine: &MachineId, source: Source) -> bool {
@@ -241,6 +254,21 @@ mod tests {
             reasons.set(&machine, Source::Variables, Some(String::new())),
             Some(None)
         );
+    }
+
+    #[test]
+    fn a_previous_wait_is_cleared_only_when_no_current_reason_is_left() {
+        let machine = MachineId::from("mch_rejoined");
+        let mut reports = 0;
+        says(&machine, Source::Lost, "the disk is gone");
+        says(&machine, Source::Reset, "a device must reset");
+        if_clear(&machine, || reports += 1);
+        over(&machine, Source::Lost);
+        if_clear(&machine, || reports += 1);
+        assert_eq!(reports, 0);
+        over(&machine, Source::Reset);
+        if_clear(&machine, || reports += 1);
+        assert_eq!(reports, 1);
     }
 
     #[test]

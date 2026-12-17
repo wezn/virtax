@@ -2078,6 +2078,38 @@ async fn a_hibernation_asked_for_while_two_layers_behind_waits_to_hear_what_its_
     staged.down().await;
 }
 
+/// The old worker saw the disk go away. While it was down the VMM
+/// repaired the link, so the new worker never saw a lost block to clear.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_finding_a_healthy_vmm_clears_the_previous_workers_wait() {
+    let mut staged = Staged::up(42).await;
+    let id = "mch-recovered-disk";
+    staged.machine(id, SMALL).await;
+    staged.stop_worker().await;
+    staged.real.register(Change::Waiting {
+        machine: id.into(),
+        why: Some("its block boot cannot be had back from the storage server: the machine gets no answer from it".into()),
+    });
+    for waiting in [true, false] {
+        if !waiting {
+            staged.start_worker();
+        }
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                let placed = staged.placed(id).unwrap();
+                assert_eq!(placed.phase(), model::Phase::Running);
+                if placed.waiting.is_some() == waiting {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the cluster sees the current worker's waiting status");
+    }
+    staged.down().await;
+}
+
 /// A storage server that does not say what it writes the machine's disk to
 /// in time, after the worker started again: the hibernation is refused before
 /// anything is held, the machine runs on untouched, and once the storage
