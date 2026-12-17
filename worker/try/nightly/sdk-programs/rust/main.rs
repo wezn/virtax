@@ -455,6 +455,21 @@ fn write(out: &str, run: &str, began: Instant) {
 }
 
 async fn connecting() -> Result<(), String> {
+    // A relative local socket must fail before consulting the cluster's credentials.
+    #[cfg(unix)]
+    {
+        let started = Instant::now();
+        let result = assoc!(Client::local("control.sock")).await;
+        check(
+            "Client::local rejects a relative socket",
+            matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::InvalidInput),
+            &result
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default(),
+            started,
+        );
+    }
     let api: Api = variable("VIRTAX_API", "")
         .parse()
         .map_err(|error| format!("VIRTAX_API: {error}"))?;
