@@ -432,7 +432,8 @@ jobs:
       - name: Regenerate combined SHA256SUMS
         run: |
           set -euo pipefail
-          chmod +x "dist/$VERSION/virtax-install-linux-x86_64" "dist/$VERSION/virtax-install-darwin-arm64"
+          arch=$(release/linux-arch "dist/$VERSION")
+          chmod +x "dist/$VERSION/virtax-install-linux-$arch" "dist/$VERSION/virtax-install-darwin-arm64"
           (
             cd "dist/$VERSION"
             rm -f SHA256SUMS
@@ -621,7 +622,8 @@ jobs:
       - name: Regenerate combined SHA256SUMS
         run: |
           set -euo pipefail
-          chmod +x "dist/$VERSION/virtax-install-linux-x86_64" "dist/$VERSION/virtax-install-darwin-arm64"
+          arch=$(release/linux-arch "dist/$VERSION")
+          chmod +x "dist/$VERSION/virtax-install-linux-$arch" "dist/$VERSION/virtax-install-darwin-arm64"
           (
             cd "dist/$VERSION"
             rm -f SHA256SUMS
