@@ -31,6 +31,14 @@ def running(machine):
     assert guest(machine, "uname -m") == platform.machine()
 
 
+def wait_for_mount(machine, path):
+    guest(
+        machine,
+        f"for i in $(seq 1 120); do grep -q ' {path} ' /proc/mounts && exit 0; "
+        f"sleep 0.2; done; echo 'Missing mount at {path}' >&2; exit 1",
+    )
+
+
 def main():
     if os.geteuid() == 0 or not __debug__:
         raise SystemExit("Run as the installation owner with assertions enabled.")
@@ -120,9 +128,8 @@ def main():
         net = make("network", "create")
         vx("machine", "plug", machine, "block", "data", data, "--mount", "/data")
         vx("machine", "plug", machine, "net", "eth0", net)
-        guest(
-            machine, f"grep -q ' /data ' /proc/mounts; echo {label} >/data/value; sync"
-        )
+        wait_for_mount(machine, "/data")
+        guest(machine, f"echo {label} >/data/value; sync")
         for destination in ["worker-2", "worker-1"]:
             vx("machine", "move", machine, "--to", destination, "--wait")
             assert vx("machine", "get", machine)["on"] == destination
@@ -146,10 +153,19 @@ def main():
             == boot
         )
         vx("machine", "unplug", machine, "eth0")
+        # The API can accept both changes before init has released /data.
+        # Reuse the volume immediately and check the contents inside the VM.
         vx("machine", "unplug", machine, "data")
+        vx("machine", "plug", machine, "block", "spare", data, "--mount", "/spare")
+        wait_for_mount(machine, "/spare")
+        assert guest(machine, "cat /spare/value") == label
+        assert guest(machine, "grep -c ' /data ' /proc/mounts || true") == "0"
+        vx("machine", "pause", machine, "--wait")
+        vx("machine", "resume", machine, "--wait")
+        vx("machine", "unplug", machine, "spare")
         vx("machine", "resize", machine, "--cpus", "1", "--memory", "512M")
         assert guest(machine, check + "; " + marker) == boot
-        print("Hibernate, wake, unplug and shrink passed", flush=True)
+        print("Hibernate, wake, disk reattachment and shrink passed", flush=True)
     finally:
         # Never discover cleanup targets by name. Names are not unique.
         failed = []
