@@ -9,7 +9,9 @@ trap 'rm -rf "$work"' EXIT
 translate() {
     local -a flags
     mapfile -t flags < <(grep -v '^#' "$1" | tr -s ' \t' '\n' | sed '/^$/d')
-    zig "${flags[@]}" "-femit-bin=$work/$1.c" zig/host.zig
+    # Parallel analysis can number C types in completion order. The gate
+    # compares the generated C byte for byte against the DKMS package.
+    zig "${flags[@]}" -j1 "-femit-bin=$work/$1.c" zig/host.zig
 }
 translate zig-as-c
 translate zig-as-c-arm64
