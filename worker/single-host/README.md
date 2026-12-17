@@ -44,6 +44,49 @@ vx-cluster exec alpine -- uname -mr
 vx-cluster shell alpine
 ```
 
+## Use a VM per T3 Code worktree
+
+The optional [vm skill](skills/vm/SKILL.md) gives each Git worktree its own
+Virtax machine. T3 Code and Git stay on the host. The guest runs commands
+against a one-way copy of your working files. A named task gives the same
+checkout a second VM with independent runtime state.
+
+For a first installation, run the following from the fork's root with
+`vx-cluster` running. The preparation step uses Docker on the host to fetch
+signed packages for the bundled Alpine release. It saves a reusable boot
+disk and removes the temporary machine. Each subsequent VM starts from a
+writable copy of the disk with no network adapter.
+
+```sh
+mkdir -p ~/.agents/skills ~/.local/bin
+cp -aT --no-clobber worker/single-host/skills/vm ~/.agents/skills/vm
+ln -sT ~/.agents/skills/vm/scripts/t3-vm ~/.local/bin/t3-vm
+t3-vm prepare
+```
+
+For Claude Code, link the same directory into `~/.claude/skills/vm`. In T3
+Code choose **Restart agent session** in the command palette, then type
+`$vm run the tests for this worktree`. You can also use the terminal directly.
+
+```sh
+t3-vm sync --dry-run
+t3-vm run -- python -m pytest
+t3-vm --task experiment run -- node --test
+t3-vm snapshot baseline
+t3-vm restore baseline --as compare
+t3-vm --task compare run --no-sync -- ls -l
+t3-vm list
+t3-vm sleep
+```
+
+Use `-C DIR` before the action to select a worktree from a multi-folder project.
+Closing a thread leaves its VM in place. Use `sleep` to release a worker
+or `destroy --yes` to remove the selected VM and boot disk. Snapshots remain
+until you run `forget NAME --yes`. The skill accounts for each worker's
+reserved space when placing new VMs. Inspect `vx-cluster cluster pool` before
+saving many memory snapshots. Run `worker/single-host/test-vm-skill` for
+an end-to-end check with temporary worktrees, VMs and loopback ports.
+
 ## Create your first machine
 
 A new installation starts with no machines. The private registry includes

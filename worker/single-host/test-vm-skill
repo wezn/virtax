@@ -1,0 +1,236 @@
+#!/usr/bin/python3 -I
+"""Run the worktree skill end to end in disposable Git checkouts on a prepared cluster."""
+
+import contextlib
+import http.client
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+CLI = (
+    sys.argv[1]
+    if len(sys.argv) > 1
+    else Path(__file__).resolve().parent / "skills/vm/scripts/t3-vm"
+)
+
+SERVER = """
+from http.server import HTTPServer, SimpleHTTPRequestHandler
+server = HTTPServer(('127.0.0.1', 3000), SimpleHTTPRequestHandler)
+server.timeout = 15
+print("ready", flush=True)
+server.handle_request()
+server.server_close()
+"""
+
+
+def line(stream):
+    if not select.select([stream], [], [], 12)[0]:
+        raise RuntimeError("Timed out waiting for VM output")
+    return stream.readline().decode().strip()
+
+
+@contextlib.contextmanager
+def preview(cli, root):
+    app = subprocess.Popen(
+        [cli, "-C", root, "run", "--no-sync", "--", "python3", "-c", SERVER],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert line(app.stdout) == "ready"
+        tunnel = subprocess.Popen(
+            [cli, "-C", root, "preview", "3000"],
+            stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        try:
+            msg = line(tunnel.stderr)
+            print(msg, flush=True)
+            port = int(re.search(r"127\.0\.0\.1:(\d+)", msg)[1])
+            yield port
+            assert app.wait(timeout=10) == 0
+        finally:
+            tunnel.send_signal(signal.SIGINT)
+            tunnel.wait(timeout=8)
+    finally:
+        if app.poll() is None:
+            app.terminate()
+            app.wait(timeout=5)
+
+
+def check_previews(cli, a, b, path):
+    with preview(cli, a) as pa, preview(cli, b) as pb:
+        assert pa != pb
+        for port, root in [(pa, a), (pb, b)]:
+            with contextlib.closing(
+                http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            ) as client:
+                client.request("GET", "/" + path)
+                response = client.getresponse()
+                assert (
+                    response.status == 200
+                    and response.read() == (root / path).read_bytes()
+                )
+        print("Checked separate previews on the same guest port")
+
+
+def call(*args, code=0, data=None):
+    result = subprocess.run(
+        [CLI, *args], check=False, input=data, capture_output=True, timeout=285
+    )
+    if result.returncode != code:
+        raise AssertionError(
+            f"{args}: expected {code}, got {result.returncode}\n{result.stderr.decode()}"
+        )
+    return result.stdout.decode().strip()
+
+
+def setup(path):
+    a, b = path / "tree A", path / "tree B"
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", a, *args], check=True
+        )
+
+    a.mkdir()
+    git("init", "-q", "-b", "main")
+    (a / "app").mkdir()
+    (a / "app/check.py").write_text('print("original")\n')
+    (a / ".gitignore").write_text("ignored.log\n")
+    (a / ".env").write_text("fixture\n")
+    (a / "secret.pem").write_text("fixture\n")
+    (a / "source").mkdir()
+    (a / "source/test").write_text("gone\n")
+    git("add", "-f", ".")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "-qm",
+        "initial",
+    )
+    git("worktree", "add", "--quiet", "--detach", b)
+    (a / "app/check.py").write_text('print("modified")\n')
+    (a / "app/test.js").write_text('console.log("untracked")\n')
+    (a / "app/link").symlink_to("check.py")
+    (a / "app/external").symlink_to("/etc/hostname")
+    (a / "app/file with spaces").touch()
+    (a / "source/test").unlink()
+    (a / "source").rmdir()
+    (a / "source").symlink_to(b / "source")
+    (a / "ignored.log").touch()
+    (a / "private.conf").touch()
+    (a / ".t3-vmignore").write_text("private.*\n")
+    return a, b
+
+
+def test(a, b):
+    def one(*args, **options):
+        return call("-C", a, *args, **options)
+
+    def run(*cmd, **options):
+        return one("run", "--", *cmd, **options)
+
+    def trial(*cmd):
+        return one("--task", "trial", *cmd)
+
+    assert "No VM" in one("status")
+    paths = set(one("sync", "--dry-run").splitlines())
+    assert {"app/check.py", "app/test.js", "app/link", "app/file with spaces"} <= paths
+    assert (
+        not {
+            ".env",
+            "secret.pem",
+            "app/external",
+            "source/test",
+            "ignored.log",
+            "private.conf",
+        }
+        & paths
+    )
+    assert "No VM" in one("status")
+    one("destroy", code=2)
+    one("forget", "sample", code=2)
+    one("run", "--", code=2)
+    one("--task", "../bad", "status", code=2)
+    # Two first callers for the same checkout must agree on a single VM.
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: one("create"), range(2)))
+    assert results[0] == results[1]
+    assert call("-C", a / "app", "status") == results[0]
+    assert run("python", "app/link") == "modified"
+    assert run("node", "app/test.js") == "untracked"
+    run(
+        "sh",
+        "-ec",
+        "test ! -e .git && test ! -e .env && test ! -e source/test && test ! -e private.conf && test ! -e ignored.log",
+    )
+    run("sh", "-ec", "echo build > cache; echo before > /dev/shm/test")
+    run("sh", "-c", "exit 37", code=37)
+    assert one("run", "--no-sync", "--input", "--", "cat", data=b"stdin") == "stdin"
+    (a / "app/test.js").unlink()
+    assert run("sh", "-ec", "test ! -e app/test.js && cat cache") == "build"
+    assert (
+        call(
+            "-C", b, "run", "--", "sh", "-ec", "test ! -e cache && python app/check.py"
+        )
+        == "original"
+    )
+    assert call(
+        "-C", b, "run", "--no-sync", "--", "cat", "/proc/sys/kernel/random/boot_id"
+    ) != run("cat", "/proc/sys/kernel/random/boot_id")
+    check_previews(CLI, a, b, "app/check.py")
+    call("-C", b, "destroy", "--yes")
+    print(
+        "Verified worktree isolation, concurrent create, sync, pipes and guest exit codes",
+        flush=True,
+    )
+    one("snapshot", "sample")
+    one("snapshot", "sample", code=1)
+    one("restore", "sample", code=1)
+    (a / "app/check.py").write_text('print("later")\n')
+    run("sh", "-ec", "echo after > /dev/shm/test")
+    assert "hibernated" in one("sleep")
+    assert run("cat", "/dev/shm/test") == "after"
+    one("restore", "sample", "--as", "trial")
+    assert trial("run", "--no-sync", "--", "cat", "/dev/shm/test") == "before"
+    assert trial("run", "--no-sync", "--", "python", "app/check.py") == "modified"
+    assert run("python", "app/check.py") == "later"
+    assert "later" in (a / "app/check.py").read_text()
+    key = one("status").split("tree=")[1].split()[0]
+    assert "trial" in call("--tree", key, "--task", "trial", "status")
+    call("--tree", key, "--task", "trial", "destroy", "--yes")
+    one("destroy", "--yes")
+    assert "No VM" in one("status") and "sample" in one("status")
+    one("restore", "sample")
+    assert one("run", "--no-sync", "--", "python", "app/check.py") == "modified"
+    one("forget", "sample", "--yes")
+    one("destroy", "--yes")
+    print("Verified hibernation, restore into a task and restore after disposal")
+
+
+if __name__ == "__main__":
+    if os.geteuid() == 0 or not __debug__:
+        sys.exit("Run as the cluster owner with assertions enabled.")
+    with tempfile.TemporaryDirectory(prefix="t3-vm-test-") as directory:
+        a, b = setup(Path(directory))
+        try:
+            test(a, b)
+        finally:
+            for root, task in [(b, "default"), (a, "trial"), (a, "default")]:
+                scope = ["-C", root, "--task", task]
+                status = call(*scope, "status")
+                if "No VM" not in status:
+                    call(*scope, "destroy", "--yes")
+                if "sample" in status:
+                    call(*scope, "forget", "sample", "--yes")
+                assert "No VM" in call(*scope, "status")

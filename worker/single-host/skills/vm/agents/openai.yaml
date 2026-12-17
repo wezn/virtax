@@ -1,0 +1,4 @@
+interface:
+  display_name: "Virtax VM"
+  short_description: "Run each T3 Code worktree or task in its own VM"
+  default_prompt: "Use $vm to sync this worktree into its Virtax VM and run the tests there."

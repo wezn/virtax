@@ -1,0 +1,841 @@
+#!/usr/bin/python3 -I
+"""Run a T3 Code worktree or task on the local Virtax cluster."""
+
+import argparse
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+CLI = "vx-cluster"
+OWNER = "managed-by=t3-vm"
+REGISTRY = "10.79.0.10:5443/local"
+DEFAULT_IMAGE = "t3-vm-dev-v1"
+TEMPLATE = f"t3-template={DEFAULT_IMAGE}"
+WORK = "/workspace"
+RECEIVER = Path(__file__).resolve().with_name("receive.py")
+IDLE = 'trap "exit 0" TERM INT; while :; do sleep 86400 & wait $!; done'
+
+
+class Error(Exception):
+    pass
+
+
+def info(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def vx(*args):
+    # Only the management commands return JSON. Never print their raw environment.
+    data = subprocess.check_output([CLI, "--json", *args], timeout=240)
+    return json.loads(data or "{}")
+
+
+def write_budgets():
+    # Mirror State::kept in worker/bin/src/state.rs. Total free space can
+    # look healthy when one worker has exhausted its own write budget.
+    pool = vx("cluster", "pool")
+    spare = sum(v["size"] - v["handed"] for v in pool["volumes"])
+    totals = {}
+    for volume in pool["volumes"]:
+        for share in volume["by"]:
+            size, used = totals.get(share["node"], (spare, 0))
+            totals[share["node"]] = size + share["handed"], used + share["used"]
+    return {
+        name: size - used - min(size // 2, max(64 << 30, size // 20))
+        for name, (size, used) in totals.items()
+    }
+
+
+def check_save(machine):
+    # File-backed memory layers can take the full maximum RAM allocation,
+    # even for an idle guest. Leave room for the next disk checkpoint.
+    node = machine["on"]
+    room = write_budgets()[node]
+    shape = machine["shape"]
+    needed = shape.get("most", shape)["memory"]
+    if room <= needed:
+        raise Error(
+            f"{node} has {max(0, room) >> 20} MiB above its disk write reserve. "
+            f"Saving RAM may need {needed >> 20} MiB. Check vx-cluster cluster pool "
+            "and free space on that worker before saving."
+        )
+
+
+def worker():
+    budgets = write_budgets()
+    choices = []
+    for node in vx("node", "list")["members"]:
+        if (
+            node["kind"],
+            node["membership"],
+            node["health"],
+            node.get("placement"),
+        ) != ("worker", "serving", "alive", "included"):
+            continue
+        room = budgets.get(node["name"], 0)
+        if room > 0:
+            choices.append((room, -node.get("memoryGiven", 0), node["name"]))
+    if not choices:
+        raise Error(
+            "No healthy worker with writable space. Check vx-cluster cluster pool."
+        )
+    return max(choices)[2]
+
+
+def template():
+    disks = vx("disk", "list", "--label", TEMPLATE)["disks"]
+    if not disks:
+        return None
+    if len(disks) != 1 or not disks[0]["ready"] or disks[0]["frozen"]:
+        raise Error(
+            "Expected exactly one ready development template. Inspect vx-cluster disk list."
+        )
+    disk = disks[0]["id"]
+    if vx("machine", "list", "--disk", disk)["machines"]:
+        raise Error(
+            f"Template {disk} is attached to a machine. Refusing to copy a live workspace."
+        )
+    return disk
+
+
+def packages(output):
+    # Use the same Alpine series and architecture as the bundled rootfs.
+    bundle = Path(shutil.which(CLI)).resolve().parents[1] / "alpine.tar.gz"
+    with tarfile.open(bundle) as archive:
+        version = archive.extractfile("./etc/alpine-release").read().decode().strip()
+    if not re.fullmatch(r"3\.\d+\.\d+", version):
+        raise Error("Could not determine the Alpine release for this cluster.")
+    info(f"Fetching development packages in a temporary Alpine {version} container.")
+    subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            f"alpine:{version}",
+            "sh",
+            "-ec",
+            (
+                'd=$(mktemp -d); apk fetch --no-cache --recursive -o "$d" bash git build-base cargo '
+                'nodejs npm python3 py3-pip py3-pytest ripgrep >&2; tar -C "$d" -cf - .'
+            ),
+        ],
+        stdout=output,
+        check=True,
+        timeout=600,
+    )
+    output.seek(0)
+
+
+def prepare(archive):
+    """Build a clean, detached template. Guest networking stays off."""
+    existing = template()
+    if existing:
+        print(f"Ready {DEFAULT_IMAGE}  {existing}")
+        return
+    with archive.open("rb") if archive else tempfile.TemporaryFile() as data:
+        if not archive:
+            packages(data)
+        common = ["--name", DEFAULT_IMAGE, "--label", "t3-builder=dev-v1"]
+        node = worker()
+        disk = vx("disk", "from-image", f"{REGISTRY}/alpine:latest", *common)["id"]
+        info(f"Preparing {disk} on {node}")
+        try:
+            vx("disk", "wait", disk)
+            mid = vx(
+                "machine",
+                "create",
+                disk,
+                *common,
+                "--on",
+                node,
+                "--memory",
+                "2G",
+                "--cpus",
+                "2",
+            )["id"]
+            try:
+                vx("machine", "wait", mid, "running")
+                subprocess.run(
+                    [
+                        CLI,
+                        "machine",
+                        "exec",
+                        mid,
+                        "--no-terminal",
+                        "--input",
+                        "--",
+                        "sh",
+                        "-ec",
+                        """
+d=$(mktemp -d /dev/shm/packages.XXXXXX)
+tar -xf - -C "$d"
+apk add --no-network --repositories-file /dev/null --no-cache -q "$d"/*.apk
+mkdir -p /workspace
+python3 -c 'import sys; assert sys.version_info >= (3, 12)'
+node --version
+rustc --version
+sync
+""",
+                    ],
+                    stdin=data,
+                    check=True,
+                    timeout=360,
+                )
+            finally:
+                vx("machine", "stop", mid, "--wait")
+                vx("machine", "remove", mid)
+            vx("disk", "update", disk, "--label", TEMPLATE)
+        except (subprocess.SubprocessError, OSError, ValueError, KeyboardInterrupt):
+            remove_unused(disk)
+            raise
+        print(f"Ready {DEFAULT_IMAGE}  {disk}")
+
+
+def remove_unused(disk):
+    # The API refuses removal if machine creation succeeded but its reply was lost.
+    try:
+        vx("disk", "remove", disk)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        info(f"Inspect disk {disk} with vx-cluster disk get before retrying.")
+
+
+def git(directory, *args):
+    return subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+        cwd=directory,
+        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        capture_output=True,
+        check=True,
+    ).stdout
+
+
+def slug(value):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", value):
+        raise argparse.ArgumentTypeError(
+            "use 1–40 lowercase letters, digits, underscores or hyphens, starting with a letter or digit"
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class Scope:
+    root: Path | None
+    key: str
+    task: str
+    is_git: bool
+
+    @classmethod
+    def resolve(cls, directory, task):
+        cwd = Path(directory or ".").resolve(strict=True)
+        if not cwd.is_dir():
+            raise Error(f"Expected a directory at {cwd}")
+        try:
+            out = git(cwd, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+            top, metadata = os.fsdecode(out).splitlines()
+            root, anchor = Path(top).resolve(), Path(metadata).resolve()
+            is_git = True
+        except subprocess.CalledProcessError as failure:
+            if not (directory and task):
+                raise Error(
+                    "Choose the Git worktree with -C DIR. For a non-Git task, "
+                    "pass both -C DIR and --task NAME (no automatic file sync)."
+                ) from failure
+            root = anchor = cwd
+            is_git = False
+        # A branch can change under a checkout. Linked worktrees have distinct
+        # roots and Git directories even when they share the very same commit.
+        identity = f"{root}\0{anchor}\0{anchor.stat().st_ino}"
+        key = hashlib.sha256(os.fsencode(identity)).hexdigest()[:20]
+        return cls(root, key, task or "default", is_git)
+
+    @property
+    def name(self):
+        if self.root is None:
+            return f"tree={self.key} task={self.task}"
+        name = re.sub("[^a-z0-9]+", "-", self.root.name.lower()).strip("-")[:22]
+        return f"t3-{name or 'work'}-{self.task}-{self.key[:8]}"
+
+    @property
+    def labels(self):
+        return [
+            "--label",
+            OWNER,
+            "--label",
+            f"tree={self.key}",
+            "--label",
+            f"task={self.task}",
+        ]
+
+    def resources(self, kind):
+        return vx(kind, "list", *self.labels)[kind + "s"]
+
+    def machine(self):
+        matches = self.resources("machine")
+        if len(matches) > 1:
+            raise Error(
+                f"Multiple VMs match {self.name}. Inspect t3-vm list before proceeding."
+            )
+        return matches[0] if matches else None
+
+    def point(self, name):
+        matches = [
+            p for p in self.resources("point") if p["labels"].get("snapshot") == name
+        ]
+        if len(matches) > 1:
+            raise Error(f"Ambiguous snapshot {name}. Inspect vx-cluster point list.")
+        return matches[0] if matches else None
+
+    def lock(self):
+        # A single worktree lock also covers restore between two of its tasks.
+        state = Path.home() / ".local/state/t3-vm"
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        file = (state / f"{self.key}.lock").open("a")
+        fcntl.flock(file, fcntl.LOCK_EX)
+        return file
+
+
+def provision(scope, args, point=None):
+    common = ["--name", scope.name, *scope.labels]
+    if point:
+        if not point["ready"]:
+            raise Error("Snapshot is still being saved. Check status before restoring.")
+        if [d["name"] for d in point["disks"]] != ["boot"] or any(
+            d["kind"] != "block" for d in point["shape"]["devices"]
+        ):
+            raise Error(
+                "Only single-disk, networkless worktree snapshots are supported."
+            )
+        source = ["copy", point["disks"][0]["disk"]]
+        options = ["--point", point["id"]]
+    else:
+        if args.image:
+            source = ["from-image", f"{REGISTRY}/{args.image}:latest"]
+        else:
+            base = template()
+            if not base:
+                raise Error(
+                    "No development template. Run t3-vm prepare once on this cluster."
+                )
+            source = ["copy", base]
+        options = [
+            "--cpus",
+            str(args.cpus or 2),
+            "--memory",
+            args.memory or "2G",
+            "--command",
+            "/bin/sh",
+            "--",
+            "-c",
+            IDLE,
+        ]
+    node = worker()
+    info(f"Provisioning {scope.name} on {node} from {source[1]}")
+    disk = vx("disk", *source, *common)["id"]
+    try:
+        vx("disk", "wait", disk)
+        machine = vx("machine", "create", disk, *common, "--on", node, *options)["id"]
+    except (subprocess.SubprocessError, OSError, ValueError, KeyboardInterrupt):
+        remove_unused(disk)
+        raise
+    vx("machine", "wait", machine, "running")
+    return machine
+
+
+def running(scope, args, create=False):
+    m = scope.machine()
+    if not m:
+        if not create:
+            raise Error(f"No VM for {scope.name}. Use create or run first.")
+        return provision(scope, args)
+    if any(getattr(args, k, None) for k in ("image", "cpus", "memory")):
+        raise Error(
+            "Creation options require a fresh VM. Use another --task or omit those options."
+        )
+    phase = m["phase"]
+    if phase != m.get("wanted", phase):
+        raise Error(
+            f"{m['id']} is changing from {phase} to {m['wanted']}. Check status."
+        )
+    if phase != "running":
+        action = {"hibernated": "wake", "stopped": "start", "paused": "resume"}.get(
+            phase
+        )
+        if not action:
+            raise Error(f"Unexpected VM phase {phase}. Check status.")
+        vx("machine", action, m["id"], "--wait")
+    return m["id"]
+
+
+def destroy(scope):
+    machine = scope.machine()
+    if not machine:
+        raise Error(f"No VM for {scope.name}")
+    devices = machine["shape"]["devices"]
+    owned = {d["id"] for d in scope.resources("disk") if not d["frozen"]}
+    if len(devices) != 1 or devices[0].get("disk") not in owned:
+        raise Error("Unexpected or unowned disk or device. Inspect the VM manually.")
+    mid = machine["id"]
+    if machine["phase"] not in ("hibernated", "stopped"):
+        vx("machine", "stop", mid, "--wait")
+    vx("machine", "remove", mid, "--disks", "boot")
+    print(f"Removed {machine['name']} and its boot disk. Saved snapshots are separate.")
+
+
+# Git ignores cover local build products. Also filter common credential files
+# even if they are tracked. This isn't a scanner for secrets in arbitrary code.
+EXCLUDE = (
+    ".git",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".docker",
+    ".kube",
+    ".env",
+    ".env.*",
+    ".env-*",
+    ".dev.vars*",
+    ".terraform",
+    "*.tfstate*",
+    "*.kubeconfig",
+    "kubeconfig",
+    ".envrc",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".yarnrc*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    "id_dsa*",
+    "credentials",
+    "credentials.json",
+    "secrets",
+    "secrets.*",
+    "*.secret",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+)
+
+
+def excluded(name, patterns):
+    parts = name.lower().split("/")
+    if any(fnmatch.fnmatchcase(part, pat) for part in parts for pat in EXCLUDE):
+        return True
+    return any(fnmatch.fnmatchcase(name, pat) for pat in patterns)
+
+
+def files(root):
+    ignore = root / ".t3-vmignore"
+    patterns = []
+    if ignore.is_file() and not ignore.is_symlink():
+        with os.fdopen(os.open(ignore, os.O_RDONLY | os.O_NOFOLLOW)) as f:
+            patterns = [
+                s for line in f if (s := line.strip()) and not s.startswith("#")
+            ]
+    paths = git(
+        root,
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--deduplicate",
+    )
+    for item in sorted(set(paths.split(b"\0")) - {b""}):
+        name = os.fsdecode(item)
+        if not excluded(name, patterns):
+            yield name
+
+
+def add_source(root, name, archive):
+    # Walk via directory descriptors. A deleted tracked directory may have
+    # been replaced by a symlink since Git listed its old contents.
+    parts = name.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise Error(f"Invalid Git path {name!r}")
+    parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            fd = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
+            )
+            os.close(parent)
+            parent = fd
+        base = parts[-1]
+        attr = os.stat(base, dir_fd=parent, follow_symlinks=False)
+        entry = tarfile.TarInfo(name)
+        entry.mtime = int(attr.st_mtime)
+        if stat.S_ISLNK(attr.st_mode):
+            link = os.readlink(base, dir_fd=parent)
+            target = os.path.normpath(os.path.join(os.path.dirname(name), link))
+            if os.path.isabs(link) or target == ".." or target.startswith("../"):
+                return False
+            entry.type, entry.linkname = tarfile.SYMTYPE, link
+            if archive:
+                archive.addfile(entry)
+        elif stat.S_ISREG(attr.st_mode):
+            if archive:
+                fd = os.open(
+                    base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
+                )
+                with os.fdopen(fd, "rb") as f:
+                    current = os.fstat(fd)
+                    if not stat.S_ISREG(current.st_mode):
+                        raise Error(
+                            f"Type changed while syncing {name!r}. Retry the sync."
+                        )
+                    entry.mode = 0o755 if current.st_mode & 0o111 else 0o644
+                    entry.size = current.st_size
+                    archive.addfile(entry, f)
+        else:
+            return False  # Submodules and special files aren't ordinary inputs.
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    finally:
+        os.close(parent)
+
+
+def sync(scope, mid):
+    if not scope.is_git:
+        raise Error(
+            "Sync requires a Git worktree. For scratch tasks use run --no-sync."
+        )
+    if not mid:
+        for name in files(scope.root):
+            if add_source(scope.root, name, None):
+                print(name)
+        return
+    # Finish packing before sending any bytes. A host read error must not turn
+    # into an apparently successful sync of half the tree.
+    with tempfile.TemporaryFile() as data:
+        with tarfile.open(fileobj=data, mode="w:gz", compresslevel=1) as archive:
+            count = sum(
+                add_source(scope.root, name, archive) for name in files(scope.root)
+            )
+        data.seek(0)
+        subprocess.run(
+            [
+                CLI,
+                "machine",
+                "exec",
+                mid,
+                "--no-terminal",
+                "--input",
+                "--",
+                "python3",
+                "-I",
+                "-c",
+                RECEIVER.read_text(),
+                str(count),
+            ],
+            stdin=data,
+            check=True,
+            timeout=300,
+        )
+    info(f"Synced {count} files to {scope.name}:{WORK}")
+
+
+def describe(scope):
+    m = scope.machine()
+    print(f"{scope.root or '(by key)'}  task={scope.task}  tree={scope.key}")
+    if m:
+        print(m["id"], m["name"], m["phase"], m.get("on") or "-")
+        if m.get("wanted", m["phase"]) != m["phase"]:
+            print("Requested phase", m["wanted"])
+        if m.get("waiting"):
+            print("Waiting for", m["waiting"])
+    else:
+        print("No VM")
+    for point in scope.resources("point"):
+        print(
+            point["id"],
+            point["labels"]["snapshot"],
+            "ready" if point["ready"] else "saving",
+        )
+
+
+def manage(scope, args):
+    action = args.action
+    if action == "status":
+        describe(scope)
+    elif action == "sleep":
+        m = scope.machine()
+        if not m:
+            raise Error(f"No VM for {scope.name}")
+        if m["phase"] not in ("hibernated", "stopped"):
+            check_save(m)
+            vx("machine", "hibernate", m["id"], "--wait")
+        describe(scope)
+    elif action == "wake":
+        running(scope, args)
+        describe(scope)
+    elif action == "destroy":
+        destroy(scope)
+    elif action in {"snapshot", "restore", "forget"}:
+        point = scope.point(args.name)
+        if action == "snapshot":
+            if point:
+                raise Error(f"Snapshot {args.name} already exists.")
+            machine = scope.machine()
+            if not machine or machine["phase"] == "stopped":
+                raise Error("Start this VM before taking a snapshot.")
+            if machine["phase"] != "hibernated":
+                check_save(machine)
+            pid = vx(
+                "machine",
+                "capture",
+                machine["id"],
+                *scope.labels,
+                "--name",
+                f"{scope.name}-{args.name}",
+                "--label",
+                f"snapshot={args.name}",
+            )["id"]
+            vx("point", "wait", pid)
+            print(f"Saved {args.name}  {pid}")
+        elif not point:
+            raise Error(f"No snapshot named {args.name} for {scope.name}.")
+        elif action == "forget":
+            vx("point", "remove", point["id"])
+            print(f"Removed snapshot {args.name}")
+        else:
+            target = replace(scope, task=args.target or scope.task)
+            if target.machine():
+                raise Error(
+                    "Target VM exists. Use restore NAME --as NEW_TASK to keep both."
+                )
+            mid = provision(target, args, point)
+            print(f"Restored {args.name} to {target.name}  {mid}  task={target.task}")
+            info(
+                "Use run --no-sync to inspect the saved workspace before copying host changes."
+            )
+    elif action == "preview":
+        mid = running(scope, args)
+        return [
+            "machine",
+            "tunnel",
+            mid,
+            str(args.port),
+            "--listen",
+            f"127.0.0.1:{args.local}",
+        ]
+    else:
+        if action == "sync" and not scope.is_git:
+            raise Error("Sync requires a Git worktree.")
+        mid = running(scope, args, create=True)
+        if scope.is_git and not args.no_sync:
+            sync(scope, mid)
+        else:
+            subprocess.run(
+                [CLI, "machine", "exec", mid, "--", "mkdir", "-p", WORK],
+                check=True,
+                timeout=30,
+            )
+        if action == "create":
+            describe(scope)
+        elif action in ("run", "shell"):
+            cmd = ["machine", "exec", mid, "--cwd", WORK]
+            if args.input:
+                cmd += ["--no-terminal", "--input"]
+            return [*cmd, "--", *args.command]
+
+
+def port(value):
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if not 1 <= number <= 65535:
+        raise argparse.ArgumentTypeError("expected a TCP port from 1 to 65535")
+    return number
+
+
+def parse():
+    parser = argparse.ArgumentParser(
+        prog="t3-vm",
+        description=__doc__,
+        epilog="Example: t3-vm -C ./repo --task search run -- python -m unittest",
+    )
+    select = parser.add_mutually_exclusive_group()
+    select.add_argument(
+        "-C", dest="directory", metavar="DIR", help="worktree or subdirectory"
+    )
+    select.add_argument(
+        "--tree", metavar="KEY", help="use a key from list after a checkout is removed"
+    )
+    parser.add_argument(
+        "--task", type=slug, help="separate VM in this worktree (default: default)"
+    )
+    commands = parser.add_subparsers(dest="action", required=True)
+    setup = commands.add_parser(
+        "prepare", help="prepare the reusable development disk once"
+    )
+    setup.add_argument(
+        "--packages",
+        type=Path,
+        metavar="TAR",
+        help="use a trusted tar of signed Alpine packages instead of fetching them with Docker",
+    )
+    commands.add_parser("list", help="list managed VMs and snapshots across worktrees")
+    commands.add_parser("status", help="show this VM and its snapshots")
+    for action, description in [
+        ("create", "provision or wake this VM and sync Git sources"),
+        ("run", "sync and execute a command in /workspace"),
+        ("shell", "sync and open an interactive guest shell"),
+        ("sync", "refresh sources from Git, including local changes"),
+    ]:
+        sub = commands.add_parser(action, help=description)
+        if action == "sync":
+            sub.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="list inputs without contacting Virtax",
+            )
+        else:
+            sub.add_argument(
+                "--no-sync",
+                action="store_true",
+                help="keep the guest files as they are",
+            )
+        if action == "create":
+            sub.add_argument(
+                "--image",
+                type=slug,
+                help="local registry name instead of the prepared development disk",
+            )
+            sub.add_argument("--cpus", type=int, help="initial vCPUs (default: 2)")
+            sub.add_argument("--memory", help="initial RAM (default: 2G)")
+        if action == "run":
+            sub.add_argument(
+                "--input",
+                action="store_true",
+                help="forward piped input without a terminal",
+            )
+            sub.add_argument(
+                "command", nargs=argparse.REMAINDER, help="-- PROGRAM [ARG ...]"
+            )
+    sub = commands.add_parser(
+        "preview", help="forward a guest port to loopback until Ctrl-C"
+    )
+    sub.add_argument("port", type=port, help="TCP port inside the VM")
+    sub.add_argument(
+        "--local", type=port, default=0, help="GB10 port (default: choose a free port)"
+    )
+    commands.add_parser("sleep", help="hibernate this VM, keeping RAM and disk")
+    commands.add_parser("wake", help="resume without syncing")
+    for action, description in [
+        ("snapshot", "save this VM's RAM and disk"),
+        ("restore", "clone a snapshot into an unused scope without syncing"),
+        ("forget", "delete one saved snapshot"),
+        ("destroy", "remove this VM and its boot disk, keeping snapshots"),
+    ]:
+        sub = commands.add_parser(action, help=description)
+        if action != "destroy":
+            sub.add_argument("name", type=slug, help="snapshot name")
+        if action == "restore":
+            sub.add_argument(
+                "--as",
+                type=slug,
+                dest="target",
+                metavar="TASK",
+                help="new task to restore into",
+            )
+        if action in ("forget", "destroy"):
+            sub.add_argument(
+                "--yes", action="store_true", required=True, help="confirm removal"
+            )
+    parser.set_defaults(
+        no_sync=False,
+        input=False,
+        command=["/bin/sh"],
+        image=None,
+        cpus=None,
+        memory=None,
+    )
+    args = parser.parse_args()
+    if args.tree is not None and (
+        args.action not in {"status", "sleep", "destroy", "forget"}
+        or not re.fullmatch("[a-f0-9]{20}", args.tree)
+    ):
+        parser.error(
+            "--tree requires a full tree key and status, sleep, destroy or forget"
+        )
+    if args.action == "run":
+        if args.command[:1] == ["--"]:
+            args.command = args.command[1:]
+        if not args.command:
+            parser.error("run requires a command after --")
+    if args.cpus is not None and args.cpus < 1:
+        parser.error("expected a positive number of CPUs")
+    if args.memory is not None and not re.fullmatch("[1-9][0-9]*[MG]", args.memory):
+        parser.error("use a memory size such as 512M or 2G")
+    return args
+
+
+def main():
+    os.umask(0o077)
+    args = parse()
+    if args.action == "prepare":
+        with Scope(None, "template", "build", False).lock():
+            prepare(args.packages)
+        return
+    if args.action == "list":
+        print("ID  NAME  PHASE  TASK  TREE  SNAPSHOT")
+        for kind in ("machine", "point"):
+            for obj in vx(kind, "list", "--label", OWNER)[kind + "s"]:
+                labels = obj["labels"]
+                phase = obj.get("phase") or ("saved" if obj["ready"] else "saving")
+                print(
+                    obj["id"],
+                    obj["name"],
+                    phase,
+                    labels["task"],
+                    labels["tree"],
+                    labels.get("snapshot", "-"),
+                )
+        return
+    if args.tree is not None:
+        scope = Scope(None, args.tree, args.task or "default", False)
+    else:
+        scope = Scope.resolve(args.directory, args.task)
+    if args.action == "sync" and args.dry_run:
+        sync(scope, None)
+        return
+    with scope.lock():
+        cmd = manage(scope, args)
+    # Don't hold the lock while the user runs a server or keeps a shell open.
+    # Exec preserves terminal handling, signals and the guest command's status.
+    if cmd:
+        os.execvp(CLI, [CLI, *cmd])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as exc:
+        if exc.stderr:
+            info(os.fsdecode(exc.stderr).strip())
+        sys.exit(exc.returncode)
+    except subprocess.TimeoutExpired:
+        sys.exit("t3-vm: timed out. Check status before retrying.")
+    except (Error, OSError, ValueError) as exc:
+        sys.exit(f"t3-vm: {exc}")
+    except KeyboardInterrupt:
+        sys.exit(130)
