@@ -5,7 +5,9 @@ export PATH="$PATH:/usr/sbin:/sbin"
 kernel_url=https://cloud-images.ubuntu.com/noble/20261017/unpacked/noble-server-cloudimg-amd64-vmlinuz-generic
 kernel_sha256=41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f
 arch=$(uname -m)
-root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/$arch/alpine-minirootfs-3.24.4-$arch.tar.gz
+repository=$(cd "$(dirname "$0")/../../.." && pwd)
+# shellcheck source=guest/try/platform
+. "$repository/guest/try/platform"
 
 out=${1:?usage: guest DIRECTORY [AUTHORIZED-KEY-FILE]}
 key=${2:-}
@@ -23,19 +25,16 @@ case "$arch" in
     aarch64)
         # The distribution ARM kernel needs an initramfs for virtio. Use
         # the guest kernel with built-in PCI, block, serial and ext4.
-        repository=$(cd "$(dirname "$0")/../../.." && pwd)
         linux=${VIRTAX_GUEST_LINUX:-$repository/target/linux}
         "$repository/guest/linux/build" "$linux" >&2
         cp "$linux/Image" "$out/vmlinuz"
-        root_sha256=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
         ;;
     x86_64)
         fetch "$kernel_url" "$kernel_sha256" "$out/vmlinuz"
-        root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
         ;;
     *) echo "unsupported guest architecture $arch" >&2; exit 1 ;;
 esac
-fetch "$root_url" "$root_sha256" "$out/alpine.tar.gz"
+alpine_root "$out/alpine.tar.gz"
 
 tree=$(mktemp -d)
 trap 'rm -rf "$tree"' EXIT

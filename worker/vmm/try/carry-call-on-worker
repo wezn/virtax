@@ -3,14 +3,20 @@ set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
 host=${1:-worker-0}
-kernel=${2:-/var/tmp/virtax-inside/linux/bzImage}
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
+# shellcheck source=guest/try/platform
+. "$repository/guest/try/platform"
+kernel=${2:-/var/tmp/virtax-inside/linux/$kernel_image}
+if [[ $host == here && -z ${2:-} ]]; then
+    kernel=${VIRTAX_GUEST_LINUX:-$repository/target/linux}/$kernel_image
+fi
 work=/var/tmp/virtax-inside/carry-call
-target=x86_64-unknown-linux-gnu
+target=$(uname -m)-unknown-linux-gnu
+built=${CARGO_TARGET_DIR:-$repository/target}
 
 cd "$repository"
-RUSTFLAGS="-C target-feature=+crt-static" cargo build --package virtax-vmm-try-channel-guest --target $target
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --package virtax-vmm-try-channel-guest --target "$target"
 cargo build --package virtax-vmm
 test=$(cargo test --package virtax-vmm --test carry_call --no-run --message-format=json |
     grep -o '"executable":"[^"]*/carry_call-[^"]*"' | cut -d'"' -f4)
@@ -19,11 +25,17 @@ tree=$(mktemp -d)
 image=$(mktemp -d)
 trap 'rm -rf "$tree" "$image"' EXIT
 mkdir "$tree/dev"
-cp target/$target/debug/virtax-vmm-try-channel-guest "$tree/init"
+cp "$built/$target/debug/virtax-vmm-try-channel-guest" "$tree/init"
 mkfs.ext4 -q -F -L virtax-channel -d "$tree" "$image/root.ext4" 64M
 
+if [[ $host == here ]]; then
+    "$repository/guest/try/kvm" VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_ROOT="$image/root.ext4" \
+        VIRTAX_TRY_VMM="$built/debug/virtax-vmm" "$test" --ignored --nocapture
+    exit
+fi
+
 ssh "$host" "test -f '$kernel' && mkdir -p $work"
-scp -q target/debug/virtax-vmm "$host:$work/virtax-inside-vsock-vmm"
+scp -q "$built/debug/virtax-vmm" "$host:$work/virtax-inside-vsock-vmm"
 scp -q "$test" "$host:$work/virtax-inside-carry-call"
 scp -q "$image/root.ext4" "$host:$work/root.ext4"
 ssh "$host" sudo bash -s <<REMOTE

@@ -6,33 +6,30 @@ tree=${1:?usage: in-vm DIRECTORY-FROM-HEADERS}
 tree=$(cd "$tree" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
-root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz
-root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+# shellcheck source=guest/try/platform
+. "$repository/guest/try/platform"
+arch=$("$repository/worker/kernel/try/guest-arch" "$tree")
+[[ $arch == "$(uname -m)" ]] || { echo "expected native kernel headers" >&2; exit 1; }
+case $arch in
+    aarch64) qemu=(qemu-system-aarch64 -machine "virt,gic-version=3"); console=ttyAMA0 ;;
+    x86_64) qemu=(qemu-system-x86_64); console=ttyS0 ;;
+esac
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 
 mkdir -p "$cache"
-if ! echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --status 2>/dev/null; then
-    curl -fsSL --retry 3 -o "$cache/alpine.tar.gz" "$root_url"
-    echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --quiet
-fi
+alpine_root "$cache/alpine.tar.gz"
 
 cd "$repository"
 export VIRTAX_KERNEL_HEADERS=$tree/linux
-built() {
-    cargo test --package virtax-storage "$@" --no-run --message-format=json |
-        grep -o '"executable":"[^"]*"' | cut -d'"' -f4 | grep -v '"' | tail -n 1
-}
-library=$(built --lib)
-server=$(built --test server)
+built=$(cargo test --locked --package virtax-storage --lib --test server --no-run --message-format=json)
+library=$(grep -o '"executable":"[^"]*/virtax_storage-[^"]*"' <<<"$built" | cut -d'"' -f4)
+server=$(grep -o '"executable":"[^"]*/server-[^"]*"' <<<"$built" | cut -d'"' -f4)
 release=$(cat "$tree/linux/include/config/kernel.release")
-module=""
-for candidate in $(ls -t target/debug/build/virtax-host-module/*/out/module/virtax_host.ko); do
-    if [ "$(modinfo -F vermagic "$candidate" | cut -d' ' -f1)" = "$release" ]; then
-        module=$candidate
-        break
-    fi
-done
-test -n "$module" || { echo "no module was built for $release" >&2; exit 1; }
+# Select the module Cargo just built, even with an alternate target directory
+# or when a previous build left a module with the same kernel release.
+module=$(sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' <<<"$built" | tail -n 1)/module/virtax_host.ko
+[[ -f $module && $(modinfo -F vermagic "$module" | cut -d' ' -f1) == "$release" ]] ||
+    { echo "no module was built for $release" >&2; exit 1; }
 
 initramfs=$(mktemp -d)
 trap 'rm -rf "$initramfs"' EXIT
@@ -68,11 +65,12 @@ INIT
 chmod 755 "$initramfs/init"
 (cd "$initramfs" && find . | cpio --quiet -o -H newc | gzip -1) >"$cache/server-initramfs.gz"
 
-as_root=""
-[ -w /dev/kvm ] || as_root=sudo
-$as_root qemu-system-x86_64 -enable-kvm -cpu host -smp "${VIRTAX_TRY_CPUS:-4}" -m "${VIRTAX_TRY_MEMORY:-3072}" -nographic -no-reboot \
+as_root=()
+[ -w /dev/kvm ] || as_root=(sudo)
+"${as_root[@]}" "${qemu[@]}" -enable-kvm -cpu host -nic none -smp "${VIRTAX_TRY_CPUS:-4}" -m "${VIRTAX_TRY_MEMORY:-3072}" -nographic -no-reboot \
     -kernel "$tree/vmlinuz" -initrd "$cache/server-initramfs.gz" \
-    -append "console=ttyS0 rdinit=/init panic=-1 quiet" | tee "$cache/server-vm.log"
+    -append "console=$console rdinit=/init panic=-1 quiet" | tee "$cache/server-vm.log"
+grep -q "virtax-try: loaded" "$cache/server-vm.log"
 grep -q "virtax-try: the vhost test passed" "$cache/server-vm.log"
 grep -q "virtax-try: the memory test passed" "$cache/server-vm.log"
 grep -q "virtax-try: unloaded" "$cache/server-vm.log"

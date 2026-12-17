@@ -4,19 +4,30 @@ set -euo pipefail
 host=${1:-worker-1}
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../.." && pwd)
-kernel=${2:-$repository/target/linux/bzImage}
+# shellcheck source=guest/try/platform
+. "$repository/guest/try/platform"
+kernel=${2:-${VIRTAX_GUEST_LINUX:-$repository/target/linux}/$kernel_image}
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 work=${VIRTAX_TRY_WORK:-/var/tmp/virtax/linux}
 
-[ -n "${2:-}" ] || "$repository/guest/linux/build"
+[ -n "${2:-}" ] || "$repository/guest/linux/build" "$(dirname "$kernel")"
 "$repository/worker/vmm/try/guest" "$cache" >/dev/null
 cd "$repository"
 cargo build --release --package virtax-vmm
 test=$(cargo test --release --package virtax-vmm --test boot --no-run --message-format=json |
     grep -o '"executable":"[^"]*/boot-[^"]*"' | cut -d'"' -f4)
 
+if [[ $host == here ]]; then
+    "$here/kvm" VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_ROOT="$cache/root.ext4" \
+        VIRTAX_TRY_VMM="${CARGO_TARGET_DIR:-$repository/target}/release/virtax-vmm" \
+        VIRTAX_TRY_CPUS="${VIRTAX_TRY_CPUS:-2}" VIRTAX_TRY_RESTARTS="${VIRTAX_TRY_RESTARTS:-1}" \
+        VIRTAX_TRY_COMMAND="uname -r; ls /sys/bus/virtio/drivers; dmesg | grep -iE 'virtio|vsock|pmem|erofs'" \
+        "$test" --ignored --nocapture
+    exit
+fi
+
 ssh "$host" "if [ -e $work ]; then echo '$work is in use' >&2; exit 1; fi; mkdir -p $work"
-scp -q target/release/virtax-vmm "$test" "$kernel" "$cache/root.ext4" "$host:$work/"
+scp -q "${CARGO_TARGET_DIR:-$repository/target}/release/virtax-vmm" "$test" "$kernel" "$cache/root.ext4" "$host:$work/"
 ssh "$host" sudo bash -s -- "$(basename "$test")" "$(basename "$kernel")" <<REMOTE
 set -euo pipefail
 trap 'rm -rf $work' EXIT

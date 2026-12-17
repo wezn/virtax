@@ -1068,8 +1068,19 @@ fn wanted(name: &str) -> String {
 
 async fn boot(server: &Server, volume: &str, stage: &str) -> String {
     let socket = virtax_storage::vhost_socket(&server.blocks(), &volume.into());
+    let console = if cfg!(target_arch = "aarch64") {
+        "ttyAMA0"
+    } else {
+        "ttyS0"
+    };
     let qemu = [
-        "qemu-system-x86_64".to_owned(),
+        format!("qemu-system-{}", std::env::consts::ARCH),
+        #[cfg(target_arch = "aarch64")]
+        "-machine".to_owned(),
+        #[cfg(target_arch = "aarch64")]
+        "virt,gic-version=3".to_owned(),
+        "-nic".to_owned(),
+        "none".to_owned(),
         "-enable-kvm".to_owned(),
         "-cpu".to_owned(),
         "host".to_owned(),
@@ -1088,7 +1099,7 @@ async fn boot(server: &Server, volume: &str, stage: &str) -> String {
         "-initrd".to_owned(),
         wanted("VIRTAX_TRY_INITRAMFS"),
         "-append".to_owned(),
-        format!("console=ttyS0 panic=-1 rdinit=/init virtax_stage={stage}"),
+        format!("console={console} panic=-1 rdinit=/init virtax_stage={stage}"),
         "-chardev".to_owned(),
         format!("socket,id=block,path={}", socket.display()),
         "-device".to_owned(),
@@ -1123,7 +1134,7 @@ async fn boot(server: &Server, volume: &str, stage: &str) -> String {
 }
 
 #[tokio::test]
-#[ignore = "boots a guest under QEMU: needs KVM, qemu-system-x86_64 and the files VIRTAX_TRY_KERNEL and VIRTAX_TRY_INITRAMFS name"]
+#[ignore = "boots a guest under QEMU: needs KVM, native QEMU and the files VIRTAX_TRY_KERNEL and VIRTAX_TRY_INITRAMFS name"]
 async fn a_guest_writes_its_block_through_vhost_user_and_reads_it_back_after_booting_again() {
     let server = Server::start().await;
     let worker = server.talk().await;

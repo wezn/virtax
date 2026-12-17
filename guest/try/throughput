@@ -2,9 +2,6 @@
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
-root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz
-root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
-
 if [ $# -ne 2 ]; then
     echo "usage: guest/try/throughput HOST GUEST-KERNEL" >&2
     exit 2
@@ -13,14 +10,13 @@ host=$1
 kernel=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../.." && pwd)
+# shellcheck source=guest/try/platform
+. "$repository/guest/try/platform"
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-inside-throughput}
 work=/var/tmp/virtax-inside/throughput
 
 mkdir -p "$cache"
-if ! echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --status 2>/dev/null; then
-    curl -fsSL --retry 3 -o "$cache/alpine.tar.gz" "$root_url"
-    echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --quiet
-fi
+alpine_root "$cache/alpine.tar.gz"
 tree=$(mktemp -d)
 trap 'rm -rf "$tree"' EXIT
 tar -xzf "$cache/alpine.tar.gz" -C "$tree" 2>/dev/null || true
@@ -36,10 +32,19 @@ built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_direct
 test=$(cargo test --release --package virtax-vmm --test throughput --no-run --message-format=json |
     grep -o '"executable":"[^"]*/throughput-[^"]*"' | cut -d'"' -f4)
 
+if [[ $host == here ]]; then
+    "$here/kvm" VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_VMM="$built/virtax-vmm" \
+        VIRTAX_TRY_BOOT="$cache/boot.ext4" VIRTAX_TRY_ASSETS="$cache/assets" VIRTAX_TRY_LIBRARY="$library" \
+        VIRTAX_TRY_MIB="${VIRTAX_TRY_MIB:-}" VIRTAX_TRY_CHUNK_KIB="${VIRTAX_TRY_CHUNK_KIB:-}" \
+        VIRTAX_TRY_ROUNDS="${VIRTAX_TRY_ROUNDS:-}" VIRTAX_TRY_AT="${VIRTAX_TRY_AT:-}" \
+        "$test" --ignored --nocapture
+    exit
+fi
+
 ssh "$host" "rm -rf $work && mkdir -p $work"
 tar -C "$cache" -czf - assets | ssh "$host" "tar -C $work -xzf -"
 scp -q "$built/virtax-vmm" "$test" "$cache/boot.ext4" "$host:$work/"
-scp -q "$kernel" "$host:$work/bzImage"
+scp -q "$kernel" "$host:$work/$kernel_image"
 ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
 set -euo pipefail
 cleanup() {
@@ -49,7 +54,7 @@ trap cleanup EXIT
 cd $work
 VIRTAX_LOG=\${VIRTAX_LOG:-warn} \
 VIRTAX_TRY_VMM=$work/virtax-vmm \
-VIRTAX_TRY_KERNEL=$work/bzImage \
+VIRTAX_TRY_KERNEL=$work/$kernel_image \
 VIRTAX_TRY_BOOT=$work/boot.ext4 \
 VIRTAX_TRY_ASSETS=$work/assets \
 VIRTAX_TRY_LIBRARY=$library \

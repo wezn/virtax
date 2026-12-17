@@ -10,20 +10,16 @@
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
-root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz
-root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
-
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../.." && pwd)
-kernel=${1:-$repository/target/linux/bzImage}
+# shellcheck source=guest/try/platform
+. "$repository/guest/try/platform"
+kernel=${1:-${VIRTAX_GUEST_LINUX:-$repository/target/linux}/$kernel_image}
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-forwards}
 test -f "$kernel" || { echo "no guest kernel at $kernel: run guest/linux/build" >&2; exit 1; }
 
-mkdir -p "$cache/work"
-if ! echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --status 2>/dev/null; then
-    curl -fsSL --retry 3 -o "$cache/alpine.tar.gz" "$root_url"
-    echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --quiet
-fi
+mkdir -p "$cache"
+alpine_root "$cache/alpine.tar.gz"
 tree=$(mktemp -d)
 trap 'rm -rf "$tree"' EXIT
 tar -xzf "$cache/alpine.tar.gz" -C "$tree" 2>/dev/null || true
@@ -66,7 +62,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 PEER
-zig cc -target x86_64-linux-musl -static -O2 -o "$tree/peer" "$tree/peer.c"
+zig cc -target "$(uname -m)-linux-musl" -static -O2 -o "$tree/peer" "$tree/peer.c"
 rm "$tree/peer.c"
 rm -f "$cache/boot.ext4"
 mkfs.ext4 -q -F -L virtax-boot -d "$tree" "$cache/boot.ext4" 256M
@@ -90,14 +86,13 @@ test=$(cargo test --release --package virtax-vmm --test forwards --no-run --mess
 test -n "$test"
 
 asked() {
-    sudo -n env \
+    "$here/kvm" \
         VIRTAX_LOG="${VIRTAX_LOG:-info}" \
         VIRTAX_TRY_VMM="$built/virtax-vmm" \
         VIRTAX_TRY_KERNEL="$kernel" \
         VIRTAX_TRY_BOOT="$cache/boot.ext4" \
         VIRTAX_TRY_ASSETS="$1" \
         VIRTAX_TRY_LIBRARY="$2" \
-        VIRTAX_TRY_WORK="$cache/work" \
         VIRTAX_TRY_OLDER="${3:-}" \
         "$test" --ignored --nocapture
 }

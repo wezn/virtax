@@ -9,22 +9,18 @@ asleep=${VIRTAX_TRY_ASLEEP:-20}
 tree=$(cd "$tree" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
+# shellcheck source=guest/try/platform
+. "$repository/guest/try/platform"
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 work=/var/tmp/virtax-inside/comeback
 
 "$here/guest" "$cache" >/dev/null
 cd "$repository"
-VIRTAX_KERNEL_HEADERS=$tree cargo build --package virtax-guest-module
-target=$(cargo metadata --format-version 1 --no-deps | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)
+built=$(VIRTAX_KERNEL_HEADERS="$tree" cargo build --package virtax-guest-module --message-format=json)
+module=$(sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*guest\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' <<<"$built" | tail -n 1)/module/virtax_guest.ko
 release=$(cat "$tree/include/config/kernel.release")
-module=""
-for built in $(ls -t "$target"/debug/build/virtax-guest-module-*/out/module/virtax_guest.ko "$target"/debug/build/virtax-guest-module/*/out/module/virtax_guest.ko 2>/dev/null); do
-    if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
-        module=$built
-        break
-    fi
-done
-test -n "$module" || { echo "no guest module was built for $release" >&2; exit 1; }
+[[ -f $module && $(modinfo -F vermagic "$module" | cut -d' ' -f1) == "$release" ]] ||
+    { echo "no guest module was built for $release" >&2; exit 1; }
 comeback=$(cargo test --release --package virtax-vmm --test comeback --no-run --message-format=json |
     grep -o '"executable":"[^"]*/comeback-[^"]*"' | cut -d'"' -f4)
 
@@ -55,14 +51,14 @@ if [ "$host" = here ]; then
     here_work=$(mktemp -d)
     trap 'rm -rf "$root" "$here_work"' EXIT
     cp "$comeback" "$here_work/"
-    cp "$tree/arch/x86/boot/bzImage" "$here_work/bzImage"
+    cp "$tree/arch/$kernel_arch/boot/$kernel_image" "$here_work/$kernel_image"
     mv "$root.ext4" "$here_work/root.ext4"
     cd "$here_work"
     tests=$(basename "$comeback")
     for test in $(./"$tests" --ignored --list --format terse "$@" | sed -n 's/: test$//p'); do
         sudo TMPDIR="$here_work" \
             VIRTAX_LOG="${VIRTAX_LOG:-info}" \
-            VIRTAX_TRY_KERNEL="$here_work/bzImage" \
+            VIRTAX_TRY_KERNEL="$here_work/$kernel_image" \
             VIRTAX_TRY_ROOT="$here_work/root.ext4" \
             VIRTAX_TRY_ASLEEP="$asleep" \
             ./"$tests" --ignored --nocapture --exact "$test"
@@ -71,7 +67,7 @@ if [ "$host" = here ]; then
 fi
 
 ssh "$host" "test ! -e $work && mkdir -p $work"
-scp -q "$comeback" "$tree/arch/x86/boot/bzImage" "$host:$work/"
+scp -q "$comeback" "$tree/arch/$kernel_arch/boot/$kernel_image" "$host:$work/"
 scp -q "$root.ext4" "$host:$work/root.ext4"
 rm -f "$root.ext4"
 ssh "$host" sudo bash -s -- "$(basename "$comeback")" <<REMOTE
@@ -80,7 +76,7 @@ trap 'rm -rf $work' EXIT
 cd $work
 TMPDIR=$work \
 VIRTAX_LOG=${VIRTAX_LOG:-info} \
-VIRTAX_TRY_KERNEL=$work/bzImage \
+VIRTAX_TRY_KERNEL=$work/$kernel_image \
 VIRTAX_TRY_ROOT=$work/root.ext4 \
 VIRTAX_TRY_ASLEEP=$asleep \
     ./"\$1" --ignored --nocapture

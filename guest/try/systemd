@@ -3,25 +3,55 @@ set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
 host=${1:-worker-0}
-kernel=${2:-$HOME/wt/guestlinux/bzImage}
 image=${VIRTAX_TRY_IMAGE:-docker.io/jrei/systemd-ubuntu:24.04}
 stop_signal=${VIRTAX_TRY_STOP_SIGNAL-SIGRTMIN+3}
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../.." && pwd)
+# shellcheck source=guest/try/platform
+. "$repository/guest/try/platform"
+kernel=${2:-$HOME/wt/guestlinux/$kernel_image}
+if [[ $host == here && -z ${2:-} ]]; then
+    kernel=${VIRTAX_GUEST_LINUX:-$repository/target/linux}/$kernel_image
+fi
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-inside-systemd}
 work=/var/tmp/virtax-inside/systemd
 
 test -f "$kernel" || { echo "no guest kernel at $kernel" >&2; exit 1; }
 mkdir -p "$cache"
-docker pull -q "$image" >/dev/null
-command=$(docker inspect "$image" --format '{{range .Config.Entrypoint}}{{.}} {{end}}{{range .Config.Cmd}}{{.}} {{end}}')
-said=$(docker inspect "$image" --format '{{.Config.StopSignal}}')
-echo "virtax-try: $image runs '$command', names the stop signal '${said:-}', the run names '${stop_signal:-}'"
-stop_signal=${stop_signal:-$said}
 tree=$(mktemp -d)
-container=$(docker create "$image")
-trap 'docker rm "$container" >/dev/null; sudo rm -rf "$tree"' EXIT
-docker export "$container" | sudo tar -C "$tree" -xf -
+container=
+cleanup() {
+    if [[ -n $container ]]; then docker rm "$container" >/dev/null; fi
+    sudo rm -rf "$tree"
+}
+trap cleanup EXIT
+if [[ $(uname -m) == aarch64 && -z ${VIRTAX_TRY_IMAGE:-} ]]; then
+    # The default Docker image has no ARM64 manifest. Use the signed
+    # Ubuntu Noble root filesystem with its own system manager instead.
+    rootfs=noble-server-cloudimg-arm64-root.tar.xz
+    sha=b68ef0444ca56ce4f00ae7e8ccfb0c553ffbc92e4a1b14ed7dd8aa18c6d68652
+    if ! echo "$sha  $cache/$rootfs" | sha256sum --check --status 2>/dev/null; then
+        curl -fsSL --retry 3 -o "$cache/$rootfs" "https://cloud-images.ubuntu.com/noble/20261017/$rootfs"
+        echo "$sha  $cache/$rootfs" | sha256sum --check --quiet
+    fi
+    sudo tar -C "$tree" -xJf "$cache/$rootfs"
+    # Init supplies the disk mounts. There is no cloud metadata server.
+    sudo truncate -s 0 "$tree/etc/fstab"
+    sudo touch "$tree/etc/cloud/cloud-init.disabled"
+    # This test has no NIC or snap store. The stock cloud image otherwise
+    # waits for network-online and snap seeding past the boot deadline.
+    sudo systemctl --root="$tree" mask systemd-networkd-wait-online.service \
+        snapd.seeded.service snapd.service snapd.socket
+    command=/sbin/init
+else
+    docker pull -q "$image" >/dev/null
+    command=$(docker inspect "$image" --format '{{range .Config.Entrypoint}}{{.}} {{end}}{{range .Config.Cmd}}{{.}} {{end}}')
+    said=$(docker inspect "$image" --format '{{.Config.StopSignal}}')
+    echo "virtax-try: $image runs '$command', names the stop signal '${said:-}', the run names '${stop_signal:-}'"
+    stop_signal=${stop_signal:-$said}
+    container=$(docker create "$image")
+    docker export "$container" | sudo tar -C "$tree" -xf -
+fi
 sudo rm -f "$cache/boot.ext4"
 sudo mkfs.ext4 -q -F -L virtax-boot -d "$tree" "$cache/boot.ext4" 2G
 sudo chown "$(id -u):$(id -g)" "$cache/boot.ext4"
@@ -35,17 +65,25 @@ built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_direct
 test=$(cargo test --release --package virtax-init --test systemd --no-run --message-format=json |
     grep -o '"executable":"[^"]*/systemd-[^"]*"' | cut -d'"' -f4)
 
+if [[ $host == here ]]; then
+    "$here/kvm" VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_VMM="$built/virtax-vmm" \
+        VIRTAX_TRY_BOOT="$cache/boot.ext4" VIRTAX_TRY_ASSETS="$cache/assets" VIRTAX_TRY_LIBRARY="$library" \
+        VIRTAX_TRY_COMMAND="$command" VIRTAX_TRY_STOP_SIGNAL="$stop_signal" \
+        "$test" --ignored --nocapture
+    exit
+fi
+
 ssh "$host" "if [ -e $work ]; then echo '$work is in use' >&2; exit 1; fi; mkdir -p $work"
 tar -C "$cache" -czf - assets | ssh "$host" "tar -C $work -xzf -"
 scp -q "$built/virtax-vmm" "$test" "$cache/boot.ext4" "$host:$work/"
-scp -q "$kernel" "$host:$work/bzImage"
+scp -q "$kernel" "$host:$work/$kernel_image"
 ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
 set -euo pipefail
 trap 'rm -rf $work' EXIT
 cd $work
 VIRTAX_LOG=\${VIRTAX_LOG:-info} \
 VIRTAX_TRY_VMM=$work/virtax-vmm \
-VIRTAX_TRY_KERNEL=$work/bzImage \
+VIRTAX_TRY_KERNEL=$work/$kernel_image \
 VIRTAX_TRY_BOOT=$work/boot.ext4 \
 VIRTAX_TRY_ASSETS=$work/assets \
 VIRTAX_TRY_LIBRARY=$library \

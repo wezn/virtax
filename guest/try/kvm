@@ -1,0 +1,13 @@
+#!/bin/bash
+# Run a trusted KVM test binary locally. Short paths fit the VMM's Unix
+# sockets. Keep test interfaces, sockets and subprocesses in this run.
+set -euo pipefail
+exec sudo -n unshare --net --mount --ipc --uts --pid --fork --mount-proc --kill-child \
+    --propagation private env VIRTAX_LOG="${VIRTAX_LOG:-info}" bash -ec '
+        mount -t tmpfs -o mode=700 tmpfs /run
+        mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys
+        ip link set lo up
+        mkdir /run/virtax
+        export TMPDIR=/run VIRTAX_TRY_WORK=/run/virtax
+        exec env "$@"
+    ' _ "$@"

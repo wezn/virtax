@@ -77,7 +77,9 @@ chmod 755 "$tree/init"
 cd "$repository"
 test=$(cargo test --package virtax-storage --test server --no-run --message-format=json |
     grep -o '"executable":"[^"]*/server-[^"]*"' | cut -d'"' -f4)
-sudo env VIRTAX_LOG="${VIRTAX_LOG:-info}" PATH="$PATH" \
+as_root=()
+[ -w /dev/kvm ] || as_root=(sudo)
+"${as_root[@]}" env VIRTAX_LOG="${VIRTAX_LOG:-info}" PATH="$PATH" \
     VIRTAX_TRY_KERNEL="$cache/vmlinuz" VIRTAX_TRY_INITRAMFS="$work/initramfs.gz" \
     "$test" --ignored --exact --nocapture \
     a_guest_writes_its_block_through_vhost_user_and_reads_it_back_after_booting_again

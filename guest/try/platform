@@ -1,0 +1,34 @@
+# shellcheck shell=bash
+# Native guest images for KVM tests and the private evaluation cluster.
+# shellcheck disable=SC2034
+case $(uname -m) in
+    aarch64)
+        kernel_image=Image
+        kernel_arch=arm64
+        root_sha256=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
+        ;;
+    x86_64)
+        kernel_image=bzImage
+        kernel_arch=x86
+        root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+        ;;
+    *) echo "unsupported guest architecture $(uname -m)" >&2; exit 1 ;;
+esac
+
+# Put a verified minirootfs at the requested path. Concurrent builds must
+# never unpack a partially downloaded file.
+alpine_root() {
+    local path=$1 arch tmp
+    arch=$(uname -m)
+    if echo "$root_sha256  $path" | sha256sum --check --status 2>/dev/null; then
+        return
+    fi
+    tmp=$(mktemp "$path.XXXXXXXX")
+    if curl -fsSL --retry 3 -o "$tmp" "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/$arch/alpine-minirootfs-3.24.4-$arch.tar.gz" &&
+        echo "$root_sha256  $tmp" | sha256sum --check --quiet; then
+        mv -f "$tmp" "$path"
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+}

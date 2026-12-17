@@ -2,13 +2,26 @@
 set -euo pipefail
 
 host=${1:-worker-1}
-kernel=${2:-/var/tmp/virtax-inside/linux/bzImage}
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
+# shellcheck source=guest/try/platform
+. "$repository/guest/try/platform"
+kernel=${2:-/var/tmp/virtax-inside/linux/$kernel_image}
+if [[ $host == here && -z ${2:-} ]]; then
+    kernel=${VIRTAX_GUEST_LINUX:-$repository/target/linux}/$kernel_image
+fi
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 work=/var/tmp/virtax-inside/assets
-busybox_url=http://archive.ubuntu.com/ubuntu/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_amd64.deb
-busybox_sha256=944b2728f53ceb3916cec2c962873c9951e612408099601751db2a0a5d81e0ed
+case $(uname -m) in
+    aarch64)
+        busybox_url=https://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_arm64.deb
+        busybox_sha256=d96535e0402c011e0ee43449799df2f4504d44b842e4f2b3a6cbc845508eaafc
+        ;;
+    x86_64)
+        busybox_url=https://archive.ubuntu.com/ubuntu/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_amd64.deb
+        busybox_sha256=944b2728f53ceb3916cec2c962873c9951e612408099601751db2a0a5d81e0ed
+        ;;
+esac
 
 "$here/guest" "$cache" >/dev/null
 if ! echo "$busybox_sha256  $cache/busybox-static.deb" | sha256sum --check --status 2>/dev/null; then
@@ -20,6 +33,12 @@ dpkg-deb -x "$cache/busybox-static.deb" "$cache/busybox-static"
 cd "$repository"
 test=$(cargo test --release --package virtax-vmm --test assets --no-run --message-format=json |
     grep -o '"executable":"[^"]*/assets-[^"]*"' | cut -d'"' -f4)
+
+if [[ $host == here ]]; then
+    "$repository/guest/try/kvm" VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_ROOT="$cache/root.ext4" \
+        VIRTAX_TRY_BUSYBOX="$cache/busybox-static/usr/bin/busybox" "$test" --ignored --nocapture --test-threads 1
+    exit
+fi
 
 ssh "$host" "test -f '$kernel' && rm -rf $work && mkdir -p $work"
 scp -q "$test" "$host:$work/virtax-inside-assets"
