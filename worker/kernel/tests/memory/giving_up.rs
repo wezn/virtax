@@ -196,18 +196,20 @@ fn beside_a_give_up(
     if let Some(file) = away {
         // A layer being handed in is never put away: keep stays above it
         // while it is made, and comes down once it is whole.
-        keep(&control, file, bytes / 4 + 64 * MIB);
+        let limit = bytes / 4 + 64 * MIB;
+        keep(&control, file, limit);
         let deadline = Instant::now() + Duration::from_secs(60);
-        while control
-            .held()
-            .expect("the test machine can do this")
-            .put_away
-            .0
-            < bytes / 2
-        {
+        loop {
+            // Half the layer can be on disk while more than the keep is
+            // still in memory. Wait for room for the other worker's page
+            // so warm-up does not depend on the initial write-back rate.
+            let held = control.held().expect("the test machine can do this");
+            if held.put_away.0 >= bytes / 2 && held.in_memory.0 + PAGE <= limit {
+                break;
+            }
             assert!(
                 Instant::now() < deadline,
-                "{large:?} put away within a minute"
+                "{large:?} put away with room for a write within a minute"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -219,12 +221,15 @@ fn beside_a_give_up(
         .iter()
         .map(|(what, _)| ((*what).to_owned(), Duration::ZERO, 0))
         .collect();
-    let (go, gone) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
+        // A failure during warm-up must drop the sender before the scope joins.
+        let (go, gone) = mpsc::channel::<()>();
         let (control, forgot, took, slowing) = (&control, &forgot, &mut took, &slowing);
-        scope.spawn(move || {
+        let worker = scope.spawn(move || {
             slowing.slow(tid());
-            gone.recv().expect("the test goes on");
+            if gone.recv().is_err() {
+                return;
+            }
             let started = Instant::now();
             given_up(control);
             *took = started.elapsed();
@@ -238,7 +243,7 @@ fn beside_a_give_up(
         std::thread::sleep(Duration::from_millis(100));
         go.send(()).expect("the give-up waits");
         std::thread::sleep(Duration::from_millis(2));
-        while !forgot.load(Ordering::Acquire) {
+        while !forgot.load(Ordering::Acquire) && !worker.is_finished() {
             for ((_, operation), (_, most, count)) in beside.iter_mut().zip(slowest.iter_mut()) {
                 let started = Instant::now();
                 operation();
@@ -346,12 +351,10 @@ fn holds_up_no_other_machines_work(away: bool) {
     let mut into = vec![0u8; (PAGES * PAGE) as usize];
     let page = base_page(7);
     let mut read_and_write = || {
-        assert!(
-            control
-                .write(&writable.name, Bytes(3 * PAGE), &page)
-                .expect("the test machine can do this")
-                .is_ok()
-        );
+        control
+            .write(&writable.name, Bytes(3 * PAGE), &page)
+            .expect("the test machine can do this")
+            .expect("the other region is writable");
         assert!(
             control
                 .read(

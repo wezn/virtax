@@ -13,7 +13,9 @@ use virtax_host_module::{Control, MemoryLayerName, PAGE, Pages, Region, Storage,
 use virtax_machine::Bytes;
 
 use crate::abi;
-use crate::away::{File, fail_writebacks, pattern, put_away, reads_as, stop_putting_away};
+use crate::away::{
+    File, HeldWriteback, fail_writebacks, pattern, put_away, reads_as, stop_putting_away,
+};
 use crate::common::{Slowing, free_memory, layer, own, tid};
 
 const MIB: u64 = 1 << 20;
@@ -383,13 +385,21 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
     });
     let walker = AtomicI32::new(0);
     let reached = std::thread::scope(|scope| {
+        // Hold a specific batch through the cgroup move and the removal of
+        // the layer. On slow hosts the move alone can outlast all the
+        // remaining write-backs. A slot given back by the walk proves the
+        // store is already emptying when we fail the held batch.
+        let batch = HeldWriteback::held();
+        let before = control
+            .held()
+            .expect("the test machine can do this")
+            .put_away;
         let began = Instant::now();
         let walking = match last {
             Last::SavesClose => {
                 let (emptied, outgoing, slowing) = (&emptied, outgoing, &slowing);
                 scope.spawn(move || {
                     slowing.slow(tid());
-                    fail_writebacks(4);
                     assert!(
                         control
                             .forget(emptied)
@@ -403,7 +413,6 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
                 let (emptied, slowing) = (&emptied, &slowing);
                 scope.spawn(move || {
                     slowing.slow(tid());
-                    fail_writebacks(4);
                     assert!(
                         control
                             .forget(emptied)
@@ -416,7 +425,6 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
                 let (region, slowing) = (removed.as_ref().expect("made for a removal"), &slowing);
                 scope.spawn(move || {
                     slowing.slow(tid());
-                    fail_writebacks(4);
                     assert!(
                         control
                             .remove(&region.name)
@@ -436,7 +444,6 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
                 // Moving a thread into a cgroup waits for a grace period:
                 // done first, so that the forget and the walk come at once.
                 slowing.slow(walker.load(Ordering::Acquire));
-                fail_writebacks(4);
                 assert!(
                     control
                         .forget(emptied)
@@ -447,6 +454,15 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
                 walking
             }
         };
+        waited("the walk to give back its first slots", || {
+            control
+                .held()
+                .expect("the test machine can do this")
+                .put_away
+                < before
+        });
+        fail_writebacks(4);
+        drop(batch);
         std::thread::sleep(Duration::from_millis(300));
         fail_writebacks(0);
         let said: Vec<(u64, u64)> = failures_said().into_iter().skip(said_before).collect();
