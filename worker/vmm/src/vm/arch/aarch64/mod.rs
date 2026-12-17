@@ -58,6 +58,25 @@ pub struct Stretch {
     pub size: u64,
     pub offset: u64,
 }
+/// Kvm::create_vm selects the host's IPA width, or the 40-bit KVM
+/// default when the capability is absent. Reserve the entire hotplug
+/// window and any DAX mapping before sizing memory or creating vCPUs.
+pub fn check_memory(bits: i32, size: u64, more: u64, assets: u64) -> anyhow::Result<()> {
+    let bits = if bits == 0 { 40 } else { bits };
+    ensure!((32..64).contains(&bits), "invalid ARM IPA width {bits}");
+    let limit = 1u64 << bits;
+    ensure!(
+        size >= KERNEL - RAM && size <= limit - RAM,
+        "ARM guest RAM does not fit the {bits}-bit address space"
+    );
+    let available = limit - growth(size);
+    ensure!(
+        more <= available && assets <= available - more,
+        "ARM memory growth and assets do not fit the {bits}-bit address space"
+    );
+    Ok(())
+}
+
 pub fn ram(size: u64) -> Vec<Stretch> {
     vec![Stretch {
         at: RAM,
@@ -242,4 +261,31 @@ impl crate::vm::bus::Device for Pl031 {
         crate::vm::bus::write_le(data, value);
     }
     fn write(&mut self, _: u64, _: &[u8]) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_follows_the_kvm_address_space() {
+        assert!(check_memory(0, 256 << 30, 0, 0).is_ok());
+        assert!(check_memory(40, (1 << 40) - RAM, 0, 0).is_ok());
+        assert!(check_memory(40, (1 << 40) - RAM + 4096, 0, 0).is_err());
+        assert!(check_memory(48, 1 << 40, 1 << 40, 1 << 30).is_ok());
+        assert!(check_memory(0, 0, 0, 0).is_err());
+        assert!(check_memory(48, u64::MAX, 0, 0).is_err());
+        assert!(check_memory(64, 1 << 30, 0, 0).is_err());
+    }
+
+    #[test]
+    fn memory_accounts_for_alignment_hotplug_and_assets() {
+        // In a 32-bit IPA space, 96 MiB at 1 GiB leaves 2 GiB after
+        // aligning the growth area up to the next GiB.
+        let size = 96 << 20;
+        assert!(check_memory(32, size, 1 << 30, 1 << 30).is_ok());
+        assert!(check_memory(32, size, 1 << 30, (1 << 30) + 4096).is_err());
+        assert!(check_memory(32, size, u64::MAX, 4096).is_err());
+        assert!(check_memory(32, size, 4096, u64::MAX).is_err());
+    }
 }

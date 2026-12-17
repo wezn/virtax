@@ -211,10 +211,6 @@ pub fn boot(
         cpus > 0 && cpus <= room.cpus,
         "invalid initial ARM CPU count"
     );
-    ensure!(
-        (128 << 20..=128u64 << 30).contains(&size),
-        "unsupported ARM64 RAM size"
-    );
     let Boot::Kernel {
         kernel,
         command_line,
@@ -267,6 +263,15 @@ pub fn boot(
     // Linux discovers the full PSCI topology at boot. Only start the
     // requested subset until the guest driver receives an insertion event.
     let mut args = String::new();
+    // The ARM defconfig sets aside 32 MiB for contiguous DMA. Virtio uses
+    // scatter/gather, and small guests need these pages during early boot.
+    if size < 256 << 20
+        && !command_line
+            .split_ascii_whitespace()
+            .any(|arg| arg.starts_with("cma="))
+    {
+        args.push_str("cma=0 ");
+    }
     if cpus < room.cpus {
         args.push_str(&format!("maxcpus={cpus} "));
     }

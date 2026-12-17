@@ -21,6 +21,7 @@ if [[ $host == here ]]; then
     "$here/kvm" VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_ROOT="$cache/root.ext4" \
         VIRTAX_TRY_VMM="${CARGO_TARGET_DIR:-$repository/target}/release/virtax-vmm" \
         VIRTAX_TRY_CPUS="${VIRTAX_TRY_CPUS:-2}" VIRTAX_TRY_RESTARTS="${VIRTAX_TRY_RESTARTS:-1}" \
+        VIRTAX_TRY_MEMORY_MIB="${VIRTAX_TRY_MEMORY_MIB:-1024}" \
         VIRTAX_TRY_COMMAND="uname -r; ls /sys/bus/virtio/drivers; dmesg | grep -iE 'virtio|vsock|pmem|erofs'" \
         "$test" --ignored --nocapture
     exit

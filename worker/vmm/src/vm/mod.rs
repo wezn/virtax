@@ -571,6 +571,13 @@ impl Built {
         let present = shape.present.clone();
         let mut steps = Steps::new();
         let kvm = Kvm::new().context("cannot open KVM")?;
+        #[cfg(target_arch = "aarch64")]
+        arch::check_memory(
+            kvm.get_host_ipa_limit(),
+            size,
+            room.memory,
+            assets.as_ref().map_or(0, |mapping| mapping.bytes()),
+        )?;
         #[cfg(target_arch = "x86_64")]
         let host = arch::Host::new(&kvm)?;
         #[cfg(target_arch = "x86_64")]
