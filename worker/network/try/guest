@@ -2,24 +2,9 @@
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
-kernel_url=https://cloud-images.ubuntu.com/noble/20261017/unpacked/noble-server-cloudimg-amd64-vmlinuz-generic
-kernel_sha256=41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f
-root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz
-root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
-
 out=${1:?usage: guest DIRECTORY}
-mkdir -p "$out"
+"$(dirname "$0")/../../vmm/try/guest-images" "$out"
 out=$(cd "$out" && pwd)
-
-fetch() {
-    if ! echo "$2  $3" | sha256sum --check --status 2>/dev/null; then
-        curl -fsSL --retry 3 -o "$3" "$1"
-        echo "$2  $3" | sha256sum --check --quiet
-    fi
-}
-
-fetch "$kernel_url" "$kernel_sha256" "$out/vmlinuz"
-fetch "$root_url" "$root_sha256" "$out/alpine.tar.gz"
 
 tree=$(mktemp -d)
 trap 'rm -rf "$tree"' EXIT
@@ -28,12 +13,12 @@ cat >"$tree/init" <<'INIT'
 #!/bin/sh
 mount -t proc proc /proc
 mount -t sysfs sys /sys
-mount -t devtmpfs dev /dev
+[ -c /dev/ttyS0 ] || mount -t devtmpfs dev /dev
 hostname virtax-net-guest
 ip link set lo up
 ip link set eth0 up
-udhcpc -i eth0 -n -q -t 10 -T 1 -s /settings
-echo "virtax-net-guest: eth0 $(ip -4 -o addr show dev eth0 | awk '{print $4}') mtu $(cat /sys/class/net/eth0/mtu) via $(ip route show default | awk '{print $3}') dns $(awk '/nameserver/ {print $2}' /etc/resolv.conf | tr '\n' ' ')"
+udhcpc -i eth0 -n -q -t 10 -T 1 -O 26 -s /settings
+echo "virtax-net-guest: eth0 $(ip -4 -o addr show dev eth0 | awk '{print $4}') mtu $(cat /sys/class/net/eth0/mtu) via $(ip route show | awk '$1 == "default" {print $3; exit}') dns $(awk '/nameserver/ {print $2}' /etc/resolv.conf | tr '\n' ' ')"
 export COLUMNS=1000
 exec setsid sh -c 'exec sh -i </dev/ttyS0 >/dev/ttyS0 2>&1'
 INIT

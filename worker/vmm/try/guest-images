@@ -1,0 +1,30 @@
+#!/bin/bash
+# Direct-boot tests share a kernel and Alpine userspace for the build host.
+set -euo pipefail
+repository=$(cd "$(dirname "$0")/../../.." && pwd)
+# shellcheck source=guest/try/platform
+. "$repository/guest/try/platform"
+out=${1:?usage: guest-images DIRECTORY}
+mkdir -p "$out"
+
+case "$kernel_arch" in
+    arm64)
+        # The distribution ARM kernel needs an initramfs for virtio. The
+        # Virtax kernel has PCI, network, block, serial and ext4 built in.
+        linux=${VIRTAX_GUEST_LINUX:-$repository/target/linux}
+        "$repository/guest/linux/build" "$linux" >&2
+        cp "$linux/$kernel_image" "$out/vmlinuz"
+        ;;
+    x86)
+        url=https://cloud-images.ubuntu.com/noble/20261017/unpacked/noble-server-cloudimg-amd64-vmlinuz-generic
+        sha256=41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f
+        if ! echo "$sha256  $out/vmlinuz" | sha256sum --check --status 2>/dev/null; then
+            tmp=$(mktemp "$out/vmlinuz.XXXXXXXX")
+            trap 'rm -f "$tmp"' EXIT
+            curl -fsSL --retry 3 -o "$tmp" "$url"
+            echo "$sha256  $tmp" | sha256sum --check --quiet
+            mv -f "$tmp" "$out/vmlinuz"
+        fi
+        ;;
+esac
+alpine_root "$out/alpine.tar.gz"

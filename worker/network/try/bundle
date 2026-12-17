@@ -8,6 +8,7 @@ work=/var/tmp/virtax-net
 
 "$here/guest" "$cache" >/dev/null
 cd "$repository"
+release=${CARGO_TARGET_DIR:-$repository/target}/release
 cargo build --release --package virtax-vmm --package virtax-network-try
 follower=$(cargo test --release --package virtax-vmm --test up --no-run --message-format=json |
     grep -o '"executable":"[^"]*/up-[^"]*"' | cut -d'"' -f4)
@@ -19,6 +20,6 @@ for host in "$@"; do
 done
 for host in "$@"; do
     ssh "$host" "sudo mkdir -p $work && sudo chown \$(id -u) $work"
-    scp -q target/release/virtax-vmm target/release/virtax-network-try "$cache/vmlinuz" "$cache/root.ext4" "$here/machine" "$host:$work/"
+    scp -q "$release/virtax-vmm" "$release/virtax-network-try" "$cache/vmlinuz" "$cache/root.ext4" "$here/machine" "$host:$work/"
     scp -q "$follower" "$host:$work/follower"
 done
