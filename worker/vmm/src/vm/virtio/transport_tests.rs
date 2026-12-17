@@ -1,7 +1,6 @@
 //! A driver's writes to a queue it started, and a device whose queues
 //! cannot be taken up again after a pause or from a saved state.
 
-#[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use vm_memory::GuestAddress;
@@ -58,13 +57,11 @@ fn a_queue_outside_the_machines_memory_or_across_two_regions_does_not_fit() {
 
 /// A backend that takes whatever it is given, counting its activations, or,
 /// while `failing`, cannot start, as when the host cannot serve the device.
-#[cfg(target_arch = "x86_64")]
 struct Taking {
     activated: Arc<AtomicUsize>,
     failing: Arc<AtomicBool>,
 }
 
-#[cfg(target_arch = "x86_64")]
 impl Backend for Taking {
     fn id(&self) -> u16 {
         2
@@ -98,7 +95,6 @@ impl Backend for Taking {
     fn reset(&mut self) {}
 }
 
-#[cfg(target_arch = "x86_64")]
 fn transport(activated: &Arc<AtomicUsize>) -> Transport {
     transport_in(activated, memory())
 }
@@ -113,7 +109,6 @@ fn two_regions() -> GuestMemoryMmap {
     .expect("memory")
 }
 
-#[cfg(target_arch = "x86_64")]
 fn transport_in(activated: &Arc<AtomicUsize>, memory: GuestMemoryMmap) -> Transport {
     transport_of(
         Label {
@@ -126,7 +121,6 @@ fn transport_in(activated: &Arc<AtomicUsize>, memory: GuestMemoryMmap) -> Transp
     )
 }
 
-#[cfg(target_arch = "x86_64")]
 fn transport_of(
     label: Label,
     activated: &Arc<AtomicUsize>,
@@ -135,7 +129,21 @@ fn transport_of(
 ) -> Transport {
     let kvm = kvm_ioctls::Kvm::new().expect("KVM");
     let vm = kvm.create_vm().expect("a VM");
+    #[cfg(target_arch = "x86_64")]
     vm.create_irq_chip().expect("an interrupt chip");
+    #[cfg(target_arch = "aarch64")]
+    let _interrupts = {
+        use crate::vm::arch;
+
+        let cpus = [vm.create_vcpu(0).expect("a vCPU")];
+        arch::initialize(&vm, &cpus).expect("initialize the vCPU before the GIC");
+        let boot = crate::fitting::Boot::Kernel {
+            kernel: std::path::PathBuf::from("/unused/Image").into(),
+            command_line: String::new(),
+            initramfs: None,
+        };
+        arch::Host::new(&vm, 1, &boot, "transport-test", 1).expect("GICv3 and ITS")
+    };
     let routes = Arc::new(Routes::new(Arc::new(vm)).expect("routes"));
     Transport::new(
         label,
@@ -153,7 +161,6 @@ fn transport_of(
 }
 
 /// Sets queue 0 at `desc` and starts the device, as a driver does.
-#[cfg(target_arch = "x86_64")]
 fn started(transport: &mut Transport, desc: u64) {
     transport.write_common(0x14, u64::from(ACKNOWLEDGE | DRIVER));
     transport.write_common(0x14, u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK));
@@ -173,7 +180,6 @@ fn started(transport: &mut Transport, desc: u64) {
 /// A queue address written once the driver is ok is ignored: the device
 /// is paused, saved, taken up again and restored as it was set.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn a_queue_address_written_once_the_driver_is_ok_changes_nothing_a_pause_or_a_restore_takes_up() {
     let activated = Arc::new(AtomicUsize::new(0));
@@ -202,7 +208,6 @@ fn a_queue_address_written_once_the_driver_is_ok_changes_nothing_a_pause_or_a_re
 /// after such a write holds, leave the device needing a reset, not lost: the
 /// machine runs on, and the state can be had back.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn queues_that_cannot_be_taken_up_leave_the_device_needing_a_reset() {
     let activated = Arc::new(AtomicUsize::new(0));
@@ -254,7 +259,6 @@ fn queues_that_cannot_be_taken_up_leave_the_device_needing_a_reset() {
 /// and the fault is not the machine's. Nor is it named once had back from a
 /// state saved so.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn a_device_the_host_cannot_start_is_not_named_as_left_needing_a_reset() {
     let activated = Arc::new(AtomicUsize::new(0));
@@ -286,7 +290,6 @@ fn a_device_the_host_cannot_start_is_not_named_as_left_needing_a_reset() {
 /// comes back needing a reset: the machine comes up, the device keeps the
 /// settings it was saved with, and its driver can set it anew.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn a_restored_device_whose_ring_crosses_two_regions_comes_back_needing_a_reset() {
     let activated = Arc::new(AtomicUsize::new(0));

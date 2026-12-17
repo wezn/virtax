@@ -678,6 +678,27 @@ fn a_host_that_shows_less_than_the_machine_was_shown_refuses_it_naming_what_it_l
     assert_eq!(detail.lacks, ["leaf 0x7.0 Ecx 0x80 (bit 7)"]);
 }
 
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn a_host_with_different_arm_feature_fields_names_the_register_it_cannot_show() {
+    let shown = "aarch64-gicv3-its-v1/1/4/0/0/0/0/0/0/0/0/0/0/0/0"
+        .parse()
+        .expect("the saved features");
+    let host = "aarch64-gicv3-its-v1/1/5/0/0/0/0/0/0/0/0/0/0/0/0"
+        .parse()
+        .expect("the host features");
+    assert!(shows(&shown, &shown).is_ok());
+    // An extra bit in a multi-bit ARM field can change its meaning.
+    let refused = shows(&shown, &host).expect_err("the feature field differs");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    let detail: proto::CannotShow =
+        virtax_program::failure_detail(&refused, "virtax.vmm.CannotShow").expect("a reason");
+    assert_eq!(
+        detail.lacks,
+        ["ARM CPU register 0xc020 requires 0x4, has 0x5"]
+    );
+}
+
 /// A later build may write what a machine is shown in a form this one cannot
 /// read: it is not compared, and the restore decides.
 #[test]
