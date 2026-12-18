@@ -103,7 +103,7 @@ impl Catalog {
             }),
             fittings: Some(vm::Fittings {
                 boot: Some(vm::fittings::Boot::Kernel(vm::KernelBoot {
-                    kernel: self.home.join("guest/Image").display().to_string(),
+                    kernel: self.home.join(super::GUEST_KERNEL).display().to_string(),
                     command_line: "console=ttyS0,115200n8 rdinit=/start panic=-1".into(),
                     initramfs: Some(self.home.join("guest/initramfs.cpio").display().to_string()),
                 })),

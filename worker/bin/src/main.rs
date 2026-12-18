@@ -70,7 +70,7 @@ struct Flags {
 
 #[derive(Subcommand)]
 enum Started {
-    /// Serve a single ARM64 host with file-backed machines and private networks.
+    /// Serve a single Linux host with file-backed machines and private networks.
     Local(local::Flags),
     Storage(StorageFlags),
     /// Speak for this host's endpoint in a fabric, as a process of its own beside the worker

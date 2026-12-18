@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:local": "tsc && vite build --mode standalone",
     "build:arm64": "tsc && vite build --mode arm64",
     "check": "tsc && bun test tests"
   },

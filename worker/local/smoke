@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise installed ARM64 binaries in a temporary, empty catalog."""
+"""Exercise installed native binaries in a temporary, empty catalog."""
 
 import argparse
 import json
@@ -141,7 +141,7 @@ class Worker:
                 page.locator(".xterm-screen").click()
                 page.keyboard.type("uname -m; df /data")
                 page.keyboard.press("Enter")
-                expect(output).to_contain_text("aarch64")
+                expect(output).to_contain_text(os.uname().machine)
                 expect(output).to_contain_text("/dev/vdb")
                 button("Logs").click()
                 expect(page.get_by_text("ready", exact=False)).to_be_visible()
@@ -187,7 +187,7 @@ class Worker:
         self.api("disks/scratch", delete=True, expect=400)
         self.api("networks/first", delete=True, expect=400)
         assert b"ready" in self.vx("machine", "logs", "source")
-        assert self.run("source", "uname -m; nproc") == f"aarch64\n{cpus}"
+        assert self.run("source", "uname -m; nproc") == f"{os.uname().machine}\n{cpus}"
         if console:
             self.console(gpu, internet)
         if internet:

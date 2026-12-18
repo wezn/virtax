@@ -3,11 +3,12 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$(realpath "$0")")/../.."
-[[ $EUID != 0 && $(uname -m) == aarch64 ]] || {
-    echo "Run as an ordinary ARM64 user." >&2
+[[ $EUID != 0 && $(uname -s) == Linux ]] || {
+    echo "Run as an ordinary Linux user." >&2
     exit 1
 }
-tools=$PWD/target/arm64-tools
+arch=$(release/linux-arch)
+tools=$PWD/target/$arch-tools
 mkdir -p target
 stage=$(mktemp -d "$PWD/target/.tools.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -15,8 +16,11 @@ cd "$stage"
 apt-get download golang-1.22-go golang-1.22-src erofs-utils
 for package in *.deb; do dpkg-deb --extract "$package" tools; done
 
-archive=bpf-linker-aarch64-unknown-linux-musl.tar.zst
-digest=248e25f5c6a7242b054bd8f705470abb7a5a79b2b7c07df347c5d7049b783452
+archive=bpf-linker-$(uname -m)-unknown-linux-musl.tar.zst
+case "$arch" in
+    arm64) digest=248e25f5c6a7242b054bd8f705470abb7a5a79b2b7c07df347c5d7049b783452 ;;
+    x86_64) digest=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410 ;;
+esac
 curl --fail --location --silent --show-error --retry 3 --proto '=https' \
     "https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/$archive" -o "$archive"
 echo "$digest  $archive" | sha256sum --check

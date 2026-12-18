@@ -7,9 +7,9 @@ const console = "http://localhost:7480";
 
 export default defineConfig(({ mode }) => ({
   build:
-    mode === "arm64"
+    mode === "standalone" || mode === "arm64"
       ? {
-          outDir: "dist/arm64",
+          outDir: mode === "arm64" ? "dist/arm64" : "dist/local",
           assetsInlineLimit: 0,
           rollupOptions: { input: fileURLToPath(new URL("./local.html", import.meta.url)) },
         }

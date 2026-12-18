@@ -1,5 +1,5 @@
 [Unit]
-Description=Virtax local ARM64 worker and console
+Description=Virtax local worker and console
 Documentation=file:%h/infrastructure/virtax/README.md
 
 [Service]

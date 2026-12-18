@@ -165,7 +165,7 @@ fn create(store: &Catalog, name: String, q: api::CreateRequest) -> Result<Machin
                 ensure!(
                     most.cpus.unwrap_or(size.cpus) == size.cpus
                         && most.memory.unwrap_or(size.memory) == size.memory,
-                    "local ARM64 machines use a fixed shape"
+                    "local machines use a fixed shape"
                 );
             }
             let inside = oci.inside.unwrap_or_default();
@@ -219,7 +219,7 @@ fn create(store: &Catalog, name: String, q: api::CreateRequest) -> Result<Machin
             store.machine(&name)
         }
         model::start::From::Efi(_) => {
-            bail!("local ARM64 machines boot OCI images with a direct kernel")
+            bail!("local machines boot OCI images with a direct kernel")
         }
     }
 }

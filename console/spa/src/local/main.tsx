@@ -17,7 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { Logo, showIcon } from "@/ui/logo";
-import { AccessDenied, api, bytes, kinds, label, remember, single, token, type Inventory, type Kind } from "./api";
+import { AccessDenied, api, architecture, bytes, kinds, label, remember, single, token, type Inventory, type Kind } from "./api";
 import { Editor, type Change, type Edit } from "./editor";
 import { Details, Table, icons } from "./resources";
 import "@/index.css";
@@ -66,7 +66,7 @@ function Node({ data }: { data: Inventory }) {
         <Cpu />
         This host
       </h3>
-      <p title={node.kernel}>ARM64 · Linux {node.kernel.split("-")[0]}</p>
+      <p title={node.kernel}>{architecture(node.arch)} · Linux {node.kernel.split("-")[0]}</p>
       <div className="vx-between">
         <span>Assigned vCPUs</span>
         <b>
@@ -275,7 +275,7 @@ function App() {
               <p>
                 {
                   {
-                    machines: `${running} running · ${data.machines.length - running} inactive · ARM64 KVM`,
+                    machines: `${running} running · ${data.machines.length - running} inactive · ${architecture(node.arch)} KVM`,
                     disks: `${bytes(data.disks.reduce((n, d) => n + d.allocated, 0))} allocated on this host`,
                     networks: "Private networks with optional outbound access",
                     points: "Saved memory, processor state and independent disk copies",

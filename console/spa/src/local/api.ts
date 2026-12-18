@@ -35,6 +35,12 @@ export type Point = Resource & {
   network: string;
   network_serial: string;
 };
+export function architecture(arch: string) {
+  if (arch === "aarch64") return "ARM64";
+  if (arch === "x86_64") return "x86-64";
+  return arch;
+}
+
 export type Inventory = {
   machines: Machine[];
   disks: Disk[];

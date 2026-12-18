@@ -114,7 +114,7 @@ impl Catalog {
         let meta = self.point(point)?;
         ensure!(
             meta.format == 1 && meta.kernel == kernel()?,
-            "this point requires the original ARM64 host kernel {}",
+            "this point requires the original host kernel {}",
             meta.kernel
         );
         let mut m = meta.machine;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Operate a local ARM64 worker without touching vx's cluster configuration."""
+"""Operate a local worker without touching vx's cluster configuration."""
 
 import argparse
 import json

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Build the worker, client, VMM, guest and ARM64 console without installing a
+# Build the worker, client, VMM, guest and local console without installing a
 # kernel module. Toolchain versions are pinned in the repository.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")/../.."
-if [[ $(uname -m) != aarch64 || $EUID == 0 ]]; then
-    echo "Build as an ordinary user on Linux ARM64" >&2
+if [[ $(uname -s) != Linux || $EUID == 0 ]]; then
+    echo "Build as an ordinary user on Linux" >&2
     exit 1
 fi
-tools=$PWD/target/arm64-tools/usr
+arch=$(release/linux-arch)
+tools=$PWD/target/$arch-tools/usr
 if [[ -d $tools ]]; then
     export PATH="$tools/bin:$tools/lib/go-1.22/bin:$PATH"
 fi
@@ -24,8 +25,8 @@ VIRTAX_NO_HOST_MODULE=1 cargo build --locked --release -j "${JOBS:-6}" -p virtax
 cd console/spa
 if command -v bun >/dev/null; then
     bun install --frozen-lockfile
-    bun run build:arm64
+    bun run build:local
 else
     npm install --no-audit --no-fund --package-lock=false
-    npm run build:arm64
+    npm run build:local
 fi

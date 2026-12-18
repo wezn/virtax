@@ -192,7 +192,7 @@ build needs the repository toolchain. `./setup` installs dependencies and
 changes system packages. Run it on a dedicated builder. Run `./check` for
 the test suite. Some tests need sudo, KVM and Linux namespaces.
 
-For an initial ARM64 preview built from the `arm64-boot` branch, run from
+For an initial x86-64 or ARM64 preview from the `arm64-boot` branch, run from
 the repository root with a clean checkout and the toolchain on your PATH.
 
 ```sh
@@ -271,7 +271,7 @@ separate release roots for each Linux architecture. Preserve the private
 `.virtax-state` directory next to the configuration.
 
 ```sh
-installer="$PWD/dist/$version/virtax-install-linux-arm64"
+installer="$PWD/dist/$version/virtax-install-linux-$(release/linux-arch)"
 "$installer" init
 # Fill in cluster.toml with the release, hosts, storage and network settings.
 "$installer" up cluster.toml --dry-run

@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import {
   api,
+  architecture,
   bytes,
   gpuTest,
   imageName,
@@ -313,7 +314,7 @@ function MachineInfo({ item: m, data, visit }: { item: Machine; data: Inventory;
               </h3>
               <Facts
                 entries={[
-                  ["Architecture", "ARM64 · KVM"],
+                  ["Architecture", `${architecture(data.node.arch)} · KVM`],
                   ["vCPUs", m.cpus],
                   ["Memory", memory(m.memory_mib)],
                   ["Resident", m.rss_kib ? bytes(m.rss_kib * 1024) : null],

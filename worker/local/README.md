@@ -1,6 +1,6 @@
-# Virtax Local on ARM64
+# Virtax Local on x86-64 and ARM64
 
-This fork includes a single-host worker for Linux ARM64 with KVM, in-kernel GICv3 and ITS, virtio PCI, ext4 volumes, private Ethernet networks and the Virtax guest agent. The local console, JSON API, Rust client and `vx` share the same catalog. The cluster path is separate. Use trusted guests on a development host.
+Virtax Local runs on x86-64 or ARM64 Linux with KVM and 4 KiB pages. It boots native guests with virtio PCI, ext4 volumes, private Ethernet networks and the Virtax guest agent. ARM64 hosts also need in-kernel GICv3 and ITS. The local console, JSON API, Rust client and `vx` share the same catalog. The cluster path is separate. Use trusted guests on a development host.
 
 ## Start and connect
 
@@ -44,7 +44,7 @@ vx-local machine start example-copy
 
 `machine fs` also supports list, stat, mkdir, realpath, rename and remove. `machine console` connects to serial output. Use `shell` for a login shell inside the OCI root. The console's Shell tab requires `/bin/sh`. Images can specify their own user and working directory. `vx-local --help` lists the supported local commands. The underlying native client also documents cluster-only operations.
 
-Each network has a separate Linux network namespace and 16 machine slots. Addressing is automatic. Machines on the same network can communicate. New networks are isolated by default. The host pulls public ARM64 OCI images, so private guests can boot without internet access.
+Each network has a separate Linux network namespace and 16 machine slots. Addressing is automatic. Machines on the same network can communicate. New networks are isolated by default. The host pulls public OCI images for the host architecture, so private guests can boot without internet access.
 
 New machines default to the isolated `lab` network. If you remove it or recreate it with internet or CUDA access, choose a network explicitly. Clones inherit their snapshot's network while it still exists. If that network was removed, choose a replacement in the console or pass `--network NAME` to `vx-local clone`, even if the replacement has the same name. A clone with a data disk needs a name of at most 27 characters to leave room for the `-data` disk suffix.
 
@@ -126,9 +126,9 @@ worker/local/prepare-egress
 systemctl --user start virtax-local
 ```
 
-`prepare-tools` downloads Ubuntu packages and a SHA-256-verified ARM64 `bpf-linker` release into `target/arm64-tools`. The build uses these tools if present. For direct Cargo commands in this checkout, add `$PWD/target/arm64-tools/usr/bin` and `$PWD/target/arm64-tools/usr/lib/go-1.22/bin` to `PATH`. The setup helpers use `apt-get download`, `dpkg-deb`, `curl`, `tar` and `zstd`.
+`prepare-tools` downloads Ubuntu packages and a SHA-256-verified native `bpf-linker` release into `target/arm64-tools` or `target/x86_64-tools`. The build uses these tools if present. For direct Cargo commands in this checkout, run `tools="$PWD/target/$(release/linux-arch)-tools/usr"` and `export PATH="$tools/bin:$tools/lib/go-1.22/bin:$PATH"`. The setup helpers use `apt-get download`, `dpkg-deb`, `curl`, `tar` and `zstd`.
 
-Run as an ordinary account with existing noninteractive sudo access. The installer reads the installed kernel. The worker uses `sudo -n unshare --net` to create the private taps and routes, then drops to the invoking UID and the `kvm` group before starting the keeper and VMMs. There is no sudoers edit, host DKMS install, host bridge, VFIO rebinding or automatic service enablement. The kernel is extracted from the Ubuntu ARM64 gzip or uncompressed image. Rerun the installer while the unit is stopped to refresh guest assets after a host kernel change.
+Run as an ordinary account with existing noninteractive sudo access. The installer reads the installed kernel. The worker uses `sudo -n unshare --net` to create the private taps and routes, then drops to the invoking UID and the `kvm` group before starting the keeper and VMMs. There is no sudoers edit, host DKMS install, host bridge, VFIO rebinding or automatic service enablement. The installer uses Ubuntu’s x86-64 `bzImage` or ARM64 `Image` and the matching guest modules. Points are tied to the original kernel and processor architecture. Rerun the installer while the unit is stopped to refresh guest assets after a host kernel change.
 
 ## Verify and update
 

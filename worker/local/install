@@ -10,10 +10,12 @@ bin=$home/bin
 unit_dir=$HOME/.config/systemd/user
 unit=$unit_dir/virtax-local.service
 link=$HOME/.local/bin/vx-local
-out=target/release
-spa=console/spa/dist/arm64
+out=${CARGO_TARGET_DIR:-target}/release
+spa=console/spa/dist/local
 fail() { echo "$*" >&2; exit 1; }
-[[ $EUID != 0 && $(uname -m) == aarch64 && $(uname -s) == Linux ]] || fail "Run as an ordinary ARM64 Linux user."
+[[ $EUID != 0 && $(uname -s) == Linux ]] || fail "Run as an ordinary Linux user."
+arch=$(release/linux-arch)
+[[ $(getconf PAGESIZE) == 4096 ]] || fail "Virtax requires a kernel with 4 KiB pages."
 [[ -c /dev/kvm && -c /dev/net/tun && -c /dev/vhost-net ]] || fail "KVM, TUN/TAP and vhost-net are required."
 [[ -d /sys/module/kvm ]] || fail "KVM is not ready."
 getent group kvm >/dev/null || fail "The kvm group is missing."
@@ -35,7 +37,7 @@ case ${1:-} in
     "") "$here/build" ;;
     *) fail "Usage: worker/local/install [--prebuilt]" ;;
 esac
-[[ -s "$spa/local.html" && -d "$spa/assets" ]] || fail "Build the ARM64 console first."
+[[ -s "$spa/local.html" && -d "$spa/assets" ]] || fail "Build the local console first."
 kernel=/boot/vmlinuz-$(uname -r)
 sudo -n test -r "$kernel" || fail "Noninteractive sudo is required to read the installed kernel and start isolated networks."
 mkdir -p "$home" "$unit_dir" "$HOME/.local/bin"
@@ -58,12 +60,20 @@ fi
 # Drop the root read to an ordinary, operator-owned file.
 # shellcheck disable=SC2024
 sudo -n /usr/bin/cat "$kernel" > "$stage/kernel"
-if gzip -t "$stage/kernel" 2>/dev/null; then
-    gzip -dc "$stage/kernel" > "$stage/guest/Image"
-else
-    mv "$stage/kernel" "$stage/guest/Image"
-fi
-[[ $(dd if="$stage/guest/Image" bs=1 skip=56 count=4 status=none) == ARMd ]] || fail "Expected a gzip or uncompressed ARM64 Linux Image."
+case "$arch" in
+    arm64)
+        if gzip -t "$stage/kernel" 2>/dev/null; then
+            gzip -dc "$stage/kernel" > "$stage/guest/Image"
+        else
+            mv "$stage/kernel" "$stage/guest/Image"
+        fi
+        [[ $(dd if="$stage/guest/Image" bs=1 skip=56 count=4 status=none) == ARMd ]] || fail "Expected a gzip or uncompressed ARM64 Linux Image."
+        ;;
+    x86_64)
+        [[ $(dd if="$stage/kernel" bs=1 skip=514 count=4 status=none) == HdrS ]] || fail "Expected an x86-64 Linux bzImage."
+        mv "$stage/kernel" "$stage/guest/bzImage"
+        ;;
+esac
 "$here/prepare-guest" "$out" "$stage/guest/initramfs.cpio"
 uname -r > "$stage/guest/version"
 cp -r "$spa/assets" "$stage/console/"

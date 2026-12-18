@@ -206,11 +206,12 @@ impl Service {
         .await?
     }
 }
+#[cfg(target_arch = "aarch64")]
+const GUEST_KERNEL: &str = "guest/Image";
+#[cfg(target_arch = "x86_64")]
+const GUEST_KERNEL: &str = "guest/bzImage";
+
 pub async fn serve(flags: Flags) -> Result<()> {
-    ensure!(
-        cfg!(target_arch = "aarch64"),
-        "local mode requires an ARM64 host"
-    );
     ensure!(
         !nix::unistd::getuid().is_root(),
         "run the worker as an ordinary user"
@@ -234,7 +235,7 @@ pub async fn serve(flags: Flags) -> Result<()> {
     for item in [
         "bin/virtax-vmm",
         "bin/gateway.py",
-        "guest/Image",
+        GUEST_KERNEL,
         "guest/initramfs.cpio",
         "console/index.html",
     ] {
