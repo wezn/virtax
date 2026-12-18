@@ -14,6 +14,7 @@ the packaged `vx` and keeps these credentials separate from your other clusters.
 
 ```sh
 vx-cluster status
+vx-cluster cluster totals
 vx-cluster open
 vx-cluster machine list
 vx-cluster disk list
@@ -43,6 +44,25 @@ also use a machine ID. `shell` needs a guest with `/bin/sh`.
 vx-cluster exec alpine -- uname -mr
 vx-cluster shell alpine
 ```
+
+## CPU and memory on one host
+
+The launcher gives each worker half the host's reported CPU count and
+memory budget. Worker 1 gets the extra CPU when the count is odd.
+`vx-cluster node get worker-1` shows one worker's share and
+`vx-cluster cluster totals` counts the host once. Dedicated workers
+still report their full host sizes.
+
+Virtax uses these shares for placement. A VM must fit on one worker,
+including when moving or waking it. Before upgrading, check large VMs
+against half the host's CPU count and half its available memory. Both
+workers still use the same physical resources. The reports are samples,
+so they do not guarantee free memory during simultaneous starts.
+
+On a 20-core DGX Spark, the two workers report 10 CPUs each. The VMM
+separately limits guest CPU threads to cores matching KVM's CPU model.
+Both workers can use the same ten compatible cores. Other host threads
+can use all 20.
 
 ## Use a VM per T3 Code worktree
 

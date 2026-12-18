@@ -514,7 +514,9 @@ class Cluster:
             d / "shown",
             "--control",
             d / "control.sock",
-            environment=env,
+            # Both workers see the same CPUs and /proc/meminfo. Only the
+            # worker process reports a share of that common capacity.
+            environment=dict(env, VIRTAX_SINGLE_HOST_WORKER=str(i)),
         )
 
     def start(self, sockets):

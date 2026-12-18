@@ -169,6 +169,47 @@ pub fn host_memory() -> u64 {
     memory_total(&read("/proc/meminfo")).unwrap_or(0)
 }
 
+/// The single-host launcher runs two workers against the same host counters.
+/// Give placement and totals the same shares, regardless of which worker
+/// reports first or whether its peer is restarting.
+#[derive(Clone, Copy)]
+enum HostShare {
+    Whole,
+    First,
+    Second,
+}
+
+impl HostShare {
+    fn for_worker(index: Option<&std::ffi::OsStr>) -> anyhow::Result<Self> {
+        match index {
+            None => Ok(Self::Whole),
+            Some(i) if i == "1" => Ok(Self::First),
+            Some(i) if i == "2" => Ok(Self::Second),
+            Some(_) => anyhow::bail!("VIRTAX_SINGLE_HOST_WORKER must be 1 or 2"),
+        }
+    }
+
+    fn part(self, total: u64) -> u64 {
+        match self {
+            Self::Whole => total,
+            Self::First => total.div_ceil(2),
+            Self::Second => total / 2,
+        }
+    }
+
+    fn report(self, host: Usage) -> Usage {
+        // Ratios already describe the shared host. Disk and put-away
+        // counters belong to the individual worker.
+        Usage {
+            cpus: u32::try_from(self.part(u64::from(host.cpus))).expect("a share fits in u32"),
+            memory_total: self.part(host.memory_total),
+            memory_in_use: host.memory_in_use.map(|used| self.part(used)),
+            memory_reclaimable: host.memory_reclaimable.map(|bytes| self.part(bytes)),
+            ..host
+        }
+    }
+}
+
 /// How long one usage report may take before the next one is due anyway.
 pub const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -190,6 +231,7 @@ async fn on_own_thread_every<C: Cluster>(
     heard: Arc<crate::link::Hearing>,
     every: Duration,
 ) -> anyhow::Result<()> {
+    let share = HostShare::for_worker(std::env::var_os("VIRTAX_SINGLE_HOST_WORKER").as_deref())?;
     let (ended, done) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name(String::from("virtax-usage"))
@@ -198,7 +240,7 @@ async fn on_own_thread_every<C: Cluster>(
                 .enable_all()
                 .build()
                 .map(|runtime| {
-                    runtime.block_on(measure(cluster, stop, putting_away, heard, every));
+                    runtime.block_on(measure(cluster, stop, putting_away, heard, every, share));
                 });
             let _ = ended.send(ran);
         })?;
@@ -213,6 +255,7 @@ async fn measure<C: Cluster>(
     putting_away: bool,
     heard: Arc<crate::link::Hearing>,
     every: Duration,
+    share: HostShare,
 ) {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
     let page = page_size();
@@ -240,7 +283,7 @@ async fn measure<C: Cluster>(
         let meminfo = read("/proc/meminfo");
         let away = putting_away.then(crate::away::held).flatten();
         let disk = heard.disk();
-        let usage = Usage {
+        let usage = share.report(Usage {
             load: load(&read("/proc/loadavg"), cpus).unwrap_or(0.0),
             cpu: match (before, after) {
                 (Some(before), Some(after)) => busy(before, after),
@@ -257,7 +300,7 @@ async fn measure<C: Cluster>(
             disk_used: disk.map(|disk| disk.used),
             disk_unpushed: disk.map(|disk| disk.unpushed),
             disk_cached: disk.map(|disk| disk.cached),
-        };
+        });
         before = after;
 
         let after_psi_cpu = pressure_total(&read("/proc/pressure/cpu"), "some ");
@@ -306,6 +349,48 @@ mod own_thread_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_single_host_workers_split_the_hosts_capacity_and_memory_counters() {
+        let host = Usage {
+            load: 0.75,
+            cpu: 0.25,
+            memory: 0.5,
+            cpus: 20,
+            memory_total: 120 << 30,
+            memory_in_use: Some(60 << 30),
+            memory_reclaimable: Some(10 << 30),
+            memory_put_away: Some(4 << 30),
+            put_away_room: Some(8 << 30),
+            disk: Some(256 << 30),
+            disk_used: Some(7 << 30),
+            disk_unpushed: Some(2 << 30),
+            disk_cached: Some(3 << 30),
+        };
+        assert_eq!(HostShare::for_worker(None).unwrap().report(host), host);
+        let first = HostShare::for_worker(Some("1".as_ref())).unwrap();
+        let second = HostShare::for_worker(Some("2".as_ref())).unwrap();
+        let half = Usage {
+            cpus: 10,
+            memory_total: 60 << 30,
+            memory_in_use: Some(30 << 30),
+            memory_reclaimable: Some(5 << 30),
+            ..host
+        };
+        assert_eq!(first.report(host), half);
+        assert_eq!(second.report(host), half);
+        let odd = Usage {
+            cpus: 19,
+            memory_in_use: None,
+            memory_reclaimable: None,
+            ..host
+        };
+        assert_eq!(first.report(odd).cpus, 10);
+        assert_eq!(second.report(odd).cpus, 9);
+        assert_eq!(first.report(odd).memory_in_use, None);
+        assert_eq!(second.report(odd).memory_reclaimable, None);
+        assert!(HostShare::for_worker(Some("3".as_ref())).is_err());
+    }
 
     #[test]
     fn memory_in_use_is_all_but_what_the_kernel_could_hand_out() {

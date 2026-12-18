@@ -18,6 +18,24 @@ def vx(*args):
     return json.loads(result or "{}")
 
 
+def check_capacity():
+    # Ingress measures the same host without a worker share. After an
+    # upgrade a previous usage report can survive until the next sample.
+    for _ in range(30):
+        nodes = vx("node", "list")["members"]
+        host = next(node for node in nodes if node["kind"] == "ingress")
+        totals = vx("cluster", "totals")
+        if (
+            totals["workers"] == 2
+            and totals["cpus"] == host.get("cpus")
+            and totals["memory"] == host.get("memoryTotal")
+        ):
+            print("Two workers account for one host's CPUs and memory", flush=True)
+            return
+        time.sleep(1)
+    raise RuntimeError(f"Worker totals {totals} differ from the host size {host}")
+
+
 def guest(machine, script):
     return subprocess.check_output(
         [CLI, "machine", "exec", machine, "--", "sh", "-ec", script],
@@ -42,6 +60,7 @@ def wait_for_mount(machine, path):
 def main():
     if os.geteuid() == 0 or not __debug__:
         raise SystemExit("Run as the installation owner with assertions enabled.")
+    check_capacity()
     label = "try-" + secrets.token_hex(6)
     created = []
 
