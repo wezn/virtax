@@ -277,15 +277,15 @@ Questions, ideas, or something you built on Virtax: join us in #virtax on the [b
 
 ### Can I...
 
-| | |
-|---|---|
-| run it at home, in a homelab or for research? | Yes |
-| run it at a non-profit, school or government institution? | Yes |
-| run it in production at a company under 25 people and $10M revenue? | Yes |
-| build and sell my own product on top of it? | Yes. Your code is yours. |
-| try it out at a larger company? | Yes, for 30 days, not in production |
-| run it at a larger company, also for internal use? | With a [commercial license](https://virtax.dev/register) |
-| fork it and change it? | Yes. The fork keeps this license. |
+<table>
+  <tr><td>run it at home, in a homelab or for research?</td><td>Yes</td></tr>
+  <tr><td>run it at a non-profit, school or government institution?</td><td>Yes</td></tr>
+  <tr><td>run it in production at a company under 25 people and $10M revenue?</td><td>Yes</td></tr>
+  <tr><td>build and sell my own product on top of it?</td><td>Yes. Your code is yours.</td></tr>
+  <tr><td>try it out at a larger company?</td><td>Yes, for 30 days, not in production</td></tr>
+  <tr><td>run it at a larger company, also for internal use?</td><td>With a <a href="https://virtax.dev/register">commercial license</a></td></tr>
+  <tr><td>fork it and change it?</td><td>Yes. The fork keeps this license.</td></tr>
+</table>
 
 People and revenue count for your whole group of companies together, and people include employees and contractors.
 
