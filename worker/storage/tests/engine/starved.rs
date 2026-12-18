@@ -51,7 +51,12 @@ fn writes_to_a_pool_with_no_free_segment_wait_say_so_and_go_on_once_one_is_freed
         thread::sleep(Duration::from_millis(50));
     }
     let waiting = stats(&engine, "v-0");
-    assert!(waiting.short, "the pool is known short: {waiting:?}");
+    // The room check can hold the first write before the push ever asks
+    // for a segment. Either signal makes the layer wait for room.
+    assert!(
+        waiting.pool_short || waiting.short,
+        "the pool is known short: {waiting:?}"
+    );
     assert!(
         waiting.end - waiting.pushed.min(waiting.end) <= 4 * MIB,
         "the writes wait before they reach past what the layer holds, not at the bound: {waiting:?}"
@@ -71,7 +76,7 @@ fn writes_to_a_pool_with_no_free_segment_wait_say_so_and_go_on_once_one_is_freed
         pushed.pushed >= pushed.end,
         "the push went on once segments were free: {pushed:?}"
     );
-    assert!(!pushed.short, "{pushed:?}");
+    assert!(!pushed.pool_short && !pushed.short, "{pushed:?}");
     assert!(engine.waiting_volumes(Duration::ZERO).is_empty());
     model.check(&disk);
 }

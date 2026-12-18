@@ -1369,7 +1369,14 @@ async fn a_move_called_off_after_a_last_with_no_pages_before_it_ends_its_window(
     let left = coming.left_over();
     let windows = coming.windows();
     assert!(wrote_in_a_window(&windows, &left), "{windows:?}");
-    assert!(synced_after_written(&coming.steps.steps(), &left));
+    // The window's sync was checked above. A later sweep can already be
+    // between replacing the left-over record and syncing its directory.
+    until_steps(
+        &coming,
+        "the last change to the record is synced",
+        |steps| synced_after_written(steps, &left),
+    )
+    .await;
     coming.end().await;
 }
 
