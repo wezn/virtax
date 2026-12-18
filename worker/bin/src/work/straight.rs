@@ -294,6 +294,14 @@ pub fn budget(still: Duration, rest: Duration) -> Duration {
     still.saturating_sub(rest).max(LAST_FLOOR)
 }
 
+/// Whether what a machine wrote while its switch was made ready, `more`
+/// bytes on top of the `left` the rounds ended with, passes the rounds' own
+/// rule at the last round's `rate`: the last would then take longer than
+/// [`budget`] allows, and one more round is taken before the pause.
+pub fn one_more_round(left: u64, more: u64, rate: f64, still: Duration, rest: Duration) -> bool {
+    more > 0 && (rate <= 0.0 || (left + more) as f64 / rate > budget(still, rest).as_secs_f64())
+}
+
 fn median(values: &[f64]) -> Option<f64> {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);

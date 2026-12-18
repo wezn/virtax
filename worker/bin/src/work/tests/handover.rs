@@ -239,6 +239,14 @@ pub(super) struct Handed {
     pub(super) phases: Vec<i32>,
     /// What worker-0's host module was asked and read, in order.
     pub(super) asked: Vec<Seen>,
+    /// How many readers of the machine's memory worker-0 made, and for each
+    /// one let go of, how much of `asked` had been asked by then.
+    pub(super) readers: usize,
+    pub(super) let_go: Vec<usize>,
+    /// The regions each reader worker-0 made region by region was made for.
+    pub(super) region_lists: Vec<Vec<(RegionName, u64, u64)>>,
+    /// Every chunk of the machine's pages worker-1 took, rounds and last.
+    pub(super) chunks: Vec<crate::proto::PageChunk>,
     /// Each time worker-1 was asked to take the machine's packets: the
     /// request, and the phase of worker-0's vmm and how many times it had
     /// saved the machine's state at that moment.
@@ -343,18 +351,19 @@ pub(super) async fn hand_over_shaped(
     };
     let peer_at = directory.path().join("worker-1.sock");
     let (peers, mut asked) = crate::peers::peers();
+    let taken: Arc<Mutex<Vec<crate::proto::PageChunk>>> = Arc::default();
     let peers = match super::shown::here_for(name) {
         Some(here) => peers.processors(here),
         None => peers,
     };
     let peer_serving = {
-        let (at, stop) = (peer_at.clone(), stop.clone());
+        let (at, stop, taken) = (peer_at.clone(), stop.clone(), Arc::clone(&taken));
         tokio::spawn(async move {
             virtax_program::serve_unix(
                 tonic::transport::Server::builder().add_service(
                     crate::proto::workers_server::WorkersServer::new(super::TakesPages(
                         peers,
-                        Arc::default(),
+                        Arc::clone(&taken),
                     )),
                 ),
                 &at,
@@ -512,6 +521,21 @@ pub(super) async fn hand_over_shaped(
         steps.watching(move || super::carried::of(&name).len().to_string());
     }
     let worker = worker.with_steps(steps.clone());
+    if name.contains("-regions-remade") {
+        // Between the rounds' start and the hold, the machine's first
+        // region is made again under another name, as a region ended and
+        // made anew would be: asked at the guard's ask.
+        let shared = worker.shared();
+        let machine = MachineId::from(name);
+        memory.0.lock().unwrap().on_ask = Some(Box::new(move |ask| {
+            if ask == 2
+                && let Some(held) = lock(&shared.held).0.get_mut(&machine)
+                && let Some(region) = held.regions.first_mut()
+            {
+                region.name = RegionName::from(format!("{}-remade", region.name).as_str());
+            }
+        }));
+    }
     let working_stop = CancellationToken::new();
     let worker = match name.starts_with("prepared-each") {
         true => worker.with_move_connections(virtax_cluster::configuration::MoveConnections::Each),
@@ -769,6 +793,16 @@ pub(super) async fn hand_over_shaped(
         .filter(|(of, _)| *of == MachineId::from(name))
         .map(|(_, why)| why)
         .collect();
+    let (asked, readers, let_go, region_lists) = {
+        let module = memory.0.lock().unwrap();
+        (
+            module.seen.clone(),
+            module.readers,
+            module.let_go.clone(),
+            module.region_lists.clone(),
+        )
+    };
+    let chunks = taken.lock().unwrap().clone();
     Handed {
         comings,
         expected,
@@ -777,7 +811,11 @@ pub(super) async fn hand_over_shaped(
         state: local.state(),
         phases,
         kept,
-        asked: memory.0.lock().unwrap().seen.clone(),
+        asked,
+        readers,
+        let_go,
+        region_lists,
+        chunks,
         redirects,
         stayed,
         took,

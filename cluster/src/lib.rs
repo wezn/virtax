@@ -1,7 +1,7 @@
 pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
 
 /// The rules this build can apply changes by, oldest to newest.
-pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 6 };
+pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 7 };
 
 /// The rules `state` names; a state from before there were numbered rules
 /// names none, and is at the first.
@@ -12,6 +12,7 @@ pub fn rules_of(state: &state::State) -> u32 {
 pub mod agreed;
 pub mod apply;
 pub mod configuration;
+pub mod fabric;
 pub mod figures;
 pub mod heard;
 pub mod image_says;
@@ -112,6 +113,7 @@ pub struct Cluster {
     seen: Seen,
     helds: Helds,
     said: Said,
+    fabric: Arc<fabric::Fabric>,
     heard: Arc<heard::Heard>,
     /// Where a state sent to this node row by row is written; none on a node
     /// that keeps no copy.
@@ -198,6 +200,7 @@ impl Cluster {
             seen: Seen::default(),
             helds: Helds::default(),
             said: Said::default(),
+            fabric: Arc::default(),
             heard,
             receiving: None,
             leader: None,
@@ -251,6 +254,7 @@ impl Cluster {
             seen: Seen::default(),
             helds: Helds::default(),
             said: Said::default(),
+            fabric: Arc::default(),
             heard,
             receiving: Some(raft::receiving_place(keep)),
             leader: Some(leader),
@@ -361,6 +365,52 @@ impl Cluster {
 
     pub fn usage(&self) -> &Usages {
         &self.usage
+    }
+
+    /// What the workers last said of each connected network, as the leader
+    /// heard it since it began to lead: this node's own when it leads, else
+    /// the leader's, asked now; what the leader last told when it cannot be
+    /// asked, however old. Never agreed.
+    pub async fn fabric_seen(&self) -> std::collections::BTreeMap<String, fabric::Figures> {
+        if let Some(raft) = self.raft.as_ref().filter(|raft| raft.is_leader()) {
+            let term = raft.metrics().borrow_watched().current_term;
+            let agreed = self.repository.agreed().1;
+            return self
+                .fabric
+                .figures(term, std::time::SystemTime::now(), |worker| {
+                    fabric::alive_worker(&agreed, worker)
+                });
+        }
+        match self.leader_seen().await {
+            Ok(figures) => {
+                self.fabric.told(figures.clone());
+                figures
+            }
+            Err(error) => {
+                tracing::debug!(%error, "the leader is not asked what the fabric's networks learned");
+                self.fabric.last_told()
+            }
+        }
+    }
+
+    async fn leader_seen(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, fabric::Figures>, tonic::Status> {
+        let leader = self
+            .leader()
+            .ok_or_else(|| tonic::Status::unavailable("no control node leads"))?;
+        let channel = virtax_program::tcp_channel(leader.at.as_str(), ports::NODES)
+            .map_err(|error| tonic::Status::unavailable(format!("{error:#}")))?;
+        let mut nodes =
+            proto::nodes_client::NodesClient::with_interceptor(channel, self.proof.carry());
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            nodes.seen(proto::SeenRequest {}),
+        )
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("the leader does not answer"))??
+        .into_inner();
+        Ok(fabric::read(answer))
     }
 
     /// What `node`'s build applies, as it last said to this control node,

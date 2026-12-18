@@ -227,7 +227,8 @@ impl engine::Cluster for RecordCluster {
             | engine::Told::GivenBack { .. }
             | engine::Told::Released(_)
             | engine::Told::Resumed(_)
-            | engine::Told::Followed { .. } => {
+            | engine::Told::Followed { .. }
+            | engine::Told::Behind { .. } => {
                 return;
             }
         };

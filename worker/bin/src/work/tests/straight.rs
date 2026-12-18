@@ -1227,3 +1227,28 @@ fn a_chunk_never_carries_more_runs_than_the_most() {
             .all(|chunk| chunk.runs.len() <= straight::PACKED_RUNS)
     );
 }
+
+/// What a machine wrote while its switch was made ready takes one more
+/// round only when, with what the rounds left, the last would take longer
+/// than the budget at the last round's rate; nothing written takes none.
+#[test]
+fn what_was_written_while_the_switch_was_readied_takes_one_more_round_only_past_the_rule() {
+    let (still, rest) = (50 * MS, 30 * MS);
+    let rate = 100e6;
+    assert!(
+        !straight::one_more_round(1 << 20, 0, rate, still, rest),
+        "nothing written meanwhile"
+    );
+    assert!(
+        !straight::one_more_round(208_896, 1 << 20, rate, still, rest),
+        "a megabyte at 100 MB/s fits in 20 ms"
+    );
+    assert!(
+        straight::one_more_round(208_896, 61_657_088, rate, still, rest),
+        "61.7 MB at 100 MB/s does not"
+    );
+    assert!(
+        straight::one_more_round(0, 4096, 0.0, still, rest),
+        "no rate to judge by: one more round"
+    );
+}

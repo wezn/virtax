@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 
 zig_version=0.17.1
 llvm_major=22
+virtme_version=1.42
 bpf_linker_version=0.13.0
 bun_version=1.4.4
 node_version=24.22.2
@@ -92,7 +93,8 @@ say "packages from Ubuntu"
 as_root apt-get update -qq
 as_root apt-get install -y -qq --no-install-recommends \
     bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex git gnupg golang-go libelf-dev libssl-dev \
-    linux-headers-generic nftables "$qemu" rpm unzip xz-utils zstd \
+    iproute2 linux-headers-generic nftables "$qemu" rpm unzip xz-utils zstd \
+    util-linux python3-venv busybox-static file \
     >/dev/null
 
 say "clang, lld and llvm $llvm_major from apt.llvm.org"
@@ -174,5 +176,20 @@ profile_line='export PATH="$HOME/.cargo/bin:$PATH"'
 if ! grep -qxF "$profile_line" "$HOME/.profile" 2>/dev/null; then
     echo "$profile_line" >>"$HOME/.profile"
 fi
+
+say "virtme-ng $virtme_version, which boots a stock kernel for worker/kernel/try/in-stock-vm, pinned by hash"
+virtme_venv=$HOME/.local/share/virtax-virtme
+if [ "$("$virtme_venv/bin/vng" --version 2>/dev/null || true)" != "virtme-ng $virtme_version" ] ||
+    ! cmp -s worker/kernel/try/virtme-requirements.txt "$virtme_venv/requirements.txt"; then
+    python3 -m venv --clear "$virtme_venv"
+    "$virtme_venv/bin/pip" install --quiet --require-hashes --no-deps --only-binary :all: \
+        -r worker/kernel/try/virtme-requirements.txt
+    cp worker/kernel/try/virtme-requirements.txt "$virtme_venv/requirements.txt"
+fi
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$virtme_venv/bin/vng" "$HOME/.local/bin/vng"
+
+say "the kinds of link the installer's root tests make"
+installer/try/link-kinds || say "./check skips the installer's root tests that need them, and says how many; worker/kernel/try/in-stock-vm runs them in a stock kernel"
 
 say "done; ./check can run in a new login shell"

@@ -138,6 +138,9 @@ struct StandIn {
     serving: Arc<Mutex<Option<Arc<Mutex<Serving>>>>>,
     refusing: Arc<AtomicBool>,
     attached: Arc<Mutex<usize>>,
+    /// Holds each attach unanswered while set, as a wedged storage server.
+    stalling: Arc<AtomicBool>,
+    detached: Arc<Mutex<usize>>,
 }
 
 impl StandIn {
@@ -246,6 +249,9 @@ impl storage_server::Storage for StandIn {
         if self.refusing.load(Ordering::SeqCst) {
             return Err(Status::unavailable("the volume is held by another worker"));
         }
+        while self.stalling.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let stand_in = self.clone();
         tokio::task::spawn_blocking(move || {
             let mut serving = stand_in.serving.lock().expect("the lock is not poisoned");
@@ -266,6 +272,7 @@ impl storage_server::Storage for StandIn {
         &self,
         request: Request<DetachRequest>,
     ) -> Result<Response<DetachAnswer>, Status> {
+        *self.detached.lock().expect("the lock is not poisoned") += 1;
         Ok(Response::new(DetachAnswer {
             detached: request.into_inner().volume,
             ..Default::default()
@@ -381,6 +388,8 @@ impl Try {
                 .expect("the try is set up"),
             serving: Arc::default(),
             refusing: Arc::default(),
+            stalling: Arc::default(),
+            detached: Arc::default(),
             attached: Arc::default(),
         };
         let stop = CancellationToken::new();
@@ -744,6 +753,87 @@ async fn a_block_let_go_while_its_machine_is_paused_is_joined_again_on_resume() 
     vm.resume()
         .expect("the block is joined again and the machine resumes");
     assert!(vm.lost().is_empty());
+    goes_on(&vm, &mut console, before).await;
+    drop_vm(vm).await;
+    machine.stop.cancel();
+}
+
+/// A block let go while its machine is held, as for a move or a point, is
+/// not asked of the storage server again, however long the hold: an attach
+/// from the machine left behind would take the volume from the vmm taking
+/// it over. The resume asks for it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+async fn a_block_let_go_while_its_machine_is_held_is_asked_for_only_at_the_resume() {
+    let machine = Try::new().await;
+    let (vm, mut console) = machine.booted_and_writing().await;
+    let before = written(&vm, &mut console, "before").await;
+    let attached = || {
+        *machine
+            .stand_in
+            .attached
+            .lock()
+            .expect("the lock is not poisoned")
+    };
+    vm.pause();
+    let held = attached();
+    machine.stand_in.let_go();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        attached(),
+        held,
+        "the volume is asked for while the machine is held"
+    );
+    vm.resume()
+        .expect("the block is joined again and the machine resumes");
+    assert_eq!(attached(), held + 1, "the resume asks for the volume once");
+    goes_on(&vm, &mut console, before).await;
+    drop_vm(vm).await;
+    machine.stop.cancel();
+}
+
+/// A block's link breaks while its machine runs, and the storage server holds
+/// the block's attach unanswered, as a wedged one does: a pause meanwhile, as
+/// a move's hold begins with, returns at once, and the attach, answered
+/// once the machine is held, is let go again at once. The resume joins the
+/// block.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+async fn a_pause_never_waits_on_a_wedged_attach_and_what_it_answers_late_is_let_go() {
+    let machine = Try::new().await;
+    let (vm, mut console) = machine.booted_and_writing().await;
+    let before = written(&vm, &mut console, "before").await;
+    let count = |of: &Arc<Mutex<usize>>| *of.lock().expect("the lock is not poisoned");
+    let (attached, detached) = (
+        count(&machine.stand_in.attached),
+        count(&machine.stand_in.detached),
+    );
+    machine.stand_in.stalling.store(true, Ordering::SeqCst);
+    machine.stand_in.let_go();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = Instant::now();
+    vm.pause();
+    let took = asked.elapsed();
+    assert!(
+        took < Duration::from_millis(100),
+        "the pause waited {took:?} on an attach"
+    );
+    machine.stand_in.stalling.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while count(&machine.stand_in.detached) == detached {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the attach answered to a held machine is let go");
+    assert_eq!(count(&machine.stand_in.attached), attached + 1);
+    vm.resume()
+        .expect("the block is joined again and the machine resumes");
+    assert_eq!(
+        count(&machine.stand_in.attached),
+        attached + 2,
+        "the resume attaches it"
+    );
     goes_on(&vm, &mut console, before).await;
     drop_vm(vm).await;
     machine.stop.cancel();

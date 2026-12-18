@@ -241,6 +241,11 @@ message TellSizes {
   // unset, and a worker sends it none: it would refuse it as an order of no
   // kind, which a worker cannot tell from another order it does not know.
   bool keeps_logs = 2;
+  // The identity of this server's local store, and whether the store is new
+  // to it: a store it made, not the one it had, until a worker orders it
+  // known. Unset from a server of a build before.
+  string store = 3;
+  bool fresh = 4;
 }
 
 message Told {
@@ -263,7 +268,16 @@ message Told {
     TellWaiting waiting = 14;
     TellSaving saving = 15;
     TellReleased released = 16;
+    TellBehind behind = 19;
   }
+}
+
+// A volume this storage server does not serve: the record has its live
+// layer open on this worker, and the layer is not in this server's local
+// store, which is new to it. Told on every link until the volume is dropped.
+message TellBehind {
+  string volume = 1;
+  string live = 2;
 }
 
 // A volume let go as it is, for the switch of the machine that has it: its
@@ -393,6 +407,11 @@ message OrderFetch {
 
 message OrderDrop {
   string volume = 1;
+  // The volume's machine is removed. A Drop not for a removal (and one from
+  // a worker of a build before, which says nothing) of a volume this server
+  // does not serve, its live layer not in its store, is refused: the worker
+  // keeps such a disk held until its machine is removed.
+  bool removed = 2;
 }
 
 // Let a volume go as it is, for a moving machine's switch: put what its live
@@ -420,6 +439,14 @@ message TraceContext {
   optional string tracestate = 2;
 }
 
+// The store named by its identity is no longer new, once each volume the
+// record has open on this worker is looked at against it: one whose live
+// layer is not in the store is not served from then on.
+message OrderKnownStore {
+  string store = 1;
+  repeated string volumes = 2;
+}
+
 message Ordered {
   oneof order {
     OrderResume resume = 13;
@@ -440,6 +467,7 @@ message Ordered {
     OrderLocal local = 9;
     OrderGrow grow = 10;
     OrderRelease release = 12;
+    OrderKnownStore known_store = 20;
   }
   optional TraceContext trace = 11;
 }

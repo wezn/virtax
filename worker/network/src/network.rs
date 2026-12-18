@@ -1,36 +1,50 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
+use std::io::ErrorKind;
 use std::iter;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{Array, HashMap as Table, MapData, MapError};
 use aya::programs::links::{FdLink, LinkOrder, PinnedLink};
 use aya::programs::tc::{SchedClassifier, SchedClassifierLink, TcAttach, TcAttachType};
 use aya::{Ebpf, EbpfError, EbpfLoader, Pod};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use virtax_network_maps::{
-    self as maps, Address, GENEVE_PORT, MOST_BLOCKS, MOST_NAME_SERVERS, names,
+    self as maps, Address, GENEVE_PORT, MOST_BLOCKS, MOST_NAME_SERVERS, VXLAN_PORT, names,
 };
 
 use crate::entries::{self, Located};
 use crate::here::{self, Nodes, Watch};
 use crate::netlink::{AddressChanges, Change, Kind, Netlink};
-use crate::outside;
 use crate::system;
 use crate::{
-    CardName, Connections, Edge, Error, HostKind, NetRoute, OutsideFlow, Place, Position,
-    PublicFlow, Routes, Settings, TapName,
+    CardName, ConnectedRoute, Connections, Edge, Endpoint, Error, HostKind, NetRoute, OutsideFlow,
+    Place, Position, PublicFlow, Routes, Scope, Settings, TapName, Vni,
 };
+use crate::{boundary, naming, outside};
 
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
+pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 23] = [
+const MAPS: [&str; 34] = [
+    names::NAMES_DEVICES,
+    names::NAMES_SCOPES,
     names::NETS,
     names::TAPS,
+    names::SCOPED_NETS,
+    names::SCOPED_TAPS,
+    names::SCOPED_SEEN,
+    names::SCOPED_EGRESS,
+    names::SCOPES,
+    names::RANGES,
+    names::FABRIC,
+    virtax_fabric_maps::LEARNED,
+    virtax_fabric_maps::ENDPOINTS,
     names::HOSTS,
     names::UNDERLAYS,
     names::SERVICES,
@@ -55,11 +69,17 @@ const MAPS: [&str; 23] = [
 ];
 const GONE: [&str; 2] = ["VIRTAX_REPLIES", "VIRTAX_BACK"];
 pub(crate) const TAPS: &str = "taps";
+/// Where the links of the devices for names are pinned, each by its device's
+/// name.
+pub(crate) const NAMES: &str = "names";
 pub(crate) const EDGES: &str = "edges";
 
 #[derive(Clone, Copy, Debug)]
 enum Program {
     AtTheMachine,
+    AtTheConnectedMachine,
+    FromTheFabric,
+    FromTheNames,
     FromOtherHosts,
     FromThisHost,
     AtTheEdge,
@@ -69,16 +89,33 @@ enum Program {
 impl Program {
     const WORKER: [Self; 3] = [Self::AtTheMachine, Self::FromOtherHosts, Self::FromThisHost];
     const EDGE: [Self; 2] = [Self::AtTheEdge, Self::BackOut];
-    const PINNED: [Self; 4] = [
+    const CONNECTED: [Self; 3] = [
+        Self::AtTheConnectedMachine,
+        Self::FromTheFabric,
+        Self::FromTheNames,
+    ];
+    const PINNED: [Self; 5] = [
+        Self::FromTheFabric,
         Self::FromOtherHosts,
         Self::FromThisHost,
         Self::AtTheEdge,
         Self::BackOut,
     ];
 
+    /// The program at the tap of a net of `scope`.
+    const fn at_the_tap(scope: Scope) -> Self {
+        match scope {
+            Scope::Cluster => Self::AtTheMachine,
+            Scope::Evpn(_) => Self::AtTheConnectedMachine,
+        }
+    }
+
     const fn name(self) -> &'static str {
         match self {
             Self::AtTheMachine => "at_the_machine",
+            Self::AtTheConnectedMachine => "at_the_connected_machine",
+            Self::FromTheFabric => "from_the_fabric",
+            Self::FromTheNames => "from_the_names",
             Self::FromOtherHosts => "from_other_hosts",
             Self::FromThisHost => "from_this_host",
             Self::AtTheEdge => "at_the_edge",
@@ -121,8 +158,36 @@ pub struct Network {
     pub(crate) netlink: Netlink,
     tunnel: u32,
     device: u32,
+    /// Whether the kernel took the programs for nets of connected networks:
+    /// without them this worker carries the cluster's own nets alone.
+    connected: bool,
+    /// The tunnel device to the fabric, when this host is an endpoint of one
+    /// and the programs for it were taken.
+    fabric: Option<u32>,
+    /// The indexes of the cards named as links to the fabric, as the rules
+    /// for the links were last written with.
+    fabric_links: Vec<u32>,
+    /// Whether the last try to write the links' rules again failed: the
+    /// routes are then to be applied again even when they did not change.
+    links_unwritten: bool,
+    /// The devices for names this program has made or taken and given its
+    /// program, by their routed networks.
+    names_made: BTreeMap<Vni, u32>,
+    /// Whether the devices for names left from an earlier run were looked
+    /// for: once, after which the host's devices are listed only while a
+    /// routed network has a net here or a device for names is the worker's.
+    names_swept: bool,
     /// The machine each address belonged to at the last apply.
     owners: HashMap<Ipv4Addr, String>,
+    /// The addresses that left their machine, whose connections are still to
+    /// be forgotten: walked by the worker outside the network's lock.
+    to_forget: Arc<Mutex<Marks>>,
+    /// Whether the connections the maps kept from before this program
+    /// started were swept: those of no machine the first apply names.
+    swept: bool,
+    /// Whether the sweep may run: once the worker's view has this program's
+    /// own report, so that its routes name every machine that ran here.
+    may_sweep: bool,
     /// The nets here that let nothing out because their rules cannot be
     /// carried out, as the last apply left them.
     pub(crate) shut: crate::shut::Shut,
@@ -130,6 +195,21 @@ pub struct Network {
     /// device it was set up on and the address its net carries. A tap asked
     /// for again as it was set up is left as it is.
     tapped: HashMap<TapName, Tapped>,
+    /// The names of `tapped`, shared with the worker so that it tells which
+    /// taps are made without taking the network's lock.
+    taps_here: Arc<Mutex<BTreeSet<TapName>>>,
+    /// Whether the next pass must apply though the routes are the same but
+    /// for their positions: the links' rules were not written, or a move's
+    /// entry waits for the state to catch up. Read without the lock.
+    again: Arc<std::sync::atomic::AtomicBool>,
+    /// What the connected networks' part of the last apply wrote, with
+    /// positions set aside: an apply that would write the same skips it.
+    connected_applied: Option<ConnectedApplied>,
+    /// How many applies wrote the connected networks' part, for the tests.
+    pub(crate) connected_writes: u64,
+    /// How many entries the last apply left in each of the maps of the
+    /// routes: what a look compares the maps with.
+    written: Vec<(&'static str, usize)>,
     /// The programs' drops by reason, as last asked.
     dropped: Vec<u64>,
     /// The nodes' and this host's own addresses, as the programs see them.
@@ -154,11 +234,35 @@ pub struct Counted {
     pub carried_back: Vec<(&'static str, u64)>,
 }
 
+/// The addresses whose connections are to be forgotten outside the lock:
+/// marked as their machine leaves, and being walked once a job took them,
+/// until it has finished with them.
+#[derive(Debug, Default)]
+pub struct Marks {
+    pub pending: BTreeSet<Ipv4Addr>,
+    pub walking: BTreeSet<Ipv4Addr>,
+}
+
+/// What the connected networks' part of an apply wrote, positions set
+/// aside: the scopes, the scoped nets and their rules, the routed networks
+/// with a net or a tap here (what the devices for names follow) and the
+/// connected networks' ranges.
+#[derive(Debug, PartialEq)]
+struct ConnectedApplied {
+    scopes: HashMap<u32, u8>,
+    scoped: HashMap<maps::Scoped, maps::Net>,
+    scoped_egresses: HashMap<maps::Scoped, maps::Egress>,
+    here: BTreeSet<Vni>,
+    tapped: BTreeSet<Vni>,
+    connected: Vec<ConnectedRoute>,
+}
+
 /// What a tap was set up as: the device's index, its program attached to
 /// that device's ingress and its entry in the taps' map, for `address`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Tapped {
     index: u32,
+    scope: Scope,
     address: Ipv4Addr,
 }
 
@@ -188,6 +292,10 @@ pub(crate) fn no_longer_theirs(
 
 impl Network {
     pub fn open(settings: Settings) -> Result<Self, Error> {
+        Self::open_with(settings, crate::programs())
+    }
+
+    pub(crate) fn open_with(settings: Settings, object: &[u8]) -> Result<Self, Error> {
         if settings.name_servers.len() > MOST_NAME_SERVERS {
             return Err(Error::NameServers(settings.name_servers.len()));
         }
@@ -211,16 +319,32 @@ impl Network {
         )?;
         netlink.add_address(device, settings.gateway)?;
 
-        let taps = settings.pins.join(TAPS);
-        std::fs::create_dir_all(&taps).map_err(|source| Error::File {
-            action: "making",
-            path: taps,
-            source,
-        })?;
+        for directory in [TAPS, NAMES] {
+            let path = settings.pins.join(directory);
+            std::fs::create_dir_all(&path).map_err(|source| Error::File {
+                action: "making",
+                path,
+                source,
+            })?;
+        }
         if !system::is_bpf(&settings.pins)? {
             return Err(Error::NotBpf(settings.pins));
         }
-        let ebpf = load(&settings.pins, crate::programs(), &Program::WORKER)?;
+        let mut ebpf = load(&settings.pins, object, &Program::WORKER)?;
+        let connected = match Program::CONNECTED.iter().try_for_each(|program| {
+            classifier(&mut ebpf, *program)?
+                .load()
+                .map_err(|source| Error::Program {
+                    name: program.name(),
+                    source,
+                })
+        }) {
+            Ok(()) => true,
+            Err(error) => {
+                error!(error = %error, "the kernel refused a program for nets of connected networks: this worker carries the cluster's own nets and no net of a connected network");
+                false
+            }
+        };
         let changes = AddressChanges::subscribe()?;
         let here = netlink.every_address()?;
         let nodes = Arc::new(Mutex::new(Nodes::open(&settings.pins, &here)?));
@@ -236,10 +360,24 @@ impl Network {
             netlink,
             tunnel,
             device,
+            connected,
+            fabric: None,
+            fabric_links: Vec::new(),
+            links_unwritten: false,
+            names_made: BTreeMap::new(),
+            names_swept: false,
             settings,
             owners: HashMap::new(),
+            to_forget: Arc::default(),
+            swept: false,
+            may_sweep: false,
             shut: crate::shut::Shut::default(),
             tapped: HashMap::new(),
+            taps_here: Arc::default(),
+            again: Arc::default(),
+            connected_applied: None,
+            connected_writes: 0,
+            written: Vec::new(),
             dropped: Vec::new(),
             nodes,
             translated: None,
@@ -259,6 +397,7 @@ impl Network {
             Hook::new(device, TcAttachType::Egress, Order::Last),
             &network.settings.pins.join(Program::FromThisHost.name()),
         )?;
+        network.fabric = network.open_fabric()?;
         if let Some(outside) = &network.settings.outside {
             outside::keep(&outside.card)?;
         }
@@ -273,8 +412,192 @@ impl Network {
         Ok(network)
     }
 
+    /// The tunnel device to the fabric, made and given its program when this
+    /// host is an endpoint and the programs for connected networks were
+    /// taken; taken away otherwise. One that cannot be made leaves the worker
+    /// carrying the cluster's own nets and none of a connected network. The
+    /// programs are told either way.
+    fn open_fabric(&mut self) -> Result<Option<u32>, Error> {
+        let pin = self.settings.pins.join(Program::FromTheFabric.name());
+        let made = match (self.settings.endpoint.clone(), self.connected) {
+            (Some(endpoint), true) => match self.make_fabric(&pin, &endpoint) {
+                Ok(device) => {
+                    info!(device, endpoint = %endpoint.address, links = ?endpoint.links, "this host is an endpoint of the fabric");
+                    Some((device, endpoint))
+                }
+                Err(error) => {
+                    error!(error = %error, "the tunnel to the fabric could not be made: nothing is sent into the fabric or taken from it");
+                    None
+                }
+            },
+            (Some(_), false) => {
+                warn!(
+                    "this host is an endpoint of the fabric, but the kernel refused the programs for it: nothing is sent into the fabric or taken from it"
+                );
+                None
+            }
+            (None, _) => None,
+        };
+        if made.is_none() {
+            // A fabric made before left its tunnel or its pin, and its rules;
+            // a host that never had one is left alone, nft not run at all.
+            // The rules go first, while the tunnel or the pin still says a
+            // fabric was here: a stop after them leaves the tunnel or the pin,
+            // so the next start sees it and takes the rest away.
+            let had = system::index(FABRIC_TUNNEL).is_some() || pin.exists();
+            if had {
+                boundary::remove()?;
+            }
+            if let Some(index) = system::index(FABRIC_TUNNEL) {
+                self.netlink.remove(index)?;
+            }
+            unpin(&pin)?;
+        }
+        let fabric = match &made {
+            Some((device, endpoint)) => maps::Fabric {
+                device: *device,
+                endpoint: endpoint.address.octets(),
+                router: endpoint.router,
+                _pad: [0; 2],
+            },
+            None => maps::Fabric {
+                device: 0,
+                endpoint: [0; 4],
+                router: [0; 6],
+                _pad: [0; 2],
+            },
+        };
+        let failed = |source| Error::Map {
+            name: names::FABRIC,
+            source,
+        };
+        let map = self
+            .ebpf
+            .map_mut(names::FABRIC)
+            .ok_or(Error::NoMap(names::FABRIC))?;
+        let mut array: Array<&mut MapData, maps::Fabric> = Array::try_from(map).map_err(failed)?;
+        array.set(0, &fabric, 0).map_err(failed)?;
+        Ok(made.map(|(device, _)| device))
+    }
+
+    /// Makes the tunnel to the fabric, or keeps the one there when it is
+    /// made as asked: the host's links kept for the fabric's own first, and
+    /// its program attached before it is brought up, so that nothing from the
+    /// fabric enters the host without either.
+    fn make_fabric(&mut self, pin: &Path, endpoint: &Endpoint) -> Result<u32, Error> {
+        if endpoint.links.is_empty() {
+            return Err(Error::NoLinks);
+        }
+        let indexes = links_now(&endpoint.links);
+        boundary::keep(endpoint.address, &endpoint.links, &indexes)?;
+        boundary::look_at_the_hosts_rules();
+        self.fabric_links = indexes;
+        let kind = Kind::Fabric { port: VXLAN_PORT };
+        if let Some(index) = system::index(FABRIC_TUNNEL)
+            && !self.netlink.is_made_as(index, kind)?
+        {
+            warn!(
+                index,
+                "the tunnel to the fabric is not made as asked: made anew"
+            );
+            self.netlink.remove(index)?;
+        }
+        self.netlink.make(FABRIC_TUNNEL, kind)?;
+        let index = system::index(FABRIC_TUNNEL).ok_or(Error::FabricPort)?;
+        quiet(&mut self.netlink, index);
+        attach(
+            &mut self.ebpf,
+            Program::FromTheFabric,
+            Hook::new(index, TcAttachType::Ingress, Order::Last),
+            pin,
+        )?;
+        self.netlink.set(index, Change::Up)?;
+        Ok(index)
+    }
+
+    /// Whether the routes are to be applied again though they did not
+    /// change: the last try to write the links' rules again failed.
+    pub fn wants_again(&self) -> bool {
+        self.again.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Whether tap `name` carries a net here: from the moment it is set up
+    /// for its machine until it is taken away.
+    pub fn is_tapped(&self, name: &TapName) -> bool {
+        self.tapped.contains_key(name)
+    }
+
+    /// The names of the taps made, as a set the caller reads without the
+    /// network's lock; kept as taps are made and taken away.
+    pub fn taps_here(&self) -> Arc<Mutex<BTreeSet<TapName>>> {
+        Arc::clone(&self.taps_here)
+    }
+
+    /// Whether the next pass must apply whatever the routes: read without
+    /// the network's lock.
+    pub fn again(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.again)
+    }
+
+    /// What of the last apply is no longer on the host, if anything: a map
+    /// of the routes holding another number of entries than it left (one
+    /// emptied behind the worker), a card named as a link to the fabric that
+    /// the links' rules were not written for (one remade), or a device for
+    /// names that is gone. Each pass applied everything before passes
+    /// applied only what changed, which mended these by the way; a look
+    /// asks this instead.
+    pub fn drifted(&mut self) -> Result<Option<String>, Error> {
+        for (name, written) in self.written.clone() {
+            let there = match name {
+                names::NETS => count::<Address, maps::Net>(&mut self.ebpf, name)?,
+                names::EGRESS => count::<Address, maps::Egress>(&mut self.ebpf, name)?,
+                names::HOSTS => count::<Address, maps::Host>(&mut self.ebpf, name)?,
+                names::SERVICES => count::<Address, u8>(&mut self.ebpf, name)?,
+                names::SCOPED_NETS => count::<maps::Scoped, maps::Net>(&mut self.ebpf, name)?,
+                names::SCOPED_EGRESS => count::<maps::Scoped, maps::Egress>(&mut self.ebpf, name)?,
+                _ => written,
+            };
+            if there != written {
+                return Ok(Some(format!(
+                    "the map {name} holds {there} entries where the last apply left {written}"
+                )));
+            }
+        }
+        if let (Some(_), Some(endpoint)) = (self.fabric, &self.settings.endpoint)
+            && let Some(card) = endpoint.links.iter().find(|link| {
+                system::index(link.as_str())
+                    .is_some_and(|index| !self.fabric_links.contains(&index))
+            })
+        {
+            return Ok(Some(format!(
+                "the link {card} is a card the links' rules were not written for"
+            )));
+        }
+        for (vni, index) in &self.names_made {
+            if system::index(&naming::device(*vni)) != Some(*index) {
+                return Ok(Some(format!(
+                    "the device for names of routed network {vni} is gone"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Has the next pass apply everything, the connected networks' part
+    /// too, whatever the routes: after drifted() found something.
+    pub fn redo(&mut self) {
+        self.connected_applied = None;
+        self.again.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn share_taps(&self) {
+        if let Ok(mut here) = self.taps_here.lock() {
+            *here = self.tapped.keys().cloned().collect();
+        }
     }
 
     fn configure(&mut self) -> Result<(), Error> {
@@ -362,29 +685,30 @@ impl Network {
     /// map. A tap set up here as asked, on the device that is there now, is
     /// left as it is: nothing is set or attached again. A tap set up here on
     /// a device that is gone since has that device's entry taken away.
-    pub fn tap(&mut self, name: &TapName, address: Ipv4Addr) -> Result<u32, Error> {
+    pub fn tap(&mut self, name: &TapName, scope: Scope, address: Ipv4Addr) -> Result<u32, Error> {
+        if let Scope::Evpn(vni) = scope
+            && !self.connected
+        {
+            return Err(Error::NoConnectedScopes { vni, address });
+        }
         let started = std::time::Instant::now();
         let there = system::index(name.as_str());
         if let Some(tapped) = self.tapped.get(name)
             && tapped.address == address
+            && tapped.scope == scope
             && there == Some(tapped.index)
         {
             system::unchecked(name.as_str());
-            info!(tap = %name, index = tapped.index, %address, took_us = started.elapsed().as_micros(), "the tap carries its net as it was set up: nothing is done again");
-            return Ok(tapped.index);
+            let index = tapped.index;
+            info!(tap = %name, index, ?scope, %address, took_us = started.elapsed().as_micros(), "the tap carries its net as it was set up: nothing is done again");
+            self.names_with(name, scope)?;
+            return Ok(index);
         }
         if let Some(before) = self.tapped.remove(name)
             && there != Some(before.index)
         {
-            match table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?.remove(&before.index) {
-                Ok(()) | Err(MapError::KeyNotFound) => {}
-                Err(source) => {
-                    return Err(Error::Map {
-                        name: names::TAPS,
-                        source,
-                    });
-                }
-            }
+            self.share_taps();
+            self.forget_tap(before.index)?;
         }
         if there.is_none() {
             system::make_tap(name)?;
@@ -403,27 +727,61 @@ impl Network {
         let pin = self.settings.pins.join(TAPS).join(name.as_str());
         attach(
             &mut self.ebpf,
-            Program::AtTheMachine,
+            Program::at_the_tap(scope),
             Hook::new(index, TcAttachType::Ingress, Order::Last),
             &pin,
         )?;
-        table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?
-            .insert(
-                &index,
-                &maps::Tap {
-                    address: address.octets(),
-                },
-                0,
-            )
-            .map_err(|source| Error::Map {
-                name: names::TAPS,
-                source,
-            })?;
-        self.tapped.insert(name.clone(), Tapped { index, address });
+        match scope {
+            Scope::Cluster => {
+                forget::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS, &index)?;
+            }
+            Scope::Evpn(_) => forget::<u32, maps::Tap>(&mut self.ebpf, names::TAPS, &index)?,
+        }
+        match scope {
+            Scope::Cluster => table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?
+                .insert(
+                    &index,
+                    &maps::Tap {
+                        address: address.octets(),
+                    },
+                    0,
+                )
+                .map_err(|source| Error::Map {
+                    name: names::TAPS,
+                    source,
+                })?,
+            Scope::Evpn(vni) => table::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS)?
+                .insert(
+                    &index,
+                    &maps::Scoped {
+                        vni: vni.get(),
+                        address: address.octets(),
+                    },
+                    0,
+                )
+                .map_err(|source| Error::Map {
+                    name: names::SCOPED_TAPS,
+                    source,
+                })?,
+        }
+        self.tapped.insert(
+            name.clone(),
+            Tapped {
+                index,
+                scope,
+                address,
+            },
+        );
+        self.share_taps();
+        self.point_at(scope, address, index)?;
+        // A pass with the same routes applies nothing: this one must, so that
+        // whatever else was written for the tap's old index is written anew.
+        self.again.store(true, std::sync::atomic::Ordering::SeqCst);
         let attached = started.elapsed();
         info!(
             tap = %name,
             index,
+            ?scope,
             %address,
             made = there.is_none(),
             made_us = made.as_micros(),
@@ -431,6 +789,11 @@ impl Network {
             attach_us = attached.saturating_sub(set).as_micros(),
             "the tap carries its net"
         );
+        // The device for names of a routed network comes with the first tap
+        // of it here, not with the apply that places a net here: a machine
+        // that moves here is tapped as it is expected, and the switch's
+        // apply then finds the device made.
+        self.names_with(name, scope)?;
         Ok(index)
     }
 
@@ -443,19 +806,264 @@ impl Network {
         Ok(())
     }
 
-    pub fn untap(&mut self, name: &TapName) -> Result<(), Error> {
-        self.tapped.remove(name);
-        if let Some(index) = system::index(name.as_str()) {
-            let removed = table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?.remove(&index);
-            match removed {
-                Ok(()) | Err(MapError::KeyNotFound) => {}
-                Err(source) => {
-                    return Err(Error::Map {
-                        name: names::TAPS,
+    /// Takes device `index` out of both maps of taps.
+    /// Points the net at `address` on this worker at the tap of `index`, at
+    /// once: a machine stopped and started again, woken, moved back or whose
+    /// net is plugged in again comes back with the same address on a new tap,
+    /// and its routes, the same as before, would leave the net written for
+    /// the tap that is gone until something else changes.
+    fn point_at(&mut self, scope: Scope, address: Ipv4Addr, index: u32) -> Result<(), Error> {
+        let pointed = |net: maps::Net| {
+            (net.kind == maps::place::HERE && net.place != index).then_some(maps::Net {
+                place: index,
+                ..net
+            })
+        };
+        match scope {
+            Scope::Cluster => {
+                let mut nets = table::<Address, maps::Net>(&mut self.ebpf, names::NETS)?;
+                let key = address.octets();
+                if let Some(net) = nets.get(&key, 0).ok().and_then(pointed) {
+                    nets.insert(&key, &net, 0).map_err(|source| Error::Map {
+                        name: names::NETS,
                         source,
-                    });
+                    })?;
+                    info!(%address, index, "the net is pointed at its new tap");
                 }
             }
+            Scope::Evpn(vni) => {
+                let mut nets =
+                    table::<maps::Scoped, maps::Net>(&mut self.ebpf, names::SCOPED_NETS)?;
+                let key = maps::Scoped {
+                    vni: vni.get(),
+                    address: address.octets(),
+                };
+                if let Some(net) = nets.get(&key, 0).ok().and_then(pointed) {
+                    nets.insert(&key, &net, 0).map_err(|source| Error::Map {
+                        name: names::SCOPED_NETS,
+                        source,
+                    })?;
+                    info!(%address, index, vni = vni.get(), "the net is pointed at its new tap");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_tap(&mut self, index: u32) -> Result<(), Error> {
+        forget::<u32, maps::Tap>(&mut self.ebpf, names::TAPS, &index)?;
+        forget::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS, &index)
+    }
+
+    /// Has a device for names for each routed network of `here`, those with a
+    /// net on this worker, and for no other: made with the first net, taken
+    /// away after the last. The maps say which device is which routed
+    /// network's, for those that are the worker's own and have its program.
+    /// Has a device for names for each routed network of `here` or of a tap
+    /// here: made with the first tap of it (see [`Network::tap`]) or the
+    /// first net placed here, and taken away once neither is left.
+    fn bring_names(&mut self, here: &BTreeSet<Vni>) -> Result<(), Error> {
+        let mut wanted = here.clone();
+        wanted.extend(
+            self.tapped
+                .values()
+                .filter_map(|tapped| match tapped.scope {
+                    Scope::Evpn(vni) => Some(vni),
+                    Scope::Cluster => None,
+                }),
+        );
+        let here = &wanted;
+        if !self.connected || (self.names_swept && here.is_empty() && self.names_made.is_empty()) {
+            return Ok(());
+        }
+        let there = naming::there(&mut self.netlink)?;
+        self.names_swept = true;
+        let (_, stale) = naming::changes(here, &there);
+        for (vni, index) in stale {
+            naming::remove(
+                &mut self.netlink,
+                vni,
+                index,
+                &self.settings.pins.join(NAMES),
+            )?;
+            self.names_made.remove(&vni);
+        }
+        self.names_made
+            .retain(|vni, index| there.get(vni) == Some(index) && here.contains(vni));
+        for vni in here {
+            if !self.names_made.contains_key(vni) {
+                self.make_names(*vni);
+            }
+        }
+        self.write_names()
+    }
+
+    /// Has the device for names of the routed network of `scope` with a tap
+    /// of it, `name`: made when the worker has none for it, or when the one
+    /// it made is no longer the host's device of that name (taken away from
+    /// outside), not waiting for the next apply.
+    fn names_with(&mut self, name: &TapName, scope: Scope) -> Result<(), Error> {
+        // Result kept for the callers' ? : nothing here fails a tap.
+        let Scope::Evpn(vni) = scope else {
+            return Ok(());
+        };
+        if !self.connected {
+            return Ok(());
+        }
+        let there = system::index(&naming::device(vni));
+        if let Some(made) = self.names_made.get(&vni).copied() {
+            if there == Some(made) {
+                return Ok(());
+            }
+            warn!(%vni, "the device for names of a routed network is gone from the host: it is made again");
+            self.names_made.remove(&vni);
+        }
+        let started = std::time::Instant::now();
+        self.make_names(vni);
+        // Names never fail a tap, nor so a move: what cannot be written now
+        // is written by the next apply, which says it if it fails again.
+        if let Err(error) = self.write_names() {
+            warn!(%vni, error = %error, "which device answers names of a routed network is not written yet: the next apply writes it");
+        }
+        info!(tap = %name, %vni, took_us = started.elapsed().as_micros(), "the device for names of a routed network is made with a tap of it here");
+        Ok(())
+    }
+
+    /// Makes the device for names of `vni`, or takes the worker's own that
+    /// is there, and gives it its program: named in `names_made` once it is
+    /// ready. One that cannot be made is said, and its names go unanswered.
+    fn make_names(&mut self, vni: Vni) {
+        let pin = self.settings.pins.join(NAMES).join(naming::device(vni));
+        let ebpf = &mut self.ebpf;
+        let made = naming::make(
+            &mut self.netlink,
+            vni,
+            maps::hardware(self.settings.gateway.octets()),
+            self.settings.mtu,
+            |index| {
+                attach(
+                    ebpf,
+                    Program::FromTheNames,
+                    Hook::new(index, TcAttachType::Egress, Order::Last),
+                    &pin,
+                )
+            },
+        );
+        match made {
+            Ok(naming::Made::Ready(index)) => {
+                self.names_made.insert(vni, index);
+            }
+            Ok(naming::Made::NotOurs) => {}
+            Err(error) => {
+                error!(%vni, error = %error, "the device for names of a routed network with a net here could not be made: its names are not answered here");
+            }
+        }
+    }
+
+    /// Writes which device for names is which routed network's, as
+    /// `names_made` has them.
+    fn write_names(&mut self) -> Result<(), Error> {
+        let devices: HashMap<u32, u32> = self
+            .names_made
+            .iter()
+            .map(|(vni, index)| (vni.get(), *index))
+            .collect();
+        let scopes: HashMap<u32, u32> = devices.iter().map(|(vni, index)| (*index, *vni)).collect();
+        bring(
+            &mut self.ebpf,
+            names::NAMES_DEVICES,
+            &devices,
+            entries::always,
+        )?;
+        bring(
+            &mut self.ebpf,
+            names::NAMES_SCOPES,
+            &scopes,
+            entries::always,
+        )
+    }
+
+    /// Has the ranges of the connected networks be what `connected` says.
+    fn bring_ranges(&mut self, connected: &[ConnectedRoute]) -> Result<(), Error> {
+        let failed = |source| Error::Map {
+            name: names::RANGES,
+            source,
+        };
+        let map = self
+            .ebpf
+            .map_mut(names::RANGES)
+            .ok_or(Error::NoMap(names::RANGES))?;
+        let mut ranges: LpmTrie<&mut MapData, maps::Range, u64> =
+            LpmTrie::try_from(map).map_err(failed)?;
+        let wanted: HashMap<(u32, maps::Range), u64> = connected
+            .iter()
+            .map(|connected| {
+                let range = maps::Range {
+                    vni: connected.vni.get(),
+                    address: connected.range.address().octets(),
+                };
+                (
+                    (32 + u32::from(connected.range.prefix()), range),
+                    entries::number(&connected.network),
+                )
+            })
+            .collect();
+        let held: Vec<(u32, maps::Range)> = ranges
+            .keys()
+            .map(|key| key.map(|key| (key.prefix_len(), key.data())))
+            .collect::<Result<_, _>>()
+            .map_err(failed)?;
+        for ((length, range), network) in &wanted {
+            ranges
+                .insert(&Key::new(*length, *range), network, 0)
+                .map_err(failed)?;
+        }
+        for (length, range) in held.iter().filter(|key| !wanted.contains_key(key)) {
+            match ranges.remove(&Key::new(*length, *range)) {
+                Ok(()) | Err(MapError::KeyNotFound) => {}
+                Err(source) => return Err(failed(source)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Forgets when a net of a connected network was last seen, for every
+    /// such net but those of `kept`.
+    fn forget_seen_but(&mut self, kept: &HashMap<maps::Scoped, maps::Net>) -> Result<(), Error> {
+        let seen: Vec<maps::Scoped> =
+            table::<maps::Scoped, u64>(&mut self.ebpf, names::SCOPED_SEEN)?
+                .keys()
+                .collect::<Result<_, _>>()
+                .map_err(|source| Error::Map {
+                    name: names::SCOPED_SEEN,
+                    source,
+                })?;
+        for at in seen.iter().filter(|at| !kept.contains_key(at)) {
+            forget::<maps::Scoped, u64>(&mut self.ebpf, names::SCOPED_SEEN, at)?;
+        }
+        Ok(())
+    }
+
+    pub fn untap(&mut self, name: &TapName) -> Result<(), Error> {
+        if let Some(Tapped {
+            scope: Scope::Evpn(vni),
+            address,
+            ..
+        }) = self.tapped.remove(name)
+        {
+            let at = maps::Scoped {
+                vni: vni.get(),
+                address: address.octets(),
+            };
+            forget::<maps::Scoped, u64>(&mut self.ebpf, names::SCOPED_SEEN, &at)?;
+        }
+        // The next pass applies, though the routes are the same: a routed
+        // network may need no device for names any more, and whatever was
+        // written for the tap's index is written anew.
+        self.again.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.share_taps();
+        if let Some(index) = system::index(name.as_str()) {
+            self.forget_tap(index)?;
             self.netlink.remove(index)?;
         }
         unpin(&self.settings.pins.join(TAPS).join(name.as_str()))?;
@@ -470,6 +1078,31 @@ impl Network {
                 .ok_or_else(|| Error::NoTap(tap.clone())),
             Place::On { worker } => Ok(Located::There { worker: *worker }),
         }
+    }
+
+    /// Writes the rules for the links again when the cards named as links
+    /// are not the ones they were written with: renamed, or made anew. A
+    /// card that was a link stays one by its index for as long as it is
+    /// there, whatever it is called now, so a renamed link never passes
+    /// anything on.
+    pub(crate) fn keep_the_links(&mut self) -> Result<(), Error> {
+        let (Some(_), Some(endpoint)) = (self.fabric, &self.settings.endpoint) else {
+            return Ok(());
+        };
+        let named = links_now(&endpoint.links);
+        let kept = self
+            .fabric_links
+            .iter()
+            .copied()
+            .filter(|index| system::name(*index).is_some() && !named.contains(index));
+        let mut now: Vec<u32> = named.iter().copied().chain(kept).collect();
+        now.sort_unstable();
+        if now != self.fabric_links {
+            boundary::keep(endpoint.address, &endpoint.links, &now)?;
+            info!(before = ?self.fabric_links, now = ?now, "the links to the fabric are other cards than they were: their rules are written again");
+            self.fabric_links = now;
+        }
+        Ok(())
     }
 
     /// The outside card and the nets its translation was last written for:
@@ -493,11 +1126,21 @@ impl Network {
 
     pub fn apply(&mut self, routes: &Routes) -> Result<(), Error> {
         let started = std::time::Instant::now();
+        self.links_unwritten = match self.keep_the_links() {
+            Ok(()) => false,
+            Err(error) => {
+                error!(error = %error, "the rules for the links to the fabric are not written again: they stand as they were, closed to the cards they were written for, and the routes are applied all the same, and tried again at the next pass");
+                true
+            }
+        };
         if self.edge.is_none() && !routes.public.is_empty() {
             return Err(Error::NoEdge);
         }
         let public = entries::public_ports(&routes.public)?;
         let mut nets = HashMap::new();
+        let mut scoped = HashMap::new();
+        let mut scoped_egresses = HashMap::new();
+        let mut scoped_closed = Vec::new();
         let mut located_nets = Vec::new();
         let mut untapped = None;
         for net in &routes.nets {
@@ -510,13 +1153,29 @@ impl Network {
                 }
                 Err(error) => return Err(error),
             };
-            nets.insert(
-                address,
-                entries::net(entries::number(&net.network), located, net.at, false),
-            );
-            located_nets.push(net);
+            let located = self.never_here_by_another(located);
+            let entry = entries::net(entries::number(&net.network), located, net.at, false);
+            match net.scope {
+                Scope::Cluster => {
+                    nets.insert(address, entry);
+                    located_nets.push(net);
+                }
+                Scope::Evpn(vni) => {
+                    let at = maps::Scoped {
+                        vni: vni.get(),
+                        address,
+                    };
+                    scoped.insert(at, entry);
+                    let egress = entries::egress(net.address, &net.egress).unwrap_or_else(|why| {
+                        scoped_closed.push(entries::Closed { net, why });
+                        entries::closed()
+                    });
+                    scoped_egresses.insert(at, egress);
+                }
+            }
         }
-        let (egresses, closed) = entries::egresses(located_nets);
+        let (egresses, mut closed) = entries::egresses(located_nets);
+        closed.append(&mut scoped_closed);
         self.shut.say(&closed);
         let this = maps::Host {
             underlay: self.settings.underlay.octets(),
@@ -546,13 +1205,68 @@ impl Network {
             .map(|address| (address.octets(), 1))
             .collect();
         bring(&mut self.ebpf, names::NETS, &nets, entries::replaces)?;
-        let gone = no_longer_theirs(&self.owners, &routes.nets);
-        if !gone.is_empty() {
-            let forgotten = self.forget_connections_of(&gone)?;
-            info!(addresses = ?gone, forgotten, "the connections of addresses that left their machine are forgotten");
-        }
-        self.owners = routes
+        let own: Vec<NetRoute> = routes
             .nets
+            .iter()
+            .filter(|net| net.scope == Scope::Cluster)
+            .cloned()
+            .collect();
+        let gone = no_longer_theirs(&self.owners, &own);
+        // An address another machine has now is forgotten at once: its new
+        // owner's connections cannot be told from the old one's later. One
+        // that no machine has is marked, and its connections are walked and
+        // forgotten outside the lock (forget_connection), never once a new
+        // owner has it.
+        let (passed_on, left): (Vec<Ipv4Addr>, Vec<Ipv4Addr>) = gone.iter().partition(|address| {
+            own.iter()
+                .any(|net| net.address == **address && !net.owner.is_empty())
+        });
+        let owned: BTreeSet<Ipv4Addr> = own
+            .iter()
+            .filter(|net| !net.owner.is_empty())
+            .map(|net| net.address)
+            .collect();
+        // An address marked, or being walked, that a machine has again is
+        // forgotten at once as well: the walk would keep every connection
+        // of it, the old machine's with the new one's.
+        let mut at_once = passed_on;
+        if let Ok(mut marks) = self.to_forget.lock() {
+            let again: Vec<Ipv4Addr> = marks
+                .pending
+                .iter()
+                .chain(&marks.walking)
+                .filter(|address| owned.contains(address))
+                .copied()
+                .collect();
+            for address in &again {
+                marks.pending.remove(address);
+                marks.walking.remove(address);
+            }
+            at_once.extend(again);
+            marks.pending.extend(left.iter().copied());
+        }
+        at_once.sort_unstable();
+        at_once.dedup();
+        if !at_once.is_empty() {
+            let forgotten = self.forget_connections_of(&at_once)?;
+            info!(addresses = ?at_once, forgotten, "the connections of addresses another machine has now are forgotten");
+        }
+        if !left.is_empty() {
+            debug!(addresses = ?left, "the connections of addresses that left their machine are to be forgotten");
+        }
+        // The maps outlive the program, and marks do not: what they keep of
+        // a machine the first apply does not name is forgotten once, here.
+        if self.may_sweep && !self.swept {
+            let swept = self.forget_connections_but(&owned)?;
+            self.swept = true;
+            if swept > 0 {
+                info!(
+                    swept,
+                    "the connections kept from before this program started of machines no longer here are forgotten"
+                );
+            }
+        }
+        self.owners = own
             .iter()
             .filter(|net| !net.owner.is_empty())
             .map(|net| (net.address, net.owner.clone()))
@@ -588,8 +1302,7 @@ impl Network {
             .into_iter()
             .map(|address| (address, ()))
             .collect();
-        let wanted: HashMap<Ipv4Addr, ()> =
-            routes.nets.iter().map(|net| (net.address, ())).collect();
+        let wanted: HashMap<Ipv4Addr, ()> = own.iter().map(|net| (net.address, ())).collect();
         let changes = entries::changes(&routed, &wanted, entries::always);
         for (address, ()) in &changes.put {
             self.netlink
@@ -628,7 +1341,10 @@ impl Network {
         );
         let linked = started.elapsed();
         if self.settings.outside.is_some() {
-            let nets: BTreeSet<Ipv4Addr> = routes.nets.iter().map(|net| net.address).collect();
+            // The cluster's own nets alone: a net of a connected network never
+            // leaves by the outside card. Written only when they change, so a
+            // move's apply, which changes no address, runs no nft.
+            let nets: BTreeSet<Ipv4Addr> = own.iter().map(|net| net.address).collect();
             if self.translated.as_ref() != Some(&nets) {
                 self.translated = None;
                 self.translations += 1;
@@ -636,14 +1352,96 @@ impl Network {
                 self.translated = Some(nets);
             }
         }
+        let translated_at = started.elapsed();
+        let here: BTreeSet<Vni> = routes
+            .nets
+            .iter()
+            .filter(|net| matches!(net.place, Place::Here { .. }))
+            .filter_map(|net| match net.scope {
+                Scope::Evpn(vni) => Some(vni),
+                Scope::Cluster => None,
+            })
+            .collect();
+        let scopes: HashMap<u32, u8> = routes
+            .connected
+            .iter()
+            .map(|connected| (connected.vni.get(), 1))
+            .collect();
+        let applied = ConnectedApplied {
+            scopes: scopes.clone(),
+            scoped: scoped
+                .iter()
+                .map(|(at, net)| (*at, maps::Net { at: 0, ..*net }))
+                .collect(),
+            scoped_egresses: scoped_egresses.clone(),
+            here: here.clone(),
+            tapped: self
+                .tapped
+                .values()
+                .filter_map(|tapped| match tapped.scope {
+                    Scope::Evpn(vni) => Some(vni),
+                    Scope::Cluster => None,
+                })
+                .collect(),
+            connected: routes.connected.clone(),
+        };
+        // What the connected networks need is written only when it is not
+        // what the last apply wrote: an apply that changes none of it, as
+        // most do, spends nothing on it.
+        // A moved scoped entry waits for an apply of the state that has it
+        // there, which only bringing the scoped nets gives: while one waits,
+        // the connected part is written whatever else is the same.
+        let scoped_pending = moved_pending::<maps::Scoped>(&mut self.ebpf, names::SCOPED_NETS)?;
+        if scoped_pending || self.connected_applied.as_ref() != Some(&applied) {
+            self.connected_applied = None;
+            self.connected_writes += 1;
+            // The scopes before their nets: a net of a scope not yet known
+            // is dropped as of no scope, by what comes from the fabric for it.
+            bring(&mut self.ebpf, names::SCOPES, &scopes, entries::always)?;
+            bring(
+                &mut self.ebpf,
+                names::SCOPED_NETS,
+                &scoped,
+                entries::replaces,
+            )?;
+            bring(
+                &mut self.ebpf,
+                names::SCOPED_EGRESS,
+                &scoped_egresses,
+                entries::always,
+            )?;
+            self.forget_seen_but(&scoped)?;
+            self.bring_names(&here)?;
+            self.bring_ranges(&routes.connected)?;
+            self.connected_applied = Some(applied);
+        }
+        self.written = vec![
+            (names::NETS, nets.len()),
+            (names::EGRESS, egresses.len()),
+            (names::HOSTS, hosts.len()),
+            (names::SERVICES, services.len()),
+            (names::SCOPED_NETS, scoped.len()),
+            (names::SCOPED_EGRESS, scoped_egresses.len()),
+        ];
+        let pending = moved_pending::<Address>(&mut self.ebpf, names::NETS)?
+            || moved_pending::<maps::Scoped>(&mut self.ebpf, names::SCOPED_NETS)?;
+        // Until the start's sweep has run, every pass applies: the view's
+        // following comes with no change of route, and an address freed
+        // before the stop and given out again later would keep its old
+        // owner's connections if the sweep waited for that change.
+        self.again.store(
+            self.links_unwritten || pending || !self.swept,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         let took = started.elapsed();
         if took > SLOW_APPLY {
             info!(
                 took_us = took.as_micros(),
                 maps_us = mapped.as_micros(),
                 netlink_us = linked.saturating_sub(mapped).as_micros(),
-                nft_us = took.saturating_sub(linked).as_micros(),
-                "an apply took long, and held the network's lock as long: its maps, its routes and addresses, its nft"
+                nft_us = translated_at.saturating_sub(linked).as_micros(),
+                connected_us = took.saturating_sub(translated_at).as_micros(),
+                "an apply took long, and held the network's lock as long: its maps, its routes and addresses, its nft, its connected networks' maps and devices for names"
             );
         }
         match untapped {
@@ -652,27 +1450,119 @@ impl Network {
         }
     }
 
-    pub fn moved(&mut self, address: Ipv4Addr, place: &Place, at: Position) -> Result<(), Error> {
-        let located = Self::locate(place)?;
-        let failed = |source| Error::Map {
-            name: names::NETS,
-            source,
+    pub fn moved(
+        &mut self,
+        scope: Scope,
+        address: Ipv4Addr,
+        place: &Place,
+        at: Position,
+    ) -> Result<(), Error> {
+        let located = match Self::locate(place)? {
+            Located::There { worker }
+                if worker == self.settings.underlay || worker == self.settings.this =>
+            {
+                return Err(Error::MovedHere(address));
+            }
+            located => located,
         };
-        let mut nets = table::<Address, maps::Net>(&mut self.ebpf, names::NETS)?;
-        let network = match nets.get(&address.octets(), 0) {
-            Ok(net) => net.network,
-            Err(MapError::KeyNotFound) => return Err(Error::NoNet(address)),
-            Err(source) => return Err(failed(source)),
-        };
-        let entry = entries::net(network, located, at, true);
-        nets.insert(&address.octets(), &entry, 0).map_err(failed)?;
-        info!(%address, ?place, at = at.0, "the net moved");
+        match scope {
+            Scope::Cluster => {
+                moved_in::<Address>(&mut self.ebpf, names::NETS, address.octets(), located, at)
+            }
+            Scope::Evpn(vni) => moved_in(
+                &mut self.ebpf,
+                names::SCOPED_NETS,
+                maps::Scoped {
+                    vni: vni.get(),
+                    address: address.octets(),
+                },
+                located,
+                at,
+            ),
+        }
+        .map_err(|error| match error {
+            MovedError::NoNet => Error::NoNet(address),
+            MovedError::Map(error) => error,
+        })?;
+        // Its entry waits for the state to catch up, which only an apply
+        // brings: the next passes apply until none waits.
+        self.again.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Scope::Evpn(_) = scope {
+            self.connected_applied = None;
+        }
+        info!(?scope, %address, ?place, at = at.0, "the net moved");
         Ok(())
+    }
+
+    /// Where a net is, as an entry may say it: never on another worker at
+    /// this worker's own address, which would send its packets back here
+    /// for good. A net said to be there is here at no tap, and so reached by
+    /// nothing until its tap is set.
+    fn never_here_by_another(&self, located: Located) -> Located {
+        match located {
+            Located::There { worker }
+                if worker == self.settings.underlay || worker == self.settings.this =>
+            {
+                warn!(%worker, "a net said to be on another worker at this worker's own address is kept as on no worker");
+                Located::Nowhere
+            }
+            located => located,
+        }
     }
 
     /// Forgets every connection this worker keeps for the machines at
     /// `addresses`: its public flows, the flows it opened, and those left
     /// behind. Says how many entries went.
+    /// The addresses that left their machine whose connections are still to
+    /// be forgotten, as a set the caller takes without the network's lock.
+    pub fn to_forget(&self) -> Arc<Mutex<Marks>> {
+        Arc::clone(&self.to_forget)
+    }
+
+    /// Forgets one connection the programs keep, `key` of the map `map`,
+    /// unless its machine's address has an owner again: a forget that runs
+    /// late never takes a new owner's connections. Whether it forgot it.
+    pub fn forget_connection(&mut self, map: &str, key: maps::FlowKey) -> Result<bool, Error> {
+        if self.owners.contains_key(&Ipv4Addr::from(key.machine)) {
+            return Ok(false);
+        }
+        let removed = match map {
+            names::FLOWS => forget_one::<maps::Through>(&mut self.ebpf, names::FLOWS, &key)?,
+            names::ANSWERS => forget_one::<maps::Back>(&mut self.ebpf, names::ANSWERS, &key)?,
+            names::OPENED => forget_one::<u64>(&mut self.ebpf, names::OPENED, &key)?,
+            names::LEFT => forget_one::<maps::Left>(&mut self.ebpf, names::LEFT, &key)?,
+            _ => false,
+        };
+        Ok(removed)
+    }
+
+    /// Lets the next apply sweep the connections kept from before this
+    /// program of machines it does not name: once the worker's view follows
+    /// the cluster (it has this program's own report).
+    pub fn may_sweep(&mut self) {
+        self.may_sweep = true;
+    }
+
+    /// Forgets every connection of a machine whose address is not one of
+    /// `kept`.
+    fn forget_connections_but(&mut self, kept: &BTreeSet<Ipv4Addr>) -> Result<usize, Error> {
+        let machines: Vec<Address> = [names::FLOWS, names::ANSWERS, names::OPENED, names::LEFT]
+            .into_iter()
+            .map(|name| machines_in(&mut self.ebpf, name))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .filter(|machine| !kept.contains(&Ipv4Addr::from(*machine)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if machines.is_empty() {
+            return Ok(0);
+        }
+        let addresses: Vec<Ipv4Addr> = machines.into_iter().map(Ipv4Addr::from).collect();
+        self.forget_connections_of(&addresses)
+    }
+
     pub fn forget_connections_of(&mut self, addresses: &[Ipv4Addr]) -> Result<usize, Error> {
         let machines: Vec<Address> = addresses.iter().map(Ipv4Addr::octets).collect();
         Ok(
@@ -941,7 +1831,7 @@ impl Network {
         Ok(removed)
     }
 
-    pub fn seen(&mut self) -> Result<Vec<(Ipv4Addr, Duration)>, Error> {
+    pub fn seen(&mut self) -> Result<Vec<(Scope, Ipv4Addr, Duration)>, Error> {
         let taps: Vec<Address> = table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?
             .iter()
             .map(|entry| entry.map(|(_, tap)| tap.address))
@@ -950,28 +1840,40 @@ impl Network {
                 name: names::TAPS,
                 source,
             })?;
-        let seen = table::<Address, u64>(&mut self.ebpf, names::SEEN)?;
+        let scoped: Vec<maps::Scoped> =
+            table::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS)?
+                .iter()
+                .map(|entry| entry.map(|(_, tap)| tap))
+                .collect::<Result<_, _>>()
+                .map_err(|source| Error::Map {
+                    name: names::SCOPED_TAPS,
+                    source,
+                })?;
         let now = system::monotonic();
-        let mut ago = Vec::with_capacity(taps.len());
+        let ago = |at: u64| now.saturating_sub(Duration::from_nanos(at));
+        let mut seen = Vec::with_capacity(taps.len() + scoped.len());
+        let own = table::<Address, u64>(&mut self.ebpf, names::SEEN)?;
         for address in taps {
-            match seen.get(&address, 0) {
-                Ok(at) => ago.push((
-                    Ipv4Addr::from(address),
-                    now.saturating_sub(Duration::from_nanos(at)),
-                )),
-                Err(MapError::KeyNotFound) => {}
-                Err(source) => {
-                    return Err(Error::Map {
-                        name: names::SEEN,
-                        source,
-                    });
-                }
+            if let Some(at) = last_seen(&own, &address, names::SEEN)? {
+                seen.push((Scope::Cluster, Ipv4Addr::from(address), ago(at)));
             }
         }
-        Ok(ago)
+        let others = table::<maps::Scoped, u64>(&mut self.ebpf, names::SCOPED_SEEN)?;
+        for tap in scoped {
+            if let Some(at) = last_seen(&others, &tap, names::SCOPED_SEEN)?
+                && let Ok(vni) = Vni::new(tap.vni)
+            {
+                seen.push((Scope::Evpn(vni), Ipv4Addr::from(tap.address), ago(at)));
+            }
+        }
+        Ok(seen)
     }
 
     pub fn remove(mut self) -> Result<(), Error> {
+        let names_pins = self.settings.pins.join(NAMES);
+        for (vni, index) in naming::there(&mut self.netlink)? {
+            naming::remove(&mut self.netlink, vni, index, &names_pins)?;
+        }
         let taps = self.settings.pins.join(TAPS);
         let pinned = std::fs::read_dir(&taps).map_err(|source| Error::File {
             action: "reading",
@@ -993,6 +1895,10 @@ impl Network {
             outside::remove()?;
         }
         self.netlink.remove(self.tunnel)?;
+        if let Some(fabric) = self.fabric {
+            self.netlink.remove(fabric)?;
+            boundary::remove()?;
+        }
         self.netlink.remove(self.device)?;
         detach_the_edge(&self.settings.pins)?;
         for program in Program::PINNED {
@@ -1001,7 +1907,7 @@ impl Network {
         for name in MAPS.iter().chain(&GONE) {
             unpin(&self.settings.pins.join(name))?;
         }
-        for directory in [&taps, &self.settings.pins] {
+        for directory in [&taps, &names_pins, &self.settings.pins] {
             std::fs::remove_dir(directory).map_err(|source| Error::File {
                 action: "removing",
                 path: directory.clone(),
@@ -1013,12 +1919,33 @@ impl Network {
     }
 }
 
+/// The maps the host's speaker also makes, pins and writes: a worker never
+/// unpins them, since the speaker would go on writing the one it holds.
+const SPEAKERS: [&str; 2] = [virtax_fabric_maps::LEARNED, virtax_fabric_maps::ENDPOINTS];
+
+/// How many times a load starts again over a map pinned meanwhile: once is
+/// enough unless the pin is taken away and made again in between.
+const PIN_RACES: u32 = 3;
+
+/// Whether `error` is a pin refused because one is there already: the
+/// speaker pinned that map between the loader's look and its pin.
+fn pinned_meanwhile(error: &MapError) -> bool {
+    matches!(
+        error,
+        MapError::PinError {
+            error: aya::pin::PinError::SyscallError(syscall),
+            ..
+        } if syscall.io_error.raw_os_error() == Some(libc::EEXIST)
+    )
+}
+
 fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error> {
     for name in GONE {
         unpin(&pins.join(name))?;
     }
     let paths: Vec<(&str, PathBuf)> = MAPS.iter().map(|name| (*name, pins.join(name))).collect();
     let mut replaced = Vec::new();
+    let mut raced = 0;
     let mut ebpf = loop {
         let mut loader = EbpfLoader::new();
         for (name, path) in &paths {
@@ -1031,6 +1958,19 @@ fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error>
                 property,
                 expected,
                 actual,
+            })) if SPEAKERS.contains(&name.as_str()) => {
+                return Err(Error::SpeakersMap {
+                    map: name,
+                    property,
+                    expected,
+                    actual,
+                });
+            }
+            Err(EbpfError::MapError(MapError::IncompatiblePinnedMap {
+                name,
+                property,
+                expected,
+                actual,
             })) if !replaced.contains(&name) => {
                 warn!(
                     map = name,
@@ -1038,6 +1978,10 @@ fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error>
                 );
                 unpin(&pins.join(&name))?;
                 replaced.push(name);
+            }
+            Err(EbpfError::MapError(error)) if pinned_meanwhile(&error) && raced < PIN_RACES => {
+                info!(%error, "a map was pinned by the speaker as it was made here: the pinned one is taken");
+                raced += 1;
             }
             Err(source) => return Err(Error::Load(source)),
         }
@@ -1351,12 +2295,164 @@ where
     Ok(())
 }
 
+/// The indexes of the cards that have the links' names now, in order.
+fn links_now(links: &[CardName]) -> Vec<u32> {
+    let mut indexes: Vec<u32> = links
+        .iter()
+        .filter_map(|link| system::index(link.as_str()))
+        .collect();
+    indexes.sort_unstable();
+    indexes
+}
+
+fn forget<K: Pod, V: Pod>(ebpf: &mut Ebpf, name: &'static str, key: &K) -> Result<(), Error> {
+    match table::<K, V>(ebpf, name)?.remove(key) {
+        Ok(()) | Err(MapError::KeyNotFound) => Ok(()),
+        Err(MapError::SyscallError(failed)) if failed.io_error.kind() == ErrorKind::NotFound => {
+            Ok(())
+        }
+        Err(source) => Err(Error::Map { name, source }),
+    }
+}
+
+fn last_seen<K: Pod>(
+    seen: &Table<&mut MapData, K, u64>,
+    key: &K,
+    name: &'static str,
+) -> Result<Option<u64>, Error> {
+    match seen.get(key, 0) {
+        Ok(at) => Ok(Some(at)),
+        Err(MapError::KeyNotFound) => Ok(None),
+        Err(source) => Err(Error::Map { name, source }),
+    }
+}
+
+enum MovedError {
+    NoNet,
+    Map(Error),
+}
+
+/// How many entries the map `name` holds.
+fn count<K: Pod, V: Pod>(ebpf: &mut Ebpf, name: &'static str) -> Result<usize, Error> {
+    let map = table::<K, V>(ebpf, name)?;
+    let mut count = 0;
+    for key in map.keys() {
+        key.map_err(|source| Error::Map { name, source })?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Whether an entry of the nets map `name` was moved (a move's redirect)
+/// and still waits for an apply of the state that has it there.
+fn moved_pending<K: Pod>(ebpf: &mut Ebpf, name: &'static str) -> Result<bool, Error> {
+    let nets = table::<K, maps::Net>(ebpf, name)?;
+    for entry in nets.iter() {
+        let (_, net) = entry.map_err(|source| Error::Map { name, source })?;
+        if net.moved != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn moved_in<K: Pod>(
+    ebpf: &mut Ebpf,
+    name: &'static str,
+    key: K,
+    located: Located,
+    at: Position,
+) -> Result<(), MovedError> {
+    let failed = |source| MovedError::Map(Error::Map { name, source });
+    let mut nets = table::<K, maps::Net>(ebpf, name).map_err(MovedError::Map)?;
+    let network = match nets.get(&key, 0) {
+        Ok(net) => net.network,
+        Err(MapError::KeyNotFound) => return Err(MovedError::NoNet),
+        Err(source) => return Err(failed(source)),
+    };
+    let entry = entries::net(network, located, at, true);
+    nets.insert(&key, &entry, 0).map_err(failed)
+}
+
 fn nanos(at: Duration) -> u64 {
     u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Removes every entry of map `name` whose machine is one of `machines`;
 /// says how many.
+/// The addresses of the machines map `name` keeps connections of.
+fn machines_in(ebpf: &mut Ebpf, name: &'static str) -> Result<BTreeSet<Address>, Error> {
+    let found = match name {
+        names::FLOWS => keys_of::<maps::Through>(ebpf, name)?,
+        names::ANSWERS => keys_of::<maps::Back>(ebpf, name)?,
+        names::OPENED => keys_of::<u64>(ebpf, name)?,
+        _ => keys_of::<maps::Left>(ebpf, name)?,
+    };
+    Ok(found.into_iter().map(|key| key.machine).collect())
+}
+
+fn keys_of<V: Pod>(ebpf: &mut Ebpf, name: &'static str) -> Result<Vec<maps::FlowKey>, Error> {
+    let map = table::<maps::FlowKey, V>(ebpf, name)?;
+    let mut keys = Vec::new();
+    for key in map.keys() {
+        match key {
+            Ok(key) => keys.push(key),
+            Err(MapError::KeyNotFound) => {}
+            Err(source) => return Err(Error::Map { name, source }),
+        }
+    }
+    Ok(keys)
+}
+
+fn forget_one<V: Pod>(
+    ebpf: &mut Ebpf,
+    name: &'static str,
+    key: &maps::FlowKey,
+) -> Result<bool, Error> {
+    let mut map = table::<maps::FlowKey, V>(ebpf, name)?;
+    match map.remove(key) {
+        Ok(()) => Ok(true),
+        Err(MapError::KeyNotFound) => Ok(false),
+        Err(source) => Err(Error::Map { name, source }),
+    }
+}
+
+/// The connections the programs keep of the machines at `addresses`, read
+/// from the pinned maps under `pins` by a caller that holds no lock of the
+/// network's: each with the map it is in.
+pub fn connections_of(
+    pins: &Path,
+    addresses: &BTreeSet<Ipv4Addr>,
+) -> Result<Vec<(&'static str, maps::FlowKey)>, Error> {
+    let machines: BTreeSet<Address> = addresses.iter().map(Ipv4Addr::octets).collect();
+    let mut found = Vec::new();
+    keys_in::<maps::Through>(pins, names::FLOWS, &machines, &mut found)?;
+    keys_in::<maps::Back>(pins, names::ANSWERS, &machines, &mut found)?;
+    keys_in::<u64>(pins, names::OPENED, &machines, &mut found)?;
+    keys_in::<maps::Left>(pins, names::LEFT, &machines, &mut found)?;
+    Ok(found)
+}
+
+fn keys_in<V: Pod>(
+    pins: &Path,
+    name: &'static str,
+    machines: &BTreeSet<Address>,
+    found: &mut Vec<(&'static str, maps::FlowKey)>,
+) -> Result<(), Error> {
+    let failed = |source| Error::Map { name, source };
+    let data = MapData::from_pin(pins.join(name)).map_err(failed)?;
+    let map = aya::maps::Map::from_map_data(data).map_err(failed)?;
+    let table: Table<MapData, maps::FlowKey, V> = Table::try_from(map).map_err(failed)?;
+    for key in table.keys() {
+        match key {
+            Ok(key) if machines.contains(&key.machine) => found.push((name, key)),
+            Ok(_) | Err(MapError::KeyNotFound) => {}
+            Err(source) => return Err(failed(source)),
+        }
+    }
+    Ok(())
+}
+
 fn forget_in<V: Pod>(
     ebpf: &mut Ebpf,
     name: &'static str,
@@ -1414,3 +2510,24 @@ fn unpin(path: &Path) -> Result<(), Error> {
 #[cfg(test)]
 #[path = "owners_tests.rs"]
 mod owners_tests;
+
+#[cfg(test)]
+mod pin_race_tests {
+    use super::pinned_meanwhile;
+
+    fn refused(errno: i32) -> aya::maps::MapError {
+        aya::maps::MapError::PinError {
+            name: Some(String::from("fabric_learned")),
+            error: aya::pin::PinError::SyscallError(aya::sys::SyscallError {
+                call: "BPF_OBJ_PIN",
+                io_error: std::io::Error::from_raw_os_error(errno),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_pin_refused_as_there_already_is_one_taken_and_no_other_refusal() {
+        assert!(pinned_meanwhile(&refused(libc::EEXIST)));
+        assert!(!pinned_meanwhile(&refused(libc::EPERM)));
+    }
+}

@@ -738,12 +738,12 @@ async fn a_disk_of_a_machine_kept_as_arriving_is_given_up_whatever_the_storage_s
         "the storage server says nothing held of it"
     );
     assert!(
-        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::GiveUp(given)) if given == volume),
+        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::GiveUp(given)) if given == volume),
         "kept as arriving here: given up as it was taken"
     );
     coming.shared.arriving(&MachineId::from("m"), false);
     assert!(
-        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::Drop(dropped)) if dropped == volume),
+        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::Drop { volume: dropped, removed: false }) if dropped == volume),
         "no longer arriving here: dropped"
     );
     coming.end().await;
@@ -849,7 +849,7 @@ async fn beside_a_storage_server_of_the_build_before_a_disk_is_let_go_by_a_drop(
     )
     .await;
     assert!(
-        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::Drop(dropped)) if dropped == volume),
+        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::Drop { volume: dropped, removed: false }) if dropped == volume),
         "let go by a Drop, as the build before did"
     );
     crate::link::heard_for_test(
@@ -862,7 +862,7 @@ async fn beside_a_storage_server_of_the_build_before_a_disk_is_let_go_by_a_drop(
     )
     .await;
     assert!(
-        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::GiveUp(given)) if given == volume),
+        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::GiveUp(given)) if given == volume),
         "a storage server that holds until resumed is asked to give it up"
     );
     coming.end().await;
@@ -895,7 +895,7 @@ async fn a_disk_of_a_machine_that_never_ran_here_waits_for_the_storage_servers_w
     let heard = &coming.shared.parts.link.heard;
     crate::link::not_said_yet_for_test(heard);
     assert_eq!(
-        coming.shared.letting_go(&volume),
+        coming.shared.letting_go(&volume, false),
         LettingGo::AwaitsWord,
         "not let go before the storage server says what it holds"
     );
@@ -910,7 +910,7 @@ async fn a_disk_of_a_machine_that_never_ran_here_waits_for_the_storage_servers_w
     )
     .await;
     assert!(
-        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::GiveUp(given)) if given == volume),
+        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::GiveUp(given)) if given == volume),
         "given up once it says it holds"
     );
     crate::link::not_said_yet_for_test(heard);
@@ -924,7 +924,7 @@ async fn a_disk_of_a_machine_that_never_ran_here_waits_for_the_storage_servers_w
     )
     .await;
     assert!(
-        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::Drop(dropped)) if dropped == volume),
+        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::Drop { volume: dropped, removed: false }) if dropped == volume),
         "dropped, as before, beside a server of the build before"
     );
     coming.end().await;
@@ -1063,10 +1063,11 @@ async fn a_disk_of_a_machine_stopped_while_arriving_is_held_back_while_the_link_
 }
 
 /// A machine that ran here, stopped right after a new link whose storage
-/// server has not said yet what it holds: its disk is let go by a Drop at
-/// once, as before, without waiting for that word.
+/// server has not said yet what it holds and what it does not serve: the
+/// worker asks at once, and lets its disk go by a Drop only once it has
+/// heard, never before.
 #[tokio::test]
-async fn a_disk_of_a_machine_that_ran_here_is_dropped_at_once_after_a_new_link() {
+async fn a_disk_of_a_machine_that_ran_here_is_dropped_once_the_new_link_said_what_it_holds() {
     let mut coming = coming_built(Some(built())).await;
     coming
         .local
@@ -1086,7 +1087,6 @@ async fn a_disk_of_a_machine_that_ran_here_is_dropped_at_once_after_a_new_link()
         .volumes = vec![volume.clone()];
     coming.shared.arriving(&MachineId::from("m"), false);
     crate::link::not_said_yet_for_test(&coming.shared.parts.link.heard);
-    let started = Instant::now();
     coming
         .local
         .change(|state| {
@@ -1096,23 +1096,35 @@ async fn a_disk_of_a_machine_that_ran_here_is_dropped_at_once_after_a_new_link()
             }
         })
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !coming
+    let dropped = |coming: &Coming| {
+        coming
             .here
             .lock()
             .unwrap()
             .dropped
             .contains(&String::from("m.root"))
-        {
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !dropped(&coming),
+        "nothing is let go before the new link says what it holds and does not serve"
+    );
+    crate::link::heard_for_test(
+        coming.local.as_ref(),
+        &coming.shared.parts.link.heard,
+        wire::told::Told::Local(wire::TellLocal {
+            layers: Vec::new(),
+            holds_until_resumed: true,
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !dropped(&coming) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("dropped at once");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "not held for the storage server's word"
-    );
+    .expect("dropped once the word came");
     coming.end().await;
 }
 
@@ -1283,7 +1295,7 @@ async fn a_machine_switched_here_whose_tap_was_made_for_another_address_has_it_m
             !expected.nets.is_empty(),
             "its tap was made as it was expected"
         );
-        for (_, address) in &mut expected.nets {
+        for (_, address, _) in &mut expected.nets {
             *address = std::net::Ipv4Addr::new(192, 0, 2, 9);
         }
     }
@@ -1367,6 +1379,7 @@ fn on_a_real_network(between: impl FnOnce(&str) + Send) -> String {
                     edges: Vec::new(),
                     answered_from: Vec::new(),
                     largest_segments: Vec::new(),
+                    endpoint: None,
                 })
                 .expect("the network opens");
                 let network = Arc::new(Mutex::new(network));

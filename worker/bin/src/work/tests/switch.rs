@@ -1052,3 +1052,177 @@ async fn a_switch_s_window_is_synced_after_its_connections_are_caught_up() {
         steps.watched()
     );
 }
+
+/// A straight move reads its last through the reader its rounds read
+/// through, and lets go of it only once the switch is over: no reader is
+/// let go between the rounds' end and the pause, and none in the hold. The
+/// host module is asked what the machine wrote once more before the pause
+/// (the guard of the rounds' rule) and once for the last.
+#[tokio::test]
+async fn a_move_reads_its_last_through_its_rounds_reader_and_lets_go_of_it_after_the_hold() {
+    let name = "prepared-one-reader";
+    let handed = hand_over_named(name, Some(built())).await;
+    assert_eq!(
+        handed.state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    assert_eq!(handed.readers, 1, "one reader for the rounds and the last");
+    let written: Vec<usize> = handed
+        .asked
+        .iter()
+        .enumerate()
+        .filter(|(_, seen)| matches!(seen, Seen::Written(_)))
+        .map(|(at, _)| at)
+        .collect();
+    let last_written = *written.last().expect("the last is asked what was written");
+    assert!(
+        handed.let_go.iter().all(|at| *at > last_written),
+        "the reader is let go of only after the last was read: let go at {:?}, written asked at {written:?}",
+        handed.let_go
+    );
+    assert_eq!(handed.let_go.len(), 1, "it is let go of once");
+}
+
+/// What the machine writes while its switch is made ready is weighed by the
+/// rounds' rule before the pause: here the round before sent nothing (no
+/// rate to judge by), so a page written meanwhile takes one more round.
+/// Once only: the page written again during that round goes with the last,
+/// and no further round is taken for it.
+#[tokio::test]
+async fn what_is_written_while_the_switch_is_readied_takes_one_more_round_once() {
+    let name = "prepared-written-meanwhile";
+    let handed = hand_over_shaped(name, Some(built()), "worker-1", |module| {
+        module.asks = [
+            Vec::new(),
+            Vec::new(),
+            vec![(0, 4096)],
+            vec![(0, 4096)],
+            vec![(0, 4096)],
+        ]
+        .into();
+    })
+    .await;
+    assert_eq!(
+        handed.state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    let written: Vec<&Seen> = handed
+        .asked
+        .iter()
+        .filter(|seen| matches!(seen, Seen::Written(_)))
+        .collect();
+    assert_eq!(
+        written.len(),
+        5,
+        "asked before the rounds, after round 0, before the pause (the guard), after the one more round, and for the last: {written:?}"
+    );
+}
+
+/// The bytes a page of a machine's memory read region by region holds.
+fn paged_page(at: u64) -> Vec<u8> {
+    let mut page = vec![0; 4096];
+    super::paged(at, &mut page);
+    page
+}
+
+/// On a worker that reads a moving machine region by region (one that puts
+/// memory away), the rounds' reader is made for the machine's regions and
+/// reads the last too while they are the same; it is let go of after the
+/// last is read.
+#[tokio::test]
+async fn a_move_read_region_by_region_reads_its_last_through_its_rounds_reader() {
+    let name = "prepared-by-region";
+    let handed = hand_over_shaped(name, Some(built()), "worker-1", |module| {
+        module.by_region = true;
+    })
+    .await;
+    assert_eq!(
+        handed.state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    assert_eq!(handed.readers, 1, "one reader, region by region");
+    assert_eq!(handed.region_lists.len(), 1, "{:?}", handed.region_lists);
+    assert!(
+        !handed.region_lists[0].is_empty(),
+        "made for the machine's regions"
+    );
+    let last_written = handed
+        .asked
+        .iter()
+        .rposition(|seen| matches!(seen, Seen::Written(_)))
+        .expect("the last is asked what was written");
+    assert_eq!(handed.let_go.len(), 1);
+    assert!(
+        handed.let_go[0] > last_written,
+        "let go of after the last was read"
+    );
+}
+
+/// When the machine's regions at the hold are not those the rounds' reader
+/// was made for (here its first region made again under another name
+/// between the rounds' start and the hold), the last is read through a
+/// reader of its own, made for the regions as they are then; the rounds'
+/// reader is let go of.
+#[tokio::test]
+async fn a_move_whose_regions_changed_reads_its_last_through_a_reader_of_its_own() {
+    let name = "prepared-by-region-regions-remade";
+    let handed = hand_over_shaped(name, Some(built()), "worker-1", |module| {
+        module.by_region = true;
+    })
+    .await;
+    assert_eq!(
+        handed.state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    assert_eq!(handed.readers, 2, "the rounds' reader and one for the last");
+    let [rounds, last] = handed.region_lists.as_slice() else {
+        panic!("two readers' regions: {:?}", handed.region_lists);
+    };
+    assert_ne!(
+        rounds, last,
+        "the last's reader is made for the regions as they are at the hold"
+    );
+    assert!(
+        last.iter()
+            .any(|(region, _, _)| region.0.ends_with("-remade")),
+        "{last:?}"
+    );
+    assert_eq!(handed.let_go.len(), 2, "both are let go of");
+}
+
+/// A page the machine writes while its switch is made ready arrives whole at
+/// the other worker, by its content, in the round the guard takes or in the
+/// last.
+#[tokio::test]
+async fn a_page_written_while_the_switch_is_readied_arrives_whole() {
+    let name = "prepared-by-region-written-meanwhile";
+    let handed = hand_over_shaped(name, Some(built()), "worker-1", |module| {
+        module.by_region = true;
+        module.asks = [
+            Vec::new(),
+            Vec::new(),
+            vec![(0, 4096)],
+            Vec::new(),
+            Vec::new(),
+        ]
+        .into();
+    })
+    .await;
+    assert_eq!(
+        handed.state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    let page = paged_page(0);
+    let arrived = handed.chunks.iter().any(|chunk| {
+        chunk.round != 0 && chunk.data.windows(page.len()).any(|window| window == page)
+    });
+    assert!(
+        arrived,
+        "the page at 0 arrives whole after round 0: chunks {:?}",
+        handed
+            .chunks
+            .iter()
+            .map(|chunk| (chunk.round, chunk.at, chunk.data.len(), chunk.zeros))
+            .collect::<Vec<_>>()
+    );
+}

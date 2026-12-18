@@ -1,0 +1,47 @@
+[package]
+name = "virtax-fabric"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+aya.workspace = true
+aya-obj.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+ipnet = { workspace = true, features = ["serde"] }
+libc.workspace = true
+netlink-packet-core.workspace = true
+netlink-packet-route.workspace = true
+netlink-sys.workspace = true
+nix = { workspace = true, features = ["net", "uio", "sched", "fs"] }
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time", "macros"] }
+tokio-stream.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tokio-util = { workspace = true, features = ["codec", "rt"] }
+toml.workspace = true
+tracing.workspace = true
+virtax-fabric-endpoint.workspace = true
+virtax-fabric-names.workspace = true
+virtax-fabric-maps = { workspace = true, features = ["user"] }
+virtax-network-maps.workspace = true
+virtax-machine.workspace = true
+virtax-program.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

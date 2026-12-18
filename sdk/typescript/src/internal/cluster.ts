@@ -42,6 +42,14 @@ function memberOut(wire: W): Node {
     const overcommit: W | null | undefined = wire["overcommit"];
     if (overcommit?.["most"] === "disabled" && overcommit["disabled"]) node.overcommit = "disabled";
     else if (overcommit?.["most"] === "times") node.overcommit = Number(overcommit["times"]);
+    const endpoint: W | null | undefined = wire["endpoint"];
+    if (endpoint) {
+      node.endpoint = {
+        as: endpoint["as"] ?? 0,
+        endpoint: endpoint["endpoint"] ?? "",
+        links: (endpoint["links"] ?? []).map((one: W) => ({ link: one["link"] ?? "", up: Boolean(one["up"]) })),
+      };
+    }
   }
   return node;
 }

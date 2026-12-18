@@ -142,6 +142,20 @@ blocks = ["203.0.113.11/32"]
 # # so only virtax-control reads it (workers and ingress never open this file):
 # # account = { file = "/etc/virtax/zerossl-eab.toml" }
 
+# Optional: endpoints in an EVPN fabric. A worker with an endpoint is one of the
+# fabric's own tunnel endpoints, so that networks of the cluster can be connected
+# to the fabric's routed networks. Whoever runs the fabric gives each host its AS
+# number and its endpoint address. A link is a card cabled to a switch of the
+# fabric and to nothing else; two links to two switches keep the host in the
+# fabric when one fails. The links are said once here when every host is cabled
+# and names its cards alike (and `as` too, in a fabric that gives every host the
+# same one); a worker has an endpoint only with an `evpn` table of its own.
+# `reserved` names the routed networks and route targets no network of the
+# cluster may be connected to; every control node is given the same list.
+# [cluster.evpn]
+# links = ["ens6f0np0", "ens6f1np1"]
+# reserved = { vnis = [18], targets = ["65000:18"] }
+
 # Optional: cluster-managed host services (containers run on workers at fixed
 # overlay IPs) and guest services (hooks run inside machines on capture/wake/start).
 #
@@ -213,6 +227,10 @@ at = "192.0.2.20"
 # listen = "192.0.2.20"
 # Optional: host network interface with a default route, used for VM outbound internet NAT.
 outside = "eth0"
+# Optional: this host's endpoint in an EVPN fabric (see [cluster.evpn]): its AS
+# number and its endpoint address, both given by whoever runs the fabric, and
+# `links` as well when this host's are not the ones said under cluster.
+# evpn = { as = 4200001021, endpoint = "10.255.0.21" }
 # Number of VMM processes started in advance on this worker (defaults to 2).
 spare = 2
 # Optional: memory overcommit multiplier (>= 1.0) or "disabled" (defaults to 2.0).

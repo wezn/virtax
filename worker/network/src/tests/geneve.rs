@@ -91,10 +91,11 @@ fn entered(network: &mut Network, port: u16) -> Option<Ipv4Addr> {
         .map(|public| public.ingress)
 }
 
-/// Waits up to a second for the flow from the caller's port `port` to be
-/// entered, and says through which ingress node.
+/// Waits up to [`super::COMES_WITHIN`] for the flow from the caller's port
+/// `port` to be entered, and says through which ingress node.
 fn entered_within(network: &mut Network, port: u16) -> Option<Ipv4Addr> {
-    for _ in 0..20 {
+    let started = std::time::Instant::now();
+    while started.elapsed() < super::COMES_WITHIN {
         if let Some(ingress) = entered(network, port) {
             return Some(ingress);
         }
@@ -108,7 +109,9 @@ fn entered_within(network: &mut Network, port: u16) -> Option<Ipv4Addr> {
 fn with_the_machine_here(settings: Settings, senders: &[Ipv4Addr]) -> Network {
     let mut network = Network::open(settings).expect("the network opens");
     let name = tap("vx-geneve");
-    network.tap(&name, MACHINE).expect("the tap");
+    network
+        .tap(&name, crate::Scope::Cluster, MACHINE)
+        .expect("the tap");
     network.apply(&routes(&name)).expect("apply");
     let lo = system::index("lo").expect("lo");
     for sender in senders {
@@ -384,7 +387,9 @@ fn a_full_size_public_segment_for_a_machine_that_moved_is_sent_on_whole() {
     isolated("geneve-full", |settings| {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-geneve-full");
-        network.tap(&name, MACHINE).expect("the tap");
+        network
+            .tap(&name, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut moved = routes(&name);
         moved.nets[0].place = Place::On { worker: OTHER };
         network.apply(&moved).expect("apply");
@@ -447,7 +452,9 @@ fn an_ingress_node(
     settings.answered_from = answered_from;
     let mut network = Network::open(settings).expect("the network opens");
     let machine = tap("vx-geneve-e");
-    network.tap(&machine, MACHINE).expect("the tap");
+    network
+        .tap(&machine, crate::Scope::Cluster, MACHINE)
+        .expect("the tap");
     let mut given = routes(&machine);
     given.public = vec![crate::PublicRoute {
         address: public,
@@ -632,7 +639,9 @@ fn no_segment_sent_on_with_or_without_the_ingress_option_is_fragmented_at_any_si
     isolated("geneve-sweep", |settings| {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-geneve-sw");
-        network.tap(&name, MACHINE).expect("the tap");
+        network
+            .tap(&name, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut moved = routes(&name);
         moved.nets[0].place = Place::On { worker: OTHER };
         network.apply(&moved).expect("apply");
@@ -662,5 +671,173 @@ fn no_segment_sent_on_with_or_without_the_ingress_option_is_fragmented_at_any_si
             );
             assert_eq!(option, Some(length + 8 <= 1450), "{length} bytes");
         }
+    });
+}
+
+/// A machine stopped and started again on this worker at once: its tap goes
+/// away and comes back with the same address on a new index, and no route
+/// changes, so a pass applies nothing. A public call wrapped by the ingress
+/// node reaches the machine before, and again after, on the new tap. A
+/// hibernation and a wake call the network the same way (untap, then tap
+/// anew): this is their test too.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_machine_started_again_on_a_new_tap_is_reached_with_no_apply() {
+    isolated("geneve-again", |mut settings| {
+        settings.answered_from = vec!["198.51.100.0/24".parse().expect("a block")];
+        let mut network = with_the_machine_here(settings, &[INGRESS]);
+        let name = tap("vx-geneve");
+        let ours = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 443);
+        let call = |port| tcp_of_length((CALLER, port), (MACHINE, 80), 60);
+        let queue = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
+        carries(&mut network.netlink, &name);
+        let before = system::index(name.as_str()).expect("the tap");
+        send(
+            INGRESS,
+            &geneve_public(maps::wrapped::PUBLIC, ours, 2, &call(40030)),
+        );
+        assert!(arrives(&queue, 40030, 60), "the call reaches the machine");
+
+        drop(queue);
+        network
+            .untap(&name)
+            .expect("the machine stops: its tap is gone");
+        network
+            .tap(&name, crate::Scope::Cluster, MACHINE)
+            .expect("the machine starts again: a tap anew");
+        let queue = system::queue(&name).expect("a queue of the new tap");
+        carries(&mut network.netlink, &name);
+        let after = system::index(name.as_str()).expect("the new tap");
+        assert_ne!(before, after, "the tap is a new device");
+        send(
+            INGRESS,
+            &geneve_public(maps::wrapped::PUBLIC, ours, 2, &call(40031)),
+        );
+        assert!(
+            arrives(&queue, 40031, 60),
+            "the call reaches the machine on its new tap, before any apply"
+        );
+    });
+}
+
+/// A call to `to`'s port 80 from the caller's port `port`, as the ingress
+/// node wraps a public call.
+fn public_call(to: Ipv4Addr, port: u16) -> Vec<u8> {
+    geneve_public(
+        maps::wrapped::PUBLIC,
+        SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 443),
+        2,
+        &tcp_of_length((CALLER, port), (to, 80), 60),
+    )
+}
+
+/// A running machine with two nets, one unplugged and plugged in again: the
+/// net's tap goes away and comes back on a new index with the same address,
+/// the routes as they were. A public call reaches the net again with no
+/// apply, and the other net, never touched, all along.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_net_unplugged_and_plugged_again_on_a_running_machine_is_reached_with_no_apply() {
+    isolated("geneve-plug", |mut settings| {
+        settings.answered_from = vec!["198.51.100.0/24".parse().expect("a block")];
+        let mut network = with_the_machine_here(settings, &[INGRESS]);
+        let first = tap("vx-geneve");
+        let second = tap("vx-geneve2");
+        let plugged = Ipv4Addr::new(10, 1, 2, 5);
+        network
+            .tap(&second, crate::Scope::Cluster, plugged)
+            .expect("the second net's tap");
+        let mut given = routes(&first);
+        let mut net = given.nets[0].clone();
+        net.address = plugged;
+        net.place = Place::Here {
+            tap: second.clone(),
+        };
+        given.nets.push(net);
+        network.apply(&given).expect("apply");
+        let first_queue = system::queue(&first).expect("a queue of the first tap");
+        let queue = system::queue(&second).expect("a queue of the second tap");
+        carries(&mut network.netlink, &first);
+        carries(&mut network.netlink, &second);
+        send(INGRESS, &public_call(plugged, 40040));
+        assert!(arrives(&queue, 40040, 60), "the second net is reached");
+
+        drop(queue);
+        network.untap(&second).expect("the net is unplugged");
+        send(INGRESS, &public_call(MACHINE, 40041));
+        assert!(
+            arrives(&first_queue, 40041, 60),
+            "the other net is reached meanwhile"
+        );
+        let before = system::index(first.as_str());
+        network
+            .tap(&second, crate::Scope::Cluster, plugged)
+            .expect("the net is plugged in again: a tap anew");
+        let queue = system::queue(&second).expect("a queue of the new tap");
+        carries(&mut network.netlink, &second);
+        send(INGRESS, &public_call(plugged, 40042));
+        assert!(
+            arrives(&queue, 40042, 60),
+            "the net plugged in again is reached on its new tap, before any apply"
+        );
+        assert_eq!(
+            system::index(first.as_str()),
+            before,
+            "the other net's tap is untouched"
+        );
+        send(INGRESS, &public_call(MACHINE, 40043));
+        assert!(
+            arrives(&first_queue, 40043, 60),
+            "and the other net is still reached"
+        );
+    });
+}
+
+/// A machine moved away and back within one pass, as the worker does it:
+/// pointed at the worker it goes to and its tap taken away, then its tap made
+/// anew on its way back and its net pointed at it, with no apply between.
+/// A public call reaches it on the new tap.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_machine_moved_away_and_back_within_one_pass_is_reached_with_no_apply() {
+    isolated("geneve-back", |mut settings| {
+        settings.answered_from = vec!["198.51.100.0/24".parse().expect("a block")];
+        let mut network = with_the_machine_here(settings, &[INGRESS]);
+        let name = tap("vx-geneve");
+        let queue = system::queue(&name).expect("a queue of the tap");
+        carries(&mut network.netlink, &name);
+        send(INGRESS, &public_call(MACHINE, 40050));
+        assert!(arrives(&queue, 40050, 60), "the call reaches the machine");
+
+        drop(queue);
+        network
+            .moved(
+                crate::Scope::Cluster,
+                MACHINE,
+                &Place::On { worker: OTHER },
+                Position(6),
+            )
+            .expect("the machine goes to the other worker");
+        network.untap(&name).expect("its tap here is taken away");
+        let before = system::index(name.as_str());
+        network
+            .tap(&name, crate::Scope::Cluster, MACHINE)
+            .expect("on its way back, a tap anew");
+        network
+            .moved(
+                crate::Scope::Cluster,
+                MACHINE,
+                &Place::Here { tap: name.clone() },
+                Position(7),
+            )
+            .expect("its net is pointed back here");
+        let queue = system::queue(&name).expect("a queue of the new tap");
+        carries(&mut network.netlink, &name);
+        assert_ne!(system::index(name.as_str()), before);
+        send(INGRESS, &public_call(MACHINE, 40051));
+        assert!(
+            arrives(&queue, 40051, 60),
+            "the call reaches the machine back on its new tap, before any apply"
+        );
     });
 }

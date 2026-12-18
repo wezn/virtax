@@ -84,6 +84,7 @@ struct Row {
     memory_put_away: Option<u64>,
     put_away_room: Option<u64>,
     overcommit: Option<String>,
+    endpoint: Option<model::EndpointSeen>,
 }
 
 fn membership(member: &model::Member) -> Option<&'static str> {
@@ -133,6 +134,7 @@ fn control_row(control: &model::Control) -> Row {
         memory_put_away: None,
         put_away_room: None,
         overcommit: None,
+        endpoint: None,
     }
 }
 
@@ -170,7 +172,19 @@ fn member_row(member: &model::Member) -> Row {
         memory_put_away: member.memory_put_away.filter(|_| kind == Kind::Worker),
         put_away_room: member.put_away_room.filter(|_| kind == Kind::Worker),
         overcommit: overcommit(member).filter(|_| kind == Kind::Worker),
+        endpoint: member.endpoint.clone().filter(|_| kind == Kind::Worker),
     }
+}
+
+/// Each link of a worker's endpoint with whether its session is up, as in
+/// ens6f0np0 up, ens6f1np1 down.
+fn links(endpoint: &model::EndpointSeen) -> String {
+    endpoint
+        .links
+        .iter()
+        .map(|one| format!("{} {}", one.link, if one.up { "up" } else { "down" }))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn overcommit(member: &model::Member) -> Option<String> {
@@ -279,6 +293,21 @@ fn node_item(node: &Row) -> View {
                 node.put_away_room.map(shown::bytes).into(),
             ),
             ("Overcommit", node.overcommit.clone().into()),
+            (
+                "Fabric endpoint",
+                node.endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.endpoint.clone())
+                    .into(),
+            ),
+            (
+                "AS number",
+                node.endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.r#as.to_string())
+                    .into(),
+            ),
+            ("Fabric links", node.endpoint.as_ref().map(links).into()),
             ("Build", build(node)),
             ("Applies rules", rules(node.applies)),
         ],

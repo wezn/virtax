@@ -4,11 +4,13 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use virtax_cluster::configuration::{MoveConnections, MoveReader, MoveWay};
 use virtax_cluster::{Configuration, Overcommit};
+use virtax_fabric_endpoint::Endpoint;
 
 use crate::spec::{
     ClusterSpec, ControlNode, IngressNode, NvmeTargetSpec, StoragePoolSpec, TelemetrySpec,
     WorkerNode,
 };
+use crate::ssh::shell_quote;
 use crate::state::ClusterState;
 
 pub struct RenderedCluster {
@@ -25,7 +27,15 @@ pub struct RenderedControl {
 pub struct RenderedWorker {
     pub worker_toml: String,
     pub storage_toml: String,
+    /// The storage server's local store, which the install makes: the
+    /// server itself never makes it, so that a disk not mounted there stops
+    /// it rather than giving it an empty store.
+    pub storage_local: String,
     pub worker_env: String,
+    /// What the host's own endpoint in a fabric is, for install-node.sh: none for a worker without one
+    pub endpoint_env: Option<String>,
+    /// The host's endpoint, and the node's address it is judged beside
+    pub endpoint: Option<(std::net::Ipv4Addr, Endpoint)>,
 }
 
 pub struct RenderedIngress {
@@ -36,9 +46,18 @@ pub struct RenderedIngress {
 pub fn render_all(spec: &ClusterSpec, state: &ClusterState) -> Result<RenderedCluster> {
     let common = build_common_table(spec, state)?;
 
+    let mut control_common = common.clone();
+    if let Some(reserved) = spec
+        .cluster
+        .evpn
+        .as_ref()
+        .and_then(|evpn| evpn.reserved.clone())
+    {
+        control_common.insert("reserved".to_owned(), reserved);
+    }
     let mut controls = Vec::with_capacity(spec.control.len());
     for node in &spec.control {
-        let control_toml = render_node_toml(&common, own_for_control(node)?)?;
+        let control_toml = render_node_toml(&control_common, own_for_control(node)?)?;
         validate_virtax_config(&node.name, &control_toml)?;
         let console_listen = node.console_listen_addr()?;
         let console_env = format!(
@@ -53,14 +72,26 @@ pub fn render_all(spec: &ClusterSpec, state: &ClusterState) -> Result<RenderedCl
 
     let mut workers = Vec::with_capacity(spec.worker.len());
     for node in &spec.worker {
-        let worker_toml = render_node_toml(&common, own_for_worker(node)?)?;
+        let mut own = own_for_worker(node)?;
+        let endpoint = node.endpoint(&spec.cluster)?;
+        if let Some(endpoint) = &endpoint {
+            own.insert("evpn".to_owned(), evpn_table(endpoint));
+        }
+        let endpoint_env = endpoint
+            .as_ref()
+            .map(|endpoint| render_endpoint_env(node, endpoint));
+        let worker_toml = render_node_toml(&common, own)?;
         validate_virtax_config(&node.name, &worker_toml)?;
+        validate_worker_endpoint(&node.name, &worker_toml)?;
         let storage_toml = render_storage_toml(node, spec.cluster.telemetry.as_ref())?;
         let worker_env = render_worker_env(node)?;
         workers.push(RenderedWorker {
             worker_toml,
             storage_toml,
+            storage_local: node.storage.local.clone(),
             worker_env,
+            endpoint_env,
+            endpoint: endpoint.map(|endpoint| (node.at, endpoint)),
         });
     }
 
@@ -353,6 +384,67 @@ fn own_for_worker(node: &WorkerNode) -> Result<toml::map::Map<String, toml::Valu
         toml::Value::String("/var/lib/virtax".to_owned()),
     );
     Ok(own)
+}
+
+/// A worker's endpoint as its own configuration holds it under `[own.evpn]`: whole, the cluster
+/// part's AS number and links filled in where the worker's table gives none.
+fn evpn_table(endpoint: &Endpoint) -> toml::Value {
+    let mut table = toml::map::Map::new();
+    table.insert(
+        "as".to_owned(),
+        toml::Value::Integer(i64::from(endpoint.number.get())),
+    );
+    table.insert(
+        "endpoint".to_owned(),
+        toml::Value::String(endpoint.address.to_string()),
+    );
+    table.insert(
+        "links".to_owned(),
+        toml::Value::Array(
+            endpoint
+                .links
+                .iter()
+                .map(|link| toml::Value::String(link.as_str().to_owned()))
+                .collect(),
+        ),
+    );
+    toml::Value::Table(table)
+}
+
+/// The host's endpoint as install-node.sh and the host's own start read it: the endpoint address,
+/// the links as words, and the node's address, whose card tells what the links between hosts carry.
+fn render_endpoint_env(node: &WorkerNode, endpoint: &Endpoint) -> String {
+    endpoint_env(node.at, endpoint)
+}
+
+/// The host's endpoint as install-node.sh and the host's own start read it, for a node reached
+/// at `at`.
+pub(crate) fn endpoint_env(at: std::net::Ipv4Addr, endpoint: &Endpoint) -> String {
+    let links = endpoint
+        .links
+        .iter()
+        .map(|link| link.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "VIRTAX_ENDPOINT={}\nVIRTAX_LINKS={}\nVIRTAX_NODE_AT={}\n",
+        endpoint.address,
+        shell_quote(&links),
+        at
+    )
+}
+
+/// A worker's configuration read back as the worker reads it, endpoint and all.
+fn validate_worker_endpoint(node: &str, text: &str) -> Result<()> {
+    let parsed: Configuration = toml::from_str(text).with_context(|| {
+        format!("rendered configuration for node '{node}' is not valid for Virtax")
+    })?;
+    parsed.evpn().with_context(|| {
+        format!(
+            "rendered configuration for worker '{node}' does not describe an endpoint in a fabric"
+        )
+    })?;
+    Ok(())
 }
 
 fn own_for_ingress(node: &IngressNode) -> Result<toml::map::Map<String, toml::Value>> {

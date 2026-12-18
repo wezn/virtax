@@ -57,6 +57,7 @@ pub enum Service {
     Control,
     Worker,
     Storage,
+    Speaker,
     Vmm,
     Ingress,
     Console,
@@ -68,6 +69,7 @@ impl Service {
             Self::Control => "virtax-control",
             Self::Worker => "virtax-worker",
             Self::Storage => "virtax-storage",
+            Self::Speaker => "virtax-speaker",
             Self::Vmm => "virtax-vmm",
             Self::Ingress => "virtax-ingress",
             Self::Console => "virtax-console",
@@ -119,19 +121,39 @@ fn virtax_log() -> String {
     std::env::var("VIRTAX_LOG").unwrap_or_default()
 }
 
-fn log_filter(directives: &str) -> EnvFilter {
-    EnvFilter::try_new(directives)
+// netlink_packet_route warns on every link dump when the kernel's IPv6 settings of
+// a link are longer than it knows, which newer kernels' are: silenced here, not
+// warned on every look at a link, unless the directives name it themselves. Only
+// the programs that read the host's links through it, the worker and the speaker,
+// are given it.
+const NETLINK_QUIET: &str = "netlink_packet_route=error";
+
+impl Service {
+    const fn reads_links(self) -> bool {
+        matches!(self, Self::Worker | Self::Speaker)
+    }
+}
+
+fn log_filter(directives: &str, service: Service) -> EnvFilter {
+    let filter = EnvFilter::try_new(directives)
         .ok()
         .filter(|_| !directives.trim().is_empty())
-        .unwrap_or_else(|| EnvFilter::new("info"))
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    if !service.reads_links() || directives.contains("netlink_packet_route") {
+        return filter;
+    }
+    match NETLINK_QUIET.parse() {
+        Ok(quiet) => filter.add_directive(quiet),
+        Err(_) => filter,
+    }
 }
 
-fn virtax_log_filter() -> EnvFilter {
-    log_filter(&virtax_log())
+fn virtax_log_filter(service: Service) -> EnvFilter {
+    log_filter(&virtax_log(), service)
 }
 
-fn otlp_log_filter(directives: &str) -> EnvFilter {
-    let mut filter = log_filter(directives);
+fn otlp_log_filter(directives: &str, service: Service) -> EnvFilter {
+    let mut filter = log_filter(directives, service);
     for directive in EXPORTER_SILENCE_DIRECTIVES {
         if let Ok(parsed) = directive.parse() {
             filter = filter.add_directive(parsed);
@@ -176,7 +198,7 @@ pub fn init_vmm() -> VmmTelemetry {
 
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(io::stderr)
-        .with_filter(virtax_log_filter());
+        .with_filter(virtax_log_filter(Service::Vmm));
     let (handle, providers) = vmm_telemetry(generate_instance_id());
     let Some((tracer_provider, logger_provider)) = providers else {
         tracing_subscriber::registry().with(fmt_layer).init();
@@ -187,7 +209,7 @@ pub fn init_vmm() -> VmmTelemetry {
         .with_tracer(tracer)
         .with_filter(trace_span_filter());
     let log_layer = OpenTelemetryTracingBridge::new(&logger_provider)
-        .with_filter(otlp_log_filter(&virtax_log()));
+        .with_filter(otlp_log_filter(&virtax_log(), Service::Vmm));
 
     tracing_subscriber::registry()
         .with(fmt_layer)
@@ -309,14 +331,14 @@ where
 
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(writer)
-        .with_filter(log_filter(directives));
+        .with_filter(log_filter(directives, service));
     let trace_layer = tracer_provider.map(|provider| {
         tracing_opentelemetry::layer()
             .with_tracer(provider.tracer(service.as_str()))
             .with_filter(trace_span_filter())
     });
     let log_layer = logger_provider.map(|provider| {
-        OpenTelemetryTracingBridge::new(provider).with_filter(otlp_log_filter(directives))
+        OpenTelemetryTracingBridge::new(provider).with_filter(otlp_log_filter(directives, service))
     });
     tracing_subscriber::registry()
         .with(fmt_layer)
@@ -439,6 +461,28 @@ mod tests {
     use super::super::export::{self, VmmForwarder, WarnGate};
     use super::Telemetry;
     use crate::telemetry::{BatchKind, VmmBatch};
+
+    #[test]
+    fn only_the_programs_that_read_the_host_s_links_quiet_netlink_s_warning() {
+        use super::Service;
+        for service in [Service::Worker, Service::Speaker] {
+            let filter = super::log_filter("info", service).to_string();
+            assert!(filter.contains("netlink_packet_route=error"), "{filter}");
+        }
+        for service in [
+            Service::Control,
+            Service::Storage,
+            Service::Vmm,
+            Service::Ingress,
+            Service::Console,
+        ] {
+            let filter = super::log_filter("info", service).to_string();
+            assert!(!filter.contains("netlink_packet_route"), "{filter}");
+        }
+        let named =
+            super::log_filter("info,netlink_packet_route=warn", Service::Worker).to_string();
+        assert!(!named.contains("netlink_packet_route=error"), "{named}");
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_vmm_with_no_instance_id_builds_nothing_to_export() {

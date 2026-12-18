@@ -250,6 +250,33 @@ mod tests {
     }
 
     #[test]
+    fn no_room_shows_its_why_as_the_cluster_gives_it() {
+        for why in [
+            "no worker that could take it has an endpoint in the fabric with a session up",
+            "no worker that could take it runs a build that knows connected networks",
+            "its host has no endpoint in the fabric with a session up",
+            "it runs a build that does not know connected networks",
+        ] {
+            let failure = Failure::from(virtax::Error::Exhausted(virtax::Exhausted::NoRoom {
+                why: Some(why.to_owned()),
+            }));
+            assert_eq!(failure.class, Class::Exhausted);
+            assert_eq!(
+                crate::out::problem(&failure, crate::out::Stream::plain()),
+                format!("error: no worker has room for the machine\n  why: {why}\n")
+            );
+            assert_eq!(failure.json()["why"], why);
+        }
+        let bare = Failure::from(virtax::Error::Exhausted(virtax::Exhausted::NoRoom {
+            why: None,
+        }));
+        assert_eq!(
+            crate::out::problem(&bare, crate::out::Stream::plain()),
+            "error: no worker has room for the machine\n"
+        );
+    }
+
+    #[test]
     fn a_disk_not_let_go_is_a_conflict_naming_the_disk_and_the_worker() {
         let failure = Failure::from(virtax::Error::Conflict(virtax::Conflict::DiskNotLetGo {
             disk: virtax::DiskId::from("dsk_d1"),

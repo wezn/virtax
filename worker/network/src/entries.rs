@@ -13,6 +13,7 @@ use crate::{
 pub(crate) enum Located {
     Here { tap: u32 },
     There { worker: Ipv4Addr },
+    Nowhere,
 }
 
 pub(crate) fn number(network: &NetworkId) -> u64 {
@@ -32,6 +33,7 @@ pub(crate) fn net(network: u64, located: Located, at: Position, moved: bool) -> 
     let (kind, place) = match located {
         Located::Here { tap } => (maps::place::HERE, tap),
         Located::There { worker } => (maps::place::THERE, u32::from_ne_bytes(worker.octets())),
+        Located::Nowhere => (0, 0),
     };
     maps::Net {
         network,
@@ -69,6 +71,11 @@ fn verdict(verdict: u8) -> maps::Egress {
         _pad: [0; 2],
         rules: [NO_RULE; MOST_RULES],
     }
+}
+
+/// What a net whose rules cannot be carried out is given: nothing out.
+pub(crate) fn closed() -> maps::Egress {
+    verdict(maps::verdict::NOTHING)
 }
 
 /// A net whose rules cannot be carried out, and why.
@@ -502,6 +509,7 @@ mod tests {
 
     fn route(last: u8, egress: Egress) -> NetRoute {
         NetRoute {
+            scope: crate::Scope::Cluster,
             address: Ipv4Addr::new(10, 0, 0, last),
             network: NetworkId::new("n"),
             place: Place::On {

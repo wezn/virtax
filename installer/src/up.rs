@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -6,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use virtax_cluster::proto::{Member, Membership};
+use virtax_fabric_endpoint::Endpoint;
 
 use crate::control_api::{ControlSession, DrainFor, MemberKind, member_name_and_kind};
 use crate::render::{
@@ -65,6 +67,12 @@ pub(crate) const RAISE_AFTER: &str = "common.raise_after";
 /// The key that says whether the cluster sends its usage reports.
 pub(crate) const USAGE_REPORTS: &str = "common.usage_reports";
 
+/// The key of a worker's configuration that gives its host's endpoint in a fabric.
+pub(crate) const OWN_EVPN: &str = "own.evpn";
+
+/// The key of a control node's configuration that names what of a fabric no network may name.
+pub(crate) const RESERVED: &str = "common.reserved";
+
 /// A key of the cluster file that a node of an older release refuses: how the
 /// manifest's `knows` names it, what the cluster file sets, and the key as a
 /// person leaves it out.
@@ -109,6 +117,25 @@ pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
             knows: USAGE_REPORTS,
             sets: "cluster sets usage_reports",
             key: "usage_reports",
+        });
+    }
+    if spec.worker.iter().any(|node| node.evpn.is_some()) {
+        keys.push(Strict {
+            knows: OWN_EVPN,
+            sets: "a worker sets evpn",
+            key: "evpn",
+        });
+    }
+    if spec
+        .cluster
+        .evpn
+        .as_ref()
+        .is_some_and(|evpn| evpn.reserved.is_some())
+    {
+        keys.push(Strict {
+            knows: RESERVED,
+            sets: "cluster.evpn sets reserved",
+            key: "reserved",
         });
     }
     keys
@@ -160,7 +187,7 @@ version={version}
 }
 
 /// install-node.sh's own function `name`, as it stands in the script.
-fn install_node_function(name: &str) -> Option<&'static str> {
+pub(crate) fn install_node_function(name: &str) -> Option<&'static str> {
     let start = INSTALL_NODE_SCRIPT.find(&format!("\n{name}() {{"))? + 1;
     let end = start + INSTALL_NODE_SCRIPT[start..].find("\n}\n")? + 3;
     Some(&INSTALL_NODE_SCRIPT[start..end])
@@ -295,6 +322,7 @@ pub async fn run(
 
     let changes_a_running_cluster = preflight(&spec, &manifest, &state).await?;
     rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
+    somewhere_to_move(&spec, &rendered, &manifest.version, &state).await?;
 
     install_controls(&spec, &rendered, base_url, &manifest.version).await?;
     ensure_operator_key(&spec, &mut state).await?;
@@ -485,19 +513,28 @@ async fn preflight(
         let check = strict_checks("control");
         let asked = ask(&name)?;
         checks.spawn(async move {
-            preflight_host(&name, &target, None, &check).await?;
-            looked_at(name, &target, asked.telling_release("control")).await
+            let host = preflight_host(&name, &target, None, &check).await?;
+            looked_at(name, &target, asked.telling_release("control"))
+                .await
+                .map(|looked| (looked, host))
         });
     }
+    let mut endpoints = BTreeMap::new();
     for node in &spec.worker {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let kernel = kernel_check(&manifest.version, manifest.host_module_deb.is_some());
-        let check = strict_checks("worker");
+        let mut check = kernel_check(&manifest.version, manifest.host_module_deb.is_some());
+        if let Some(endpoint) = node.endpoint(&spec.cluster)? {
+            check.push_str(&links_check(node.at, &endpoint));
+            endpoints.insert(name.clone(), endpoint);
+        }
+        let strict = strict_checks("worker");
         let asked = ask(&name)?;
         checks.spawn(async move {
-            preflight_host(&name, &target, Some(&kernel), &check).await?;
-            looked_at(name, &target, asked.telling_release("worker")).await
+            let host = preflight_host(&name, &target, Some(&check), &strict).await?;
+            looked_at(name, &target, asked.telling_release("worker"))
+                .await
+                .map(|looked| (looked, host))
         });
     }
     for node in &spec.ingress {
@@ -506,23 +543,30 @@ async fn preflight(
         let check = strict_checks("ingress");
         let asked = ask(&name)?;
         checks.spawn(async move {
-            preflight_host(&name, &target, None, &check).await?;
-            looked_at(name, &target, asked.telling_release("ingress")).await
+            let host = preflight_host(&name, &target, None, &check).await?;
+            looked_at(name, &target, asked.telling_release("ingress"))
+                .await
+                .map(|looked| (looked, host))
         });
     }
 
     let mut others = Vec::new();
     let mut running = Vec::new();
+    let mut hosts = BTreeMap::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
-            Ok((name, said, asked)) => match judge(&said, &asked.salt, state, asked.authority) {
-                Identity::Other => others.push(name),
-                Identity::Same => running.push(installed_release(&said)),
-                Identity::Fresh => {}
-            },
+            Ok(((name, said, asked), host)) => {
+                match judge(&said, &asked.salt, state, asked.authority) {
+                    Identity::Other => others.push(name.clone()),
+                    Identity::Same => running.push(installed_release(&said)),
+                    Identity::Fresh => {}
+                }
+                hosts.insert(name, host);
+            }
             Err(error) => failed.push(format!("{error:#}")),
         }
     }
+    failed.extend(endpoints_by_host(&hosts, &endpoints));
     preflight_refusal(failed)?;
     not_this_cluster(others)?;
     Ok(changes_release(&running, &manifest.version))
@@ -602,6 +646,53 @@ async fn rules_followed(
         }
     }
     follows(manifest.applies, agreed, unasked)
+}
+
+/// Refuses, before any host is changed, a run that would drain the cluster's only worker while it runs
+/// machines: they would have nowhere to move, and today's drain would fail only after control was changed. Asked
+/// only of a cluster that runs (the state holds its API key) with one worker in the file, which is a member of it;
+/// a control plane that cannot be reached leaves the question to the drain, as before.
+async fn somewhere_to_move(
+    spec: &ClusterSpec,
+    rendered: &RenderedCluster,
+    version: &str,
+    state: &ClusterState,
+) -> Result<()> {
+    let ([node], [files], Some(key)) = (
+        spec.worker.as_slice(),
+        rendered.workers.as_slice(),
+        state.api_key.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    let Ok(session) = ControlSession::connect_leader(&spec.control, key).await else {
+        return Ok(());
+    };
+    let refused = async {
+        let members = session.nodes().await?.members;
+        if !members.iter().any(|member| {
+            member_name_and_kind(member) == Some((node.name.as_str(), MemberKind::Worker))
+        }) {
+            return Ok(None);
+        }
+        let changes = probe_worker(&node.ssh, version, files)
+            .await
+            .with_context(|| format!("failed to probe worker node '{}'", node.name))?
+            .needs_drain();
+        if !changes {
+            return Ok(None);
+        }
+        let machines = session.machines_on(&node.name).await?;
+        Ok::<_, anyhow::Error>(crate::control_api::nowhere_to_move(
+            &node.name, changes, &members, &machines,
+        ))
+    }
+    .await;
+    session.close().await;
+    match refused? {
+        Some(failure) => Err(failure.into()),
+        None => Ok(()),
+    }
 }
 
 /// The higher of the rules answered so far and `rules`: every control node
@@ -817,12 +908,94 @@ pub(crate) fn preflight_refusal(mut failed: Vec<String>) -> Result<()> {
     )
 }
 
+/// The preflight's look at a worker's links to a fabric, for a node reached at `at`: each is a card
+/// the host has, and none is in use. A name no card can have is no card of the host's, said
+/// without asking the host.
+pub(crate) fn links_check(at: Ipv4Addr, endpoint: &Endpoint) -> String {
+    if let Some(link) = endpoint
+        .links
+        .iter()
+        .find(|link| !a_card_s_name(link.as_str()))
+    {
+        let words = shell_quote(&format!(
+            "the host has no card named {link} (link-not-there)"
+        ));
+        return format!("echo {words} >&2\nexit 1\n");
+    }
+    let functions = [
+        "endpoint_reached",
+        "endpoint_routes",
+        "endpoint_carried",
+        "endpoint_networkd",
+        "endpoint_refused",
+    ]
+    .iter()
+    .map(|name| install_node_function(name).unwrap_or_default())
+    .collect::<String>();
+    let links = endpoint
+        .links
+        .iter()
+        .map(|link| shell_quote(link.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{functions}refused=$(endpoint_refused {} {} {links})\n[ -z \"$refused\" ] || {{ echo \"$refused\" >&2; exit 1; }}\n",
+        shell_quote(&at.to_string()),
+        shell_quote(&endpoint.address.to_string()),
+    )
+}
+
+/// Whether Linux could name a card `name`: 1 to 15 bytes, not `.` or `..`, and no slash, colon
+/// or white space.
+pub(crate) fn a_card_s_name(name: &str) -> bool {
+    (1..=15).contains(&name.len())
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|ch| ch == '/' || ch == ':' || ch.is_whitespace())
+}
+
+/// What the hosts the preflight found say against the workers' endpoints, given each node's host
+/// as the host itself tells it: two nodes on one host share its one endpoint, so they may not say
+/// two.
+pub(crate) fn endpoints_by_host(
+    hosts: &BTreeMap<String, String>,
+    endpoints: &BTreeMap<String, Endpoint>,
+) -> Vec<String> {
+    let mut refusals = Vec::new();
+    let mut by_host: BTreeMap<&str, Vec<(&str, &Endpoint)>> = BTreeMap::new();
+    for (name, endpoint) in endpoints {
+        if let Some(host) = hosts.get(name) {
+            by_host
+                .entry(host.as_str())
+                .or_default()
+                .push((name.as_str(), endpoint));
+        }
+    }
+    for said in by_host.values() {
+        for pair in said.windows(2) {
+            let ((first, one), (second, other)) = (pair[0], pair[1]);
+            if one != other {
+                refusals.push(format!(
+                    "nodes '{first}' and '{second}' are on one host and say two endpoints in a fabric: a host has one endpoint, so they say the same, or one of them says it"
+                ));
+            }
+        }
+    }
+    refusals
+}
+
+/// Looks at one host before any is changed; what the host says it is, its machine id and the id
+/// of the boot it runs, so that two nodes on one host are told from the host itself: hosts cloned
+/// with one machine id still run boots of their own. A host that says neither is taken as a host
+/// of its own.
 async fn preflight_host(
     name: &str,
     target: &str,
     worker_kernel: Option<&str>,
     strict_checks: &str,
-) -> Result<()> {
+) -> Result<String> {
     let mut script = String::from(
         r#"set -eu
 sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit 1; }
@@ -841,14 +1014,26 @@ command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required"
         script.push_str(WAY_BACK_CHECK);
         script.push_str(kernel_check);
     }
+    script.push_str(
+        "echo \"host $(cat /etc/machine-id 2>/dev/null) $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)\"\n",
+    );
+
     let output = ssh::run_stdin(target, "sh -s", script.as_bytes())
         .await
         .with_context(|| format!("preflight failed on node '{name}' ({target})"))?;
+    let host = output
+        .stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("host "))
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map_or_else(|| format!("node {name}"), |host| format!("machine {host}"));
     println!("  ok: {name} ({target})");
     for warning in warnings(&output.stdout) {
         println!("  warning: {name} ({target}): {warning}");
     }
-    Ok(())
+    Ok(host)
 }
 
 /// What a worker host's preflight says of the host's check of a packet's
@@ -1247,6 +1432,9 @@ async fn wait_until_worker_holds_nothing(
     }
 }
 
+/// Where a worker's host keeps what its endpoint in a fabric is; there only on a host that has one.
+pub(crate) const ENDPOINT_ENV: &str = "/etc/virtax/endpoint.env";
+
 async fn write_worker_configs(target: &str, files: &RenderedWorker) -> Result<Vec<&'static str>> {
     let worker_toml_changed = ssh::write_root_file(
         target,
@@ -1262,10 +1450,32 @@ async fn write_worker_configs(target: &str, files: &RenderedWorker) -> Result<Ve
         "0600",
     )
     .await?;
+    if storage_toml_changed {
+        ssh::run(
+            target,
+            &format!(
+                "sudo install -d -m 0700 -- {}",
+                ssh::shell_quote(&files.storage_local)
+            ),
+        )
+        .await?;
+    }
     let worker_env_changed =
         ssh::write_root_file(target, "/etc/virtax/worker.env", &files.worker_env, "0644").await?;
+    let endpoint_changed = match &files.endpoint_env {
+        Some(endpoint_env) => {
+            ssh::write_root_file(target, ENDPOINT_ENV, endpoint_env, "0644").await?
+        }
+        None => {
+            let output = ssh::run(target, &format!("sudo rm -fv -- {ENDPOINT_ENV}")).await?;
+            !output.stdout.trim().is_empty()
+        }
+    };
 
     let mut restarts = Vec::new();
+    if endpoint_changed {
+        restarts.push("virtax-speaker.service");
+    }
     if storage_toml_changed {
         restarts.push("virtax-storage.service");
     }
@@ -1541,6 +1751,47 @@ pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> Stri
     script.push_str("mountpoint -q /sys/fs/bpf || echo 'start:/sys/fs/bpf not mounted'\n");
     script.push_str("check_service virtax-storage.service\n");
     script.push_str("check_service virtax-worker.service\n");
+    script.push_str(&endpoint_probe(files));
+    script
+}
+
+/// What a worker's probe asks of its host's endpoint in a fabric: that the host is as the endpoint
+/// needs, each thing it is not a reason to change the worker under a drain, and that the speaker
+/// runs; for a worker without one, that its host keeps no endpoint file.
+pub(crate) fn endpoint_probe(files: &RenderedWorker) -> String {
+    let (Some(endpoint_env), Some((at, endpoint))) = (&files.endpoint_env, &files.endpoint) else {
+        let functions = ["endpoint_links_marked", "endpoint_left"]
+            .iter()
+            .map(|name| install_node_function(name).unwrap_or_default())
+            .collect::<String>();
+        return format!(
+            "[ ! -e {ENDPOINT_ENV} ] || echo 'drain:endpoint.env changed'\n{functions}endpoint_left '' | while read -r what; do echo \"drain:the host is not taken back from its endpoint: $what\"; done\n"
+        );
+    };
+    let functions = [
+        "endpoint_carried",
+        "endpoint_routes",
+        "endpoint_settings",
+        "endpoint_links_marked",
+        "endpoint_differs",
+    ]
+    .iter()
+    .map(|name| install_node_function(name).unwrap_or_default())
+    .collect::<String>();
+    let links = endpoint
+        .links
+        .iter()
+        .map(|link| shell_quote(link.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut script = file_check_snippet(ENDPOINT_ENV, endpoint_env, "0644", "endpoint.env");
+    script.push_str(&functions);
+    script.push_str(&format!(
+        "endpoint_differs '' {} {} {links} | while read -r what; do echo \"drain:the host is not as its endpoint needs: $what\"; done\n",
+        shell_quote(&at.to_string()),
+        shell_quote(&endpoint.address.to_string()),
+    ));
+    script.push_str("check_service virtax-speaker.service\n");
     script
 }
 

@@ -365,6 +365,7 @@ impl Drop for Link {
 /// What a block is joined to the storage server as, and as how many queues
 /// it was made: kept for as long as the block lives, so that it can be
 /// joined again whenever its link goes down.
+#[derive(Clone)]
 pub struct Join {
     storage: crate::storage::Storage,
     volume: VolumeName,
@@ -385,6 +386,29 @@ pub struct OtherQueues {
     pub built: u16,
 }
 
+impl Join {
+    /// Asks the storage server for the volume and opens a new link to it,
+    /// served with the queues the block was made with.
+    fn open(&self) -> anyhow::Result<(Link, Lease)> {
+        let lease = self.storage.attach(&self.volume, &self.block)?;
+        let stream = connect(lease.socket())?;
+        let link = Link::open(stream, self.volume.clone(), self.cpus)?;
+        if link.queues != self.queues {
+            return Err(OtherQueues {
+                volume: self.volume.clone(),
+                served: link.queues,
+                built: self.queues,
+            }
+            .into());
+        }
+        Ok((link, lease))
+    }
+}
+
+/// A link opened off the PCI root's lock for a block whose link broke,
+/// waiting for the block to start on it.
+type Ready = Arc<Mutex<Option<(Link, Lease)>>>;
+
 pub struct VhostUserBlock {
     link: Option<Link>,
     started: Vec<usize>,
@@ -392,6 +416,7 @@ pub struct VhostUserBlock {
     join: Join,
     volume: VolumeName,
     changes: Option<Changes>,
+    ready: Ready,
 }
 
 impl VhostUserBlock {
@@ -411,6 +436,7 @@ impl VhostUserBlock {
             volume: lease.volume().clone(),
             lease: Some(lease),
             changes: None,
+            ready: Ready::default(),
         })
     }
 
@@ -436,35 +462,37 @@ impl VhostUserBlock {
                 queues,
             },
             changes: None,
+            ready: Ready::default(),
         }
     }
 
     /// Joins the block to the storage server, again if it was joined before:
     /// the storage server is asked for the volume, a new link is opened, and
     /// the block keeps the count of queues it was made with.
+    /// A link opened off the lock since the last broke is taken as it is.
+    /// A lease of a storage server of the build before is numbered 0, and a
+    /// detach of the earlier one would let it go: it is not taken.
     fn connect(&mut self) -> anyhow::Result<()> {
         self.started.clear();
+        let ready = self
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .filter(|(_, lease)| lease.attachment() != 0);
         self.link = None;
         drop(self.lease.take());
         let started = Instant::now();
-        let join = &self.join;
-        let lease = join.storage.attach(&join.volume, &join.block)?;
-        let stream = connect(lease.socket())?;
-        let mut link = Link::open(stream, join.volume.clone(), join.cpus)?;
-        if link.queues != join.queues {
-            return Err(OtherQueues {
-                volume: join.volume.clone(),
-                served: link.queues,
-                built: join.queues,
-            }
-            .into());
-        }
+        let (mut link, lease) = match ready {
+            Some(ready) => ready,
+            None => self.join.open()?,
+        };
         if let Some(changes) = &self.changes
             && let Err(error) = link.watch(changes.clone())
         {
             tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot listen for the block's changes");
         }
-        tracing::info!(volume = %join.volume, took_us = started.elapsed().as_micros(), "a block is joined to the storage server");
+        tracing::info!(volume = %self.join.volume, took_us = started.elapsed().as_micros(), "a block is joined to the storage server");
         self.link = Some(link);
         self.lease = Some(lease);
         Ok(())
@@ -598,6 +626,31 @@ impl Backend for VhostUserBlock {
             Some(_) => Ok(()),
             None => self.connect(),
         }
+    }
+
+    /// Opens a new link to the storage server, waiting for it as long as it
+    /// takes to come back, unless one is ready already.
+    fn rejoiner(&self) -> Option<super::Rejoin> {
+        let (join, ready) = (self.join.clone(), Arc::downgrade(&self.ready));
+        Some(Arc::new(move |keep: &super::Keep<'_>| {
+            let ready = ready.upgrade().ok_or(super::Unjoined::Gone)?;
+            if ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+            {
+                return Ok(());
+            }
+            let mut opened = Some(join.open().map_err(super::Unjoined::Failed)?);
+            if keep(&mut || {
+                *ready.lock().unwrap_or_else(PoisonError::into_inner) = opened.take();
+            }) {
+                return Ok(());
+            }
+            tracing::info!(volume = %join.volume, "the block was joined again as its machine came to be held: what was opened is let go, and the block is joined at the resume");
+            drop(opened);
+            Err(super::Unjoined::Held)
+        }))
     }
 }
 

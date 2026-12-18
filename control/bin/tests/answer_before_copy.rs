@@ -128,6 +128,7 @@ async fn a_change_alone_is_answered_before_a_copy_is_brought_up_after_it() {
                 for _ in 0..150 {
                     networks
                         .create(network::CreateRequest {
+                            extern_: None,
                             described: None,
                             range: None,
                         })
@@ -146,6 +147,7 @@ async fn a_change_alone_is_answered_before_a_copy_is_brought_up_after_it() {
             let mut networks = networks.clone();
             networks
                 .create(network::CreateRequest {
+                    extern_: None,
                     described: None,
                     range: None,
                 })

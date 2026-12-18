@@ -129,6 +129,12 @@ pub struct Real {
     granted: Mutex<Granted>,
     usage: Mutex<BTreeMap<String, Nodes>>,
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
+    /// What the host's speaker says, and the endpoint as configured, on a
+    /// worker whose host has one.
+    speaks: std::sync::OnceLock<(
+        tokio::sync::watch::Receiver<Option<crate::speaker::Said>>,
+        virtax_cluster::configuration::Endpoint,
+    )>,
     flag_ignored: std::sync::atomic::AtomicBool,
     triggers: Option<crate::triggers::Triggers>,
     /// The addresses of the nodes whose address is a host name.
@@ -344,6 +350,8 @@ fn usage_request(
     cluster::UsageRequest {
         from: node.0.clone(),
         usage: Some(cluster::Usage {
+            endpoint: None,
+            networks: Vec::new(),
             load: usage.load,
             cpu: usage.cpu,
             memory: usage.memory,
@@ -397,6 +405,16 @@ impl Real {
     /// with every usage report; set once, from its own configuration.
     pub fn overcommits(&self, overcommit: virtax_cluster::Overcommit) {
         let _ = self.overcommit.set(overcommit);
+    }
+
+    /// Has every usage report carry what the host's speaker says of its
+    /// endpoint; set once, on a worker whose host has one.
+    pub fn speaks(
+        &self,
+        said: tokio::sync::watch::Receiver<Option<crate::speaker::Said>>,
+        configured: virtax_cluster::configuration::Endpoint,
+    ) {
+        let _ = self.speaks.set((said, configured));
     }
 
     /// The client this worker sends its usage to `control` with: made once
@@ -492,6 +510,7 @@ impl Real {
             granted: Mutex::new(Granted::default()),
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
+            speaks: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
             sizes: Mutex::new(BTreeMap::new()),
             views: Mutex::new(None),
@@ -2202,24 +2221,6 @@ impl Cluster for Real {
             })
     }
 
-    fn clear_previous_wait(&self, id: &MachineId) {
-        let light = self.cluster.repository().merged_light();
-        if let Some(placed) = light.table::<virtax_cluster::state::Machines>().get(&id.0)
-            && placed.on.as_deref() == Some(self.node.0.as_str())
-            && placed.phase == placed.wanted
-            && placed.moving.is_none()
-            && placed.arriving.is_none()
-            && placed.waiting.is_some()
-        {
-            crate::waiting::if_clear(id, || {
-                self.register(Change::Waiting {
-                    machine: id.clone(),
-                    why: None,
-                });
-            });
-        }
-    }
-
     fn granted_to(&self, layer: &AnyLayer) -> Vec<Placed> {
         let granted = self.granted.lock().expect("the grants are not poisoned");
         granted.to.get(layer).map_or_else(Vec::new, |places| {
@@ -2537,6 +2538,10 @@ impl Cluster for Real {
         Some(routes)
     }
 
+    fn connected(&self) -> crate::speaker::Told {
+        crate::net::told(&self.cluster.repository().merged())
+    }
+
     fn placed_at(&self, address: &str) -> Option<cluster::Placed> {
         placed_at(&self.cluster.repository().merged(), &self.node, address)
     }
@@ -2557,7 +2562,7 @@ impl Cluster for Real {
     }
 
     fn directory(&self) -> crate::dns::Directory {
-        crate::dns::Directory::new(&self.cluster.repository().merged())
+        crate::dns::Directory::new(&self.cluster.repository().merged(), &self.node().0)
     }
 
     async fn usage(&self, usage: Usage) {
@@ -2574,6 +2579,12 @@ impl Cluster for Real {
             &sizes,
         );
         request.held = self.cluster.repository().said_held();
+        if let (Some((said, configured)), Some(usage)) = (self.speaks.get(), request.usage.as_mut())
+        {
+            let (endpoint, networks) = crate::speaker::reported(said.borrow().as_ref(), configured);
+            usage.endpoint = endpoint;
+            usage.networks = networks;
+        }
         let controls = match self.cluster.leader() {
             Some(leader) => vec![leader.clone()],
             None => self.cluster.controls().to_vec(),
@@ -2637,6 +2648,7 @@ fn shape(shape: Option<&model::Shape>) -> (Shape, Vec<Disk>) {
             Some(device::Kind::Net(net)) => Some(Net {
                 name: net.name.as_str().into(),
                 address: net.address.clone().unwrap_or_default(),
+                scope: net.scope,
             }),
             Some(device::Kind::Block(_)) | None => None,
         })
@@ -3752,6 +3764,7 @@ mod tests {
                         },
                         model::Device {
                             kind: Some(device::Kind::Net(model::NetDevice {
+                                scope: None,
                                 name: "eth0".into(),
                                 network: "net_a".into(),
                                 address: Some("10.64.0.2".into()),

@@ -1,4 +1,4 @@
-use virtax_network_maps::{Address, Config, Net, hardware, place};
+use virtax_network_maps::{Address, Config, Net, hardware, place, scope, wrapped};
 
 use crate::decision::{Decision, Reason};
 use crate::maps;
@@ -21,19 +21,35 @@ impl Place {
     }
 }
 
+/// Delivers to the net of `destination` in the scope `vni`: straight when
+/// it is here, wrapped to its worker otherwise, a net of a connected network
+/// under a kind of its own with its scope in the inner destination.
+// More arguments than a BPF call passes in registers: inlined it takes none.
+#[inline(always)]
 pub fn to_net(
     frame: Frame,
     config: &Config,
     net: &Net,
+    vni: u32,
     destination: Address,
     wrapped: u32,
 ) -> Decision {
     match Place::of(net) {
-        Some(Place::Here { ifindex }) => deliver(frame, config, ifindex, destination),
-        Some(Place::There { worker }) => Decision::Wrap {
+        Some(Place::Here { ifindex }) => deliver(frame, config, ifindex, vni, destination),
+        Some(Place::There { worker }) if vni == scope::CLUSTER => Decision::Wrap {
             remote: worker,
             wrapped,
         },
+        Some(Place::There { worker }) => {
+            let Some(ethernet) = frame.ethernet() else {
+                return Decision::Drop(Reason::Short);
+            };
+            ethernet.destination = scope::hardware(vni);
+            Decision::Wrap {
+                remote: worker,
+                wrapped: wrapped::in_scope(wrapped, vni),
+            }
+        }
         None => Decision::Drop(Reason::NoRoute),
     }
 }
@@ -61,12 +77,20 @@ pub fn here(net: &Net) -> Option<u32> {
     }
 }
 
-fn deliver(frame: Frame, config: &Config, ifindex: u32, destination: Address) -> Decision {
+// More arguments than a BPF call passes in registers: inlined it takes none.
+#[inline(always)]
+fn deliver(
+    frame: Frame,
+    config: &Config,
+    ifindex: u32,
+    vni: u32,
+    destination: Address,
+) -> Decision {
     let Some(ethernet) = frame.ethernet() else {
         return Decision::Drop(Reason::Short);
     };
     ethernet.destination = hardware(destination);
     ethernet.source = hardware(config.gateway);
-    maps::seen(destination);
+    maps::seen_in(vni, destination);
     Decision::Redirect { ifindex }
 }

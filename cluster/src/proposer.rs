@@ -503,6 +503,7 @@ pub struct Nodes {
     raise_due: crate::RaiseDue,
     raise_answer: crate::RaiseAnswer,
     reports_answer: crate::ReportsAnswer,
+    fabric: Arc<crate::fabric::Fabric>,
 }
 
 fn parse_v4(text: &str) -> Option<(u32, u32)> {
@@ -838,6 +839,67 @@ pub(crate) fn capacity_told(
 #[cfg(test)]
 mod capacity_tests;
 
+/// The change a leader proposes for what `from` said of its host's endpoint
+/// in a fabric with its usage, when that differs from its member's in
+/// `agreed`: a worker says only its own, so the change names the reporter
+/// and nobody else. Nothing below the seventh rules, nor for a node that is
+/// not a worker of the cluster.
+pub(crate) fn endpoint_told(
+    agreed: &crate::state::State,
+    from: &str,
+    usage: &crate::proto::Usage,
+) -> Option<crate::proto::EndpointSaid> {
+    agreed
+        .table::<crate::state::Members>()
+        .get(&String::from(from))
+        .filter(|member| crate::state::is_worker(member))
+        .filter(|_| crate::rules::seventh(agreed))
+        .filter(|member| member.endpoint != usage.endpoint)
+        .map(|_| crate::proto::EndpointSaid {
+            node: String::from(from),
+            endpoint: usage.endpoint.clone(),
+        })
+}
+
+#[cfg(test)]
+mod endpoint_told_tests;
+
+/// The record of the build a member `from` says it runs, with the rules it
+/// applies and its size, when that differs from what `agreed` holds of it:
+/// what the leader proposes. The rules are told as the node says them,
+/// whatever build the other nodes run, so that a node that comes back on
+/// another build in a roll keeps a range and is not taken for one that
+/// knows nothing; every build since the rules were numbered applies a Built
+/// that carries them alike. None for a node that is not a member.
+pub(crate) fn built_told(
+    agreed: &crate::state::State,
+    from: &str,
+    build: &str,
+    applies: Option<crate::proto::Applies>,
+    size: Option<crate::proto::Sized>,
+) -> Option<crate::proto::Built> {
+    let member = agreed
+        .table::<crate::state::Members>()
+        .get(&from.to_owned())?;
+    let applies_known = applies.is_none() || member.applies == applies;
+    let size = size.filter(|size| {
+        crate::rules::sixth(agreed)
+            && (member.cpus, member.memory_total) != (Some(size.cpus), Some(size.memory_total))
+    });
+    if member.build.as_deref() == Some(build) && applies_known && size.is_none() {
+        return None;
+    }
+    Some(crate::proto::Built {
+        node: from.to_owned(),
+        build: build.to_owned(),
+        applies,
+        size,
+    })
+}
+
+#[cfg(test)]
+mod built_told_tests;
+
 impl Nodes {
     async fn record_build(
         &self,
@@ -848,35 +910,11 @@ impl Nodes {
     ) {
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let state = self.repository.agreed().1;
-        let recorded = state
-            .table::<crate::state::Members>()
-            .get(&from.to_owned())
-            .map(|member| {
-                (
-                    member.build.as_deref(),
-                    member.applies,
-                    (member.cpus, member.memory_total),
-                )
-            });
-        let Some((recorded, recorded_applies, recorded_size)) = recorded else {
+        let Some(built) = built_told(&state, from, build, applies, size).filter(|_| leading) else {
             return;
         };
-        let applies = applies.filter(|_| crate::rules::all_run(&state, crate::BUILD));
-        let applies_known = applies.is_none() || recorded_applies == applies;
-        let size = size.filter(|size| {
-            crate::rules::sixth(&state)
-                && recorded_size != (Some(size.cpus), Some(size.memory_total))
-        });
-        if !leading || (recorded == Some(build) && applies_known && size.is_none()) {
-            return;
-        }
         let change = Change {
-            change: Some(crate::proto::change::Change::Built(crate::proto::Built {
-                node: from.to_owned(),
-                build: build.to_owned(),
-                applies,
-                size,
-            })),
+            change: Some(crate::proto::change::Change::Built(built)),
         };
         if let Err(error) = self.proposer.propose(change).await {
             tracing::warn!(%error, node = from, "the node's build is not recorded");
@@ -1111,7 +1149,13 @@ impl nodes_server::Nodes for Nodes {
             );
         }
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
+        if let Some(raft) = self.proposer.raft.as_ref().filter(|_| leading) {
+            let term = raft.metrics().borrow_watched().current_term;
+            self.fabric
+                .heard(&request.from, term, usage.networks.clone());
+        }
         let agreed = self.repository.agreed().1;
+        let endpoint = endpoint_told(&agreed, &request.from, &usage).filter(|_| leading);
         let kept = agreed
             .table::<crate::state::Pools>()
             .get(&request.from)
@@ -1138,6 +1182,14 @@ impl nodes_server::Nodes for Nodes {
                 tracing::warn!(%error, node = request.from, "the worker's size is not recorded");
             }
         }
+        if let Some(said) = endpoint {
+            let change = Change {
+                change: Some(crate::proto::change::Change::EndpointSaid(said)),
+            };
+            if let Err(error) = self.proposer.propose(change).await {
+                tracing::warn!(%error, node = request.from, "the worker's endpoint is not recorded");
+            }
+        }
         Ok(Response::new(UsageAnswer {}))
     }
 
@@ -1160,6 +1212,22 @@ impl nodes_server::Nodes for Nodes {
                     .and_then(|since| u64::try_from(since.as_nanos()).ok())
             }),
         }))
+    }
+
+    async fn seen(
+        &self,
+        _request: Request<crate::proto::SeenRequest>,
+    ) -> Result<Response<crate::proto::SeenAnswer>, Status> {
+        let Some(raft) = self.proposer.raft.as_ref().filter(|raft| raft.is_leader()) else {
+            return Err(Status::unavailable("the control node asked does not lead"));
+        };
+        let term = raft.metrics().borrow_watched().current_term;
+        let agreed = self.repository.agreed().1;
+        Ok(Response::new(crate::fabric::answer(&self.fabric.figures(
+            term,
+            std::time::SystemTime::now(),
+            |worker| crate::fabric::alive_worker(&agreed, worker),
+        ))))
     }
 
     async fn usage_reports(
@@ -1298,6 +1366,7 @@ pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
         raise_due: Arc::clone(&cluster.raise_due),
         raise_answer: Arc::clone(&cluster.raise_answer),
         reports_answer: Arc::clone(&cluster.reports_answer),
+        fabric: Arc::clone(&cluster.fabric),
     }
 }
 

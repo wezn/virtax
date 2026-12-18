@@ -348,7 +348,9 @@ impl PortHandle {
     ///
     /// # Errors
     ///
-    /// [`Missing::NoSuchPort`](crate::Missing::NoSuchPort) when there is none of this id.
+    /// [`Missing::NoSuchPort`](crate::Missing::NoSuchPort) when there is none of this id, and
+    /// [`Conflict::NetConnected`](crate::Conflict::NetConnected) when the net is on a connected network, which the outside reaches through its
+    /// fabric.
     pub async fn point(&self, to: Option<Target>) -> Result<PublicPort, Error> {
         let request = api::PointRequest {
             port: self.id.clone().into(),
@@ -399,7 +401,8 @@ pub struct Allocate {
 }
 
 impl Allocate {
-    /// Sends what arrives at it to this port of a machine.
+    /// Sends what arrives at it to this port of a machine. A port is never pointed at a net of a connected network: the
+    /// port is then refused with [`Conflict::NetConnected`](crate::Conflict::NetConnected).
     pub fn to(mut self, to: Target) -> Self {
         self.request.to = Some(to.wire());
         self

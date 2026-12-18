@@ -4,8 +4,11 @@
 
 use super::*;
 
-/// A worker on its own directory, with a fake vmm served for one machine.
-async fn served(directory: &Path) -> (Worker<Local, FakeProcesses>, Arc<FakeProcesses>, PathBuf) {
+/// A worker on its own directory, with a fake vmm served holding `held`.
+pub(super) async fn served(
+    directory: &Path,
+    held: &str,
+) -> (Worker<Local, FakeProcesses>, Arc<FakeProcesses>, PathBuf) {
     let local = Arc::new(
         Local::open("worker-0".into(), directory.join("record.json"), || {
             State::new(64 * MIB, Vec::new())
@@ -40,7 +43,7 @@ async fn served(directory: &Path) -> (Worker<Local, FakeProcesses>, Arc<FakeProc
     for (_, vmm) in processes.running.lock().unwrap().values() {
         vmm.0.lock().unwrap().holding = Some((
             machine::Machine {
-                id: "slowed".into(),
+                id: held.into(),
                 ..Default::default()
             },
             machine::Phase::Running as i32,
@@ -91,7 +94,7 @@ fn refuse_freeing(processes: &FakeProcesses, refuses: bool) {
 #[tokio::test]
 async fn a_slowed_machine_runs_freely_again_on_the_way_out() {
     let directory = tempfile::tempdir().unwrap();
-    let (worker, processes, socket) = served(directory.path()).await;
+    let (worker, processes, socket) = served(directory.path(), "slowed").await;
     let id = MachineId::from("slowed-out");
     let mut hand = hand_over(&worker, &socket);
     hand.slow(&id, 0.5).await.expect("slowed");
@@ -110,7 +113,7 @@ async fn a_slowed_machine_runs_freely_again_on_the_way_out() {
 async fn a_vmm_that_does_not_let_the_machine_run_freely_leaves_it_marked_and_saying_so_until_its_next_look_succeeds()
  {
     let directory = tempfile::tempdir().unwrap();
-    let (worker, processes, socket) = served(directory.path()).await;
+    let (worker, processes, socket) = served(directory.path(), "slowed").await;
     let id = MachineId::from("slowed-refused");
     let mut hand = hand_over(&worker, &socket);
     hand.slow(&id, 0.3).await.expect("slowed");
@@ -142,7 +145,7 @@ async fn a_vmm_that_does_not_let_the_machine_run_freely_leaves_it_marked_and_say
 #[tokio::test]
 async fn work_that_ends_with_its_machine_slowed_leaves_it_to_the_next_look() {
     let directory = tempfile::tempdir().unwrap();
-    let (worker, processes, socket) = served(directory.path()).await;
+    let (worker, processes, socket) = served(directory.path(), "slowed").await;
     let id = MachineId::from("slowed-cut");
     let mut hand = hand_over(&worker, &socket);
     hand.slow(&id, 0.5).await.expect("slowed");
@@ -161,7 +164,7 @@ async fn work_that_ends_with_its_machine_slowed_leaves_it_to_the_next_look() {
 async fn a_worker_counts_on_the_rest_of_its_switches_after_it_starts_again() {
     let directory = tempfile::tempdir().unwrap();
     {
-        let (worker, _, _) = served(directory.path()).await;
+        let (worker, _, _) = served(directory.path(), "slowed").await;
         assert_eq!(
             worker.shared.switch_rest(),
             super::super::straight::SWITCH_FIXED
@@ -207,7 +210,7 @@ async fn a_worker_counts_on_the_rest_of_its_switches_after_it_starts_again() {
 #[tokio::test]
 async fn a_worker_keeps_its_last_healthy_round_rates_into_each_worker() {
     let directory = tempfile::tempdir().unwrap();
-    let (worker, _, _) = served(directory.path()).await;
+    let (worker, _, _) = served(directory.path(), "slowed").await;
     let (one, other) = (NodeName::from("worker-1"), NodeName::from("worker-2"));
     assert_eq!(
         worker.shared.recent_rate(&one),
@@ -244,7 +247,7 @@ async fn found(worker: &Worker<Local, FakeProcesses>, socket: &Path) -> Option<R
 #[tokio::test]
 async fn a_machine_found_again_whose_vmm_does_not_let_it_run_freely_is_marked() {
     let directory = tempfile::tempdir().unwrap();
-    let (worker, processes, socket) = served(directory.path()).await;
+    let (worker, processes, socket) = served(directory.path(), "slowed").await;
     refuse_freeing(&processes, true);
     let running = found(&worker, &socket).await;
     assert!(running.is_some(), "the machine is found again");
@@ -267,7 +270,7 @@ async fn a_machine_found_again_whose_vmm_does_not_let_it_run_freely_is_marked() 
 #[tokio::test]
 async fn a_machine_given_up_while_marked_takes_its_mark_and_reason_with_it() {
     let directory = tempfile::tempdir().unwrap();
-    let (worker, processes, socket) = served(directory.path()).await;
+    let (worker, processes, socket) = served(directory.path(), "slowed").await;
     let id = MachineId::from("slowed-given-up");
     let mut hand = hand_over(&worker, &socket);
     hand.slow(&id, 0.5).await.expect("slowed");

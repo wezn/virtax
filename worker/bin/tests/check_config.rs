@@ -62,3 +62,22 @@ fn check_config_names_the_key_a_worker_cannot_use_and_none_of_the_values() {
     assert!(said.contains("invalid type, expected"), "{said}");
     assert!(!said.contains("hunter2"), "{said}");
 }
+
+#[test]
+fn check_config_reads_a_worker_s_endpoint_in_a_fabric_and_says_why_one_cannot_be() {
+    let good =
+        "\n[own.evpn]\nas = 4200001021\nendpoint = \"192.0.2.21\"\nlinks = [\"ens6f0np0\"]\n";
+    let output = checked(&format!("{WORKER}{good}"), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
+    let output = checked(
+        &format!("{WORKER}{}", good.replace("192.0.2.21", "10.0.0.2")),
+        &[],
+    );
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("does not describe an endpoint in a fabric"),
+        "{said}"
+    );
+}

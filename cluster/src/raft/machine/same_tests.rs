@@ -30,7 +30,7 @@ pub(super) mod generator;
 
 const STEPS: usize = 1_500;
 const SEEDS: [u64; 3] = [11, 12, 13];
-const RULES: [u32; 1] = [5];
+const RULES: [u32; 2] = [5, 7];
 /// The node whose own changes are laid over what is agreed in the view.
 const OWN: &str = "w1";
 
@@ -154,7 +154,20 @@ async fn open(directory: &std::path::Path) -> (Log, Machine) {
 /// One generated log at `rules`, through every way a node holds the state.
 async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<String> {
     let changes = generator::generated(seed, STEPS, rules);
-    let afresh = oracle(shape, seed, rules, &changes);
+    through_a_node_along(shape, seed, rules, &changes, &[]).await
+}
+
+/// `changes` from the generated start at `rules`, through every way a node
+/// holds the state: the node is opened again from its keep where the dice
+/// say, and after each change of `reopened`, which ends a batch.
+async fn through_a_node_along(
+    shape: &canonical::Shape,
+    seed: u64,
+    rules: u32,
+    changes: &[proto::Change],
+    reopened: &[usize],
+) -> Vec<String> {
+    let afresh = oracle(shape, seed, rules, changes);
     let mut differ = Vec::new();
 
     let mut held = crate::state::State::decode(&start(rules, seed)).expect("the start reads");
@@ -186,7 +199,12 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
     let mut readers: Vec<Arc<crate::state::State>> = Vec::new();
     let mut next = 0usize;
     while next < changes.len() {
-        let last = (next + 1 + roll(8) as usize).min(changes.len());
+        let rolled = (next + 1 + roll(8) as usize).min(changes.len());
+        let forced = reopened
+            .iter()
+            .map(|at| at + 1)
+            .find(|end| *end > next && *end <= rolled);
+        let last = forced.unwrap_or(rolled);
         let batch = &changes[next..last];
         let agreed_before = match next {
             0 => start(rules, seed),
@@ -232,10 +250,11 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
             ));
             break;
         }
-        match roll(12) {
-            0 => readers.push(Arc::clone(&current.state)),
-            1 => readers.clear(),
-            2 => {
+        match (forced.is_some(), roll(12)) {
+            (false, 0) => readers.push(Arc::clone(&current.state)),
+            (false, 1) => readers.clear(),
+            (true, _) | (false, 2) => {
+                let held = machine.shared().current();
                 machine.keep().expect("kept");
                 drop(machine);
                 drop(log);
@@ -247,6 +266,23 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
                         next - 1
                     ));
                     break;
+                }
+                if forced.is_some() {
+                    let anew = crate::state::State::decode(&afresh[next - 1].0.written)
+                        .expect("decoded anew");
+                    let index = |state: &crate::state::State| {
+                        state
+                            .table::<crate::state::Machines>()
+                            .entries::<crate::state::MachineAddress>()
+                    };
+                    let wanted = index(&anew);
+                    if index(&held.state) != wanted || index(&opened.state) != wanted {
+                        differ.push(format!(
+                            "seed {seed}, rules {rules}: the address index after change {} is not the one of the state decoded anew",
+                            next - 1
+                        ));
+                        break;
+                    }
                 }
             }
             _ => {}
@@ -399,17 +435,34 @@ fn sent_row_by_row(
 /// stake: no rules number changes, only how the state travels.
 #[test]
 fn a_state_sent_row_by_row_along_a_generated_log_is_the_learner_s_state() {
+    for rules in [5, 7] {
+        sent_along(rules);
+    }
+}
+
+/// [`a_state_sent_row_by_row_along_a_generated_log_is_the_learner_s_state`]
+/// at `rules`: at the seventh, a state holding connected networks, nets of
+/// them and the workers' endpoints.
+fn sent_along(rules: u32) {
     let mut state = crate::state::State::default();
     let raise = proto::Change {
         change: Some(proto::change::Change::RaiseRules(proto::RaiseRules {
-            to: 5,
+            to: rules,
         })),
     };
     let _ = apply::apply_to(&mut state, raise);
     let mut runs = 0;
-    for (at, change) in generator::generated(7, 300, 5).into_iter().enumerate() {
+    let mut connected = 0;
+    for (at, change) in generator::generated(7, 600, rules).into_iter().enumerate() {
         let _ = apply::apply_to(&mut state, change);
         runs = runs.max(state.runs().rows().count());
+        connected = connected.max(
+            state
+                .table::<crate::state::Networks>()
+                .in_order()
+                .filter(|network| network.extern_.is_some())
+                .count(),
+        );
         if at % 25 != 24 {
             continue;
         }
@@ -417,11 +470,87 @@ fn a_state_sent_row_by_row_along_a_generated_log_is_the_learner_s_state() {
             match sent_row_by_row(&state, before) {
                 Ok(read) => assert!(
                     read == state,
-                    "after change {at}, sent as before: {before}: the learner's state differs"
+                    "rules {rules}, after change {at}, sent as before: {before}: the learner's state differs"
                 ),
-                Err(why) => panic!("after change {at}, sent as before: {before}: {why}"),
+                Err(why) => {
+                    panic!("rules {rules}, after change {at}, sent as before: {before}: {why}")
+                }
             }
         }
     }
     assert!(runs > 0, "the log holds places as runs");
+    assert!(
+        rules < 7 || connected > 0,
+        "at the seventh rules the learner is sent connected networks"
+    );
+    assert!(
+        rules < 7 || two_scopes(&state),
+        "and one address held in two scopes"
+    );
+}
+
+/// Whether some address is a net's in two scopes of `state`.
+fn two_scopes(state: &crate::state::State) -> bool {
+    let mut scopes: std::collections::BTreeMap<String, std::collections::BTreeSet<Option<u32>>> =
+        Default::default();
+    for machine in state.table::<crate::state::Machines>().in_order() {
+        for device in machine.shape.iter().flat_map(|shape| &shape.devices) {
+            if let Some(model::device::Kind::Net(net)) = &device.kind
+                && let Some(address) = &net.address
+            {
+                scopes.entry(address.clone()).or_default().insert(net.scope);
+            }
+        }
+    }
+    scopes.values().any(|scopes| scopes.len() > 1)
+}
+
+/// A log at the sixth rules raised to the seventh in its middle, through
+/// every way a node holds the state, the node opened again from its keep
+/// just before the raise, at it and just after; and the state sent to a
+/// learner row by row on both sides of the raise and at the end.
+#[test]
+fn a_log_raised_to_the_seventh_rules_in_its_middle_is_held_alike_every_way() {
+    let shape = canonical::Shape::of(&canonical::descriptors());
+    for seed in SEEDS {
+        let (changes, raised) = generator::generated_raising_to_seventh(seed, STEPS);
+        let differ = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(through_a_node_along(
+                &shape,
+                seed,
+                6,
+                &changes,
+                &[raised - 1, raised, raised + 1],
+            ));
+        assert!(differ.is_empty(), "{differ:#?}");
+        let mut state = crate::state::State::decode(&start(6, seed)).expect("the start reads");
+        for (at, change) in changes.iter().enumerate() {
+            let _ = apply::apply_to(&mut state, change.clone());
+            if [raised - 1, raised + 1, changes.len() - 1].contains(&at) {
+                for before in [false, true] {
+                    let read = sent_row_by_row(&state, before)
+                        .unwrap_or_else(|why| panic!("seed {seed}, after change {at}: {why}"));
+                    assert!(
+                        read == state,
+                        "seed {seed}, after change {at}, sent as before: {before}: the learner's state differs"
+                    );
+                }
+            }
+        }
+        assert_eq!(crate::rules_of(&state), 7, "seed {seed}: raised");
+        assert!(
+            state
+                .table::<crate::state::Networks>()
+                .in_order()
+                .any(|network| network.extern_.is_some()),
+            "seed {seed}: the learner is sent connected networks"
+        );
+        assert!(
+            two_scopes(&state),
+            "seed {seed}: and an address in two scopes"
+        );
+    }
 }

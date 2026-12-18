@@ -84,6 +84,8 @@ async fn learner(common: &Common, at: Ipv4Addr, keep: &Path) -> Up {
 fn network(id: String) -> Change {
     Change {
         change: Some(change::Change::CreateNetwork(CreateNetwork {
+            extern_: None,
+            own: None,
             id,
             made: None,
             described: None,

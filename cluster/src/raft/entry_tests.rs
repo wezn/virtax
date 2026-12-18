@@ -107,6 +107,8 @@ fn a_compact_entry_is_its_change_with_little_more() {
         (
             "a network made",
             Kind::CreateNetwork(proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: String::from("net_0123456789abcdef"),
                 made: None,
                 described: None,

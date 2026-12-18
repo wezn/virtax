@@ -196,6 +196,16 @@ impl fmt::Display for Said<'_> {
 }
 
 words! {
+    /// Which list of route targets a connected network lacks: [`Invalid::NoTargets`].
+    TargetList, "list of route targets" {
+        /// The targets it takes routes in by.
+        Import => "import",
+        /// The targets its own routes carry.
+        Export => "export",
+    }
+}
+
+words! {
     /// What is longer than it may be, or of which there are too many.
     Limited, "limit" {
         /// A thing's name.
@@ -216,6 +226,8 @@ words! {
         From => "from",
         /// The names a net is found by.
         Names => "names",
+        /// The route targets a connected network imports, or those it exports.
+        Targets => "targets",
     }
 }
 
@@ -397,6 +409,30 @@ pub enum Invalid {
         /// What was given, in milliseconds.
         held_still_at_most: i64,
     },
+    /// This is not a number a fabric knows a routed network by: not a whole number from 1 to 16777215.
+    NotAVni {
+        /// The number given.
+        vni: u64,
+    },
+    /// This is not a route target.
+    NotATarget {
+        /// The first target given, to import or to export, that is not one, as it was written.
+        target: String,
+    },
+    /// A connected network imports at least one route target and exports at least one.
+    NoTargets {
+        /// The list that has none.
+        missing: TargetList,
+    },
+    /// A connected network needs a range of its own.
+    NoRangeGiven,
+    /// The range of a connected network shares addresses with the addresses the cluster gives its own machines.
+    InOwnAddresses {
+        /// The range given.
+        range: String,
+        /// The addresses the cluster gives its own machines.
+        addresses: String,
+    },
     /// A network's range is not within the addresses the cluster gives machines, or holds the gateway's address.
     NotInAddresses {
         /// The range given.
@@ -512,6 +548,15 @@ impl Invalid {
             }
             Self::NotIssued { .. } => "only a certificate from an issuer can be got anew",
             Self::NotASpan { .. } => "the longest a machine may be held still is more than nothing",
+            Self::NotAVni { .. } => "this is not a number a fabric knows a routed network by",
+            Self::NotATarget { .. } => "this is not a route target",
+            Self::NoTargets { .. } => {
+                "a connected network imports at least one route target and exports at least one"
+            }
+            Self::NoRangeGiven => "a connected network needs a range of its own",
+            Self::InOwnAddresses { .. } => {
+                "the range of a connected network shares addresses with the addresses the cluster gives its own machines"
+            }
             Self::NotInAddresses { .. } => {
                 "the range is not within the addresses the cluster gives machines, or holds the gateway's address"
             }
@@ -625,7 +670,12 @@ impl fmt::Display for Invalid {
                 "held still at most",
                 format_args!("{held_still_at_most} ms"),
             ),
-            Self::NotInAddresses { range, addresses } => Said::new(self.reason())
+            Self::NotAVni { vni } => Said::new(self.reason()).field("vni", vni),
+            Self::NotATarget { target } => Said::new(self.reason()).field("target", target),
+            Self::NoTargets { missing } => Said::new(self.reason()).field("missing", missing),
+            Self::NoRangeGiven => Said::new(self.reason()),
+            Self::InOwnAddresses { range, addresses }
+            | Self::NotInAddresses { range, addresses } => Said::new(self.reason())
                 .field("range", range)
                 .field("addresses", addresses),
             Self::NotABlock { block } => Said::new(self.reason()).field("block", block),
@@ -977,6 +1027,25 @@ pub enum Conflict {
         /// The network.
         network: NetworkId,
     },
+    /// The network is not connected to anything outside the cluster: a network is connected when it is made, or
+    /// never.
+    NotConnected {
+        /// The network.
+        network: NetworkId,
+    },
+    /// The net is on a connected network, which the outside reaches through the fabric it is connected to: a public
+    /// port, a host or an SSH gateway points at a net of a connected network.
+    NetConnected {
+        /// The machine.
+        machine: MachineId,
+        /// Its net.
+        net: String,
+    },
+    /// The worker the machine is on has no endpoint in the fabric with a session up.
+    NoEndpointThere {
+        /// The worker.
+        node: NodeName,
+    },
     /// Nothing of virtax runs inside an efi machine.
     NoInit {
         /// The machine.
@@ -1174,6 +1243,15 @@ impl Conflict {
             }
             Self::AddressTaken { .. } => "another net in the cluster has the address",
             Self::NetworkInUse { .. } => "machines still have nets on the network",
+            Self::NotConnected { .. } => {
+                "the network is not connected to anything outside the cluster"
+            }
+            Self::NetConnected { .. } => {
+                "the net is on a connected network, which the outside reaches through the fabric it is connected to"
+            }
+            Self::NoEndpointThere { .. } => {
+                "the worker the machine is on has no endpoint in the fabric with a session up"
+            }
             Self::NoInit { .. } => "nothing of virtax runs inside an efi machine",
             Self::BootBlockStays { .. } => "a machine cannot lose the block it starts from",
             Self::NotDrained { .. } => "the worker still has machines on it",
@@ -1251,7 +1329,13 @@ impl fmt::Display for Conflict {
                 .field("why", why),
             Self::Mismatch { device } => Said::new(self.reason()).field("device", device),
             Self::AddressTaken { address } => Said::new(self.reason()).field("address", address),
-            Self::NetworkInUse { network } => Said::new(self.reason()).field("network", network),
+            Self::NetworkInUse { network } | Self::NotConnected { network } => {
+                Said::new(self.reason()).field("network", network)
+            }
+            Self::NetConnected { machine, net } => Said::new(self.reason())
+                .field("machine", machine)
+                .field("net", net),
+            Self::NoEndpointThere { node } => Said::new(self.reason()).field("node", node),
             Self::NoInit { machine } => Said::new(self.reason()).field("machine", machine),
             Self::BootBlockStays { block } => Said::new(self.reason()).field("block", block),
             Self::NotDrained { node } => Said::new(self.reason()).field("node", node),
@@ -1327,7 +1411,14 @@ impl fmt::Display for Conflict {
 #[non_exhaustive]
 pub enum Exhausted {
     /// No worker has room for the machine: the machine's `waiting` says what every worker lacks.
-    NoRoom,
+    NoRoom {
+        /// In words, when it says more than the reason does: that the only workers with room take no new machines
+        /// just now, or what every worker lacks. For a machine with a net on a connected network it says that no
+        /// worker that could take it has an endpoint in the fabric with a session up, or runs a build that knows
+        /// connected networks; of one named worker, that its host has no such endpoint, or that its build does not
+        /// know connected networks.
+        why: Option<String>,
+    },
     /// No address of the machines' block is free.
     NoAddressFree {
         /// The block that is full: the network's range, or the range every net's address is picked from when the network has none.
@@ -1372,7 +1463,7 @@ impl Exhausted {
 impl fmt::Display for Exhausted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoRoom => Said::new(self.reason()),
+            Self::NoRoom { why } => Said::new(self.reason()).maybe("why", why.as_ref()),
             Self::NoAddressFree { block } => Said::new(self.reason()).field("block", block),
             Self::PoolFull => Said::new(self.reason()),
             Self::NoFreePort { address } => {
@@ -1405,6 +1496,14 @@ pub enum Forbidden {
         /// Their address.
         email: String,
     },
+    /// The routed network or one of the route targets is reserved in the cluster's configuration, and no network may
+    /// name it.
+    ReservedInTheFabric {
+        /// The routed network's number, when it is the reserved thing.
+        vni: Option<u32>,
+        /// Each reserved target the request names, importing or exporting; none when it is the number alone.
+        targets: Vec<String>,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1427,6 +1526,9 @@ impl Forbidden {
             Self::NotAdmitted { .. } => {
                 "the provider vouches for this person, and the configuration does not let them in"
             }
+            Self::ReservedInTheFabric { .. } => {
+                "the routed network or one of the route targets is reserved in the cluster's configuration, and no network may name it"
+            }
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1441,6 +1543,12 @@ impl fmt::Display for Forbidden {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
             Self::NotAdmitted { email } => Said::new(self.reason()).field("email", email),
+            Self::ReservedInTheFabric { vni, targets } => {
+                Said::new(self.reason()).maybe("vni", vni.as_ref()).maybe(
+                    "targets",
+                    (!targets.is_empty()).then(|| targets.join(", ")).as_ref(),
+                )
+            }
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1664,6 +1772,7 @@ fn limited(value: i32) -> Option<Limited> {
         model::over_limit::What::Rules => Limited::Rules,
         model::over_limit::What::From => Limited::From,
         model::over_limit::What::Names => Limited::Names,
+        model::over_limit::What::Targets => Limited::Targets,
     })
 }
 
@@ -2021,7 +2130,10 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 node: it.node.into(),
             })
         }
-        "virtax.machine.NoRoom" => Error::Exhausted(Exhausted::NoRoom),
+        "virtax.machine.NoRoom" => {
+            let it: model::NoRoom = decoded(bytes)?;
+            Error::Exhausted(Exhausted::NoRoom { why: it.why })
+        }
         "virtax.cluster.NoAddressFree" => {
             let it: cluster::NoAddressFree = decoded(bytes)?;
             Error::Exhausted(Exhausted::NoAddressFree { block: it.block })
@@ -2321,6 +2433,57 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             let it: api::machine::NotASpan = decoded(bytes)?;
             Error::Invalid(Invalid::NotASpan {
                 held_still_at_most: it.held_still_at_most,
+            })
+        }
+        "virtax.machine.NotAVni" => {
+            let it: model::NotAVni = decoded(bytes)?;
+            Error::Invalid(Invalid::NotAVni { vni: it.vni })
+        }
+        "virtax.machine.NotATarget" => {
+            let it: model::NotATarget = decoded(bytes)?;
+            Error::Invalid(Invalid::NotATarget { target: it.target })
+        }
+        "virtax.machine.NoTargets" => {
+            let it: model::NoTargets = decoded(bytes)?;
+            let missing = match model::no_targets::Missing::try_from(it.missing).ok()? {
+                model::no_targets::Missing::Import => TargetList::Import,
+                model::no_targets::Missing::Export => TargetList::Export,
+                model::no_targets::Missing::Unspecified => return None,
+            };
+            Error::Invalid(Invalid::NoTargets { missing })
+        }
+        "virtax.machine.NoRangeGiven" => Error::Invalid(Invalid::NoRangeGiven),
+        "virtax.machine.InOwnAddresses" => {
+            let it: model::InOwnAddresses = decoded(bytes)?;
+            Error::Invalid(Invalid::InOwnAddresses {
+                range: it.range,
+                addresses: it.addresses,
+            })
+        }
+        "virtax.machine.NotConnected" => {
+            let it: model::NotConnected = decoded(bytes)?;
+            Error::Conflict(Conflict::NotConnected {
+                network: NetworkId::from(it.network),
+            })
+        }
+        "virtax.machine.NetConnected" => {
+            let it: model::NetConnected = decoded(bytes)?;
+            Error::Conflict(Conflict::NetConnected {
+                machine: MachineId::from(it.machine),
+                net: it.net,
+            })
+        }
+        "virtax.machine.NoEndpointThere" => {
+            let it: model::NoEndpointThere = decoded(bytes)?;
+            Error::Conflict(Conflict::NoEndpointThere {
+                node: it.node.into(),
+            })
+        }
+        "virtax.machine.ReservedInTheFabric" => {
+            let it: model::ReservedInTheFabric = decoded(bytes)?;
+            Error::Forbidden(Forbidden::ReservedInTheFabric {
+                vni: it.vni,
+                targets: it.targets,
             })
         }
         "virtax.machine.NotInAddresses" => {

@@ -65,7 +65,12 @@ pub enum Order {
         point: PointId,
         seen: bool,
     },
-    Drop(VolumeName),
+    /// Lets a volume go: `removed` when its machine is removed, which alone
+    /// lets go a disk the storage server does not serve.
+    Drop {
+        volume: VolumeName,
+        removed: bool,
+    },
     /// Lets a volume go as it is, for a moving machine's switch.
     Release(VolumeName),
     /// Takes a released volume back, as its switch did not happen.
@@ -105,6 +110,12 @@ pub enum Order {
     },
     Forget(Vec<LocalLayer>),
     Local,
+    /// The storage server's store, new to it, is known, once each of
+    /// `volumes` (those open here) is looked at against it.
+    KnownStore {
+        store: String,
+        volumes: Vec<VolumeName>,
+    },
 }
 
 impl From<Order> for wire::Ordered {
@@ -152,7 +163,10 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 point: point.0,
                 seen,
             }),
-            Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
+            Order::Drop { volume, removed } => O::Drop(wire::OrderDrop {
+                volume: volume.0,
+                removed,
+            }),
             Order::Release(volume) => O::Release(wire::OrderRelease { volume: volume.0 }),
             Order::Resume(volume) => O::Resume(wire::OrderResume { volume: volume.0 }),
             Order::GiveUp(volume) => O::GiveUp(wire::OrderGiveUp { volume: volume.0 }),
@@ -202,6 +216,10 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 volume: volume.0,
                 size,
             }),
+            Order::KnownStore { store, volumes } => O::KnownStore(wire::OrderKnownStore {
+                store,
+                volumes: volumes.into_iter().map(|volume| volume.0).collect(),
+            }),
             Order::Forget(layers) => O::Forget(wire::OrderForget {
                 layers: layers.into_iter().map(Into::into).collect(),
             }),
@@ -234,7 +252,10 @@ impl TryFrom<wire::Ordered> for Order {
                 point: fetch.point.into(),
                 seen: fetch.seen,
             },
-            O::Drop(drop) => Order::Drop(drop.volume.into()),
+            O::Drop(drop) => Order::Drop {
+                volume: drop.volume.into(),
+                removed: drop.removed,
+            },
             O::Release(release) => Order::Release(release.volume.into()),
             O::Resume(resume) => Order::Resume(resume.volume.into()),
             O::GiveUp(give_up) => Order::GiveUp(give_up.volume.into()),
@@ -276,6 +297,10 @@ impl TryFrom<wire::Ordered> for Order {
             O::Grow(grow) => Order::Grow {
                 volume: grow.volume.into(),
                 size: grow.size,
+            },
+            O::KnownStore(known) => Order::KnownStore {
+                store: known.store,
+                volumes: known.volumes.into_iter().map(VolumeName::from).collect(),
             },
         })
     }
@@ -356,6 +381,19 @@ pub struct Heard {
     pub local: Option<Vec<LocalLayer>>,
     pub kept: BTreeSet<PointId>,
     pub saved: BTreeSet<MemoryLayerName>,
+    /// The volumes the storage server does not serve, each with its live
+    /// layer: not in its store, which is new to it. Until they are dropped.
+    pub behind: BTreeMap<VolumeName, LayerName>,
+    /// The storage server's store as it said on this link.
+    pub store: Option<Store>,
+}
+
+/// A storage server's local store, by its identity, and whether it is new to
+/// the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Store {
+    pub id: String,
+    pub fresh: bool,
 }
 
 impl Heard {
@@ -378,6 +416,8 @@ impl Heard {
     /// what it holds and whether it keeps logs, Sizes last of all.
     fn forget_what_the_link_said(&mut self) {
         self.held.clear();
+        self.behind.clear();
+        self.store = None;
         self.server_holds = None;
         self.keeps_logs = false;
     }
@@ -400,6 +440,8 @@ pub struct Hearing {
     /// Whether this link has said that its storage server cannot forget a
     /// point's state yet.
     cannot_forget_said: std::sync::atomic::AtomicBool,
+    /// How many conversations with the storage server have begun.
+    conversations: std::sync::atomic::AtomicU64,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -423,9 +465,19 @@ impl Default for Hearing {
             left: Mutex::default(),
             forgets: Mutex::default(),
             cannot_forget_said: std::sync::atomic::AtomicBool::new(false),
+            conversations: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
+
+/// Why a Drop is failed that the storage server told dropped although it
+/// does not serve the volume and the Drop was not for a removal.
+pub const DROPPED_NOT_SERVED: &str = "told dropped a disk the storage server does not serve, whose machine is not removed: the disk stays held here, and nothing of the drop is taken";
+
+/// Why an order is failed that the storage server was given on a
+/// conversation that ended before it answered.
+pub const STARTED_AGAIN: &str =
+    "the storage server started again before it answered: the order is given again on the next try";
 
 impl Order {
     /// Whether the storage server answers the order, by telling what it
@@ -439,13 +491,14 @@ impl Order {
             | Order::Bring(_)
             | Order::Keep { .. }
             | Order::Fetch { .. }
-            | Order::Drop(_)
+            | Order::Drop { .. }
             | Order::Release(_)
             | Order::Resume(_)
             | Order::GiveUp(_)
             | Order::Follow { .. }
             | Order::TakeOver { .. } => true,
             Order::Grow { .. }
+            | Order::KnownStore { .. }
             | Order::Forget(_)
             | Order::Local
             | Order::Unfollow(_)
@@ -463,7 +516,7 @@ impl Order {
             | Order::WarmHeld(_)
             | Order::Keep { .. }
             | Order::Fetch { .. }
-            | Order::Drop(_)
+            | Order::Drop { .. }
             | Order::Release(_)
             | Order::Resume(_)
             | Order::GiveUp(_)
@@ -475,9 +528,19 @@ impl Order {
             | Order::Save(_)
             | Order::Bring(_)
             | Order::Grow { .. }
+            | Order::KnownStore { .. }
             | Order::Forget(_)
             | Order::Local => false,
         }
+    }
+
+    /// Whether the order is given again on a new conversation with the
+    /// storage server, when it went unanswered on the one before: a
+    /// repeatable order, and a save or a bring, which the server that
+    /// started again is not carrying out, and which skips a layer whole or
+    /// held already.
+    fn is_given_again(&self) -> bool {
+        self.is_repeatable() || matches!(self, Order::Save(_) | Order::Bring(_))
     }
 
     /// Whether `other` is the same order, for the same thing.
@@ -596,6 +659,19 @@ impl Hearing {
         self.changed.subscribe()
     }
 
+    /// Whether a Dropped told for `volume` leaves it held: the storage server
+    /// does not serve it, and no Drop for a removal of its machine waits for
+    /// an answer. The worker, not the server, knows the machine is not
+    /// removed.
+    fn keeps_held(&self, volume: &VolumeName) -> bool {
+        self.read(|heard| heard.behind.contains_key(volume))
+            && self
+                .unanswered(&|order| {
+                    matches!(order, Order::Drop { volume: of, removed: true } if of == volume)
+                })
+                .is_empty()
+    }
+
     /// The orders the storage server has not answered yet that `of` picks.
     pub fn unanswered(&self, of: &dyn Fn(&Order) -> bool) -> Vec<Order> {
         self.unanswered
@@ -605,6 +681,23 @@ impl Hearing {
             .filter(|order| of(order))
             .cloned()
             .collect()
+    }
+
+    /// The storage server's store, when it said on this link that the store
+    /// is new to it and no KnownStore was ordered on this link since: taken,
+    /// so that it is ordered once a link.
+    pub fn take_fresh_store(&self) -> Option<String> {
+        if !self.read(|heard| heard.store.as_ref().is_some_and(|store| store.fresh)) {
+            return None;
+        }
+        let mut found = None;
+        self.change(|heard| {
+            if let Some(store) = heard.store.as_mut().filter(|store| store.fresh) {
+                store.fresh = false;
+                found = Some(store.id.clone());
+            }
+        });
+        found
     }
 
     /// How long the storage server has said nothing at all.
@@ -663,6 +756,36 @@ impl Hearing {
             .retain_mut(|order| !answered(order));
     }
 
+    /// How many conversations with the storage server have begun: what a
+    /// worker gave it that is not followed by an answer, such as a disk's
+    /// size, is given again once this grows.
+    pub fn conversations(&self) -> u64 {
+        self.conversations
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Fails to their waiters, at once, the orders of `sent` not answered
+    /// that are not given again on a new conversation: the storage server
+    /// that took them started again, and what it did of them is not known.
+    fn fail_cut(&self, sent: &[(Order, Option<virtax_program::TraceContext>)]) {
+        let cut: Vec<Order> = self
+            .still_unanswered(sent)
+            .into_iter()
+            .map(|(order, _)| order)
+            .filter(|order| !order.is_given_again())
+            .collect();
+        if cut.is_empty() {
+            return;
+        }
+        tracing::warn!(orders = ?cut, "{STARTED_AGAIN}");
+        self.change(|heard| {
+            for order in &cut {
+                heard.failed.push((order.clone(), STARTED_AGAIN.to_owned()));
+            }
+        });
+        self.answered(|waiting| cut.iter().any(|order| waiting.same(order)));
+    }
+
     /// The orders of `sent` that are not answered yet.
     fn still_unanswered(
         &self,
@@ -705,7 +828,7 @@ impl Link {
         match &order {
             Order::Warm(volume)
             | Order::WarmHeld(volume)
-            | Order::Drop(volume)
+            | Order::Drop { volume, .. }
             | Order::Release(volume)
             | Order::GiveUp(volume)
             | Order::TakeOver { volume, .. } => {
@@ -742,6 +865,7 @@ impl Link {
             | Order::Bring(_)
             | Order::Keep { .. }
             | Order::Grow { .. }
+            | Order::KnownStore { .. }
             | Order::Forget(_)
             | Order::Local
             | Order::KeepLog { .. } => {}
@@ -789,10 +913,14 @@ async fn talk<C: Cluster>(
             .cannot_forget_said
             .store(false, std::sync::atomic::Ordering::Relaxed);
         heard.heard_from();
+        heard.fail_cut(&in_flight);
+        heard
+            .conversations
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let lost: Vec<_> = heard
             .still_unanswered(&in_flight)
             .into_iter()
-            .filter(|(order, _)| order.is_repeatable())
+            .filter(|(order, _)| order.is_given_again())
             .collect();
         in_flight.clear();
         if !lost.is_empty() {
@@ -1046,10 +1174,38 @@ async fn hear<C: Cluster>(
                         heard.warm.insert(volume);
                     });
                 }
+                T::Behind(behind) => {
+                    tracing::error!(
+                        volume = behind.volume,
+                        live = behind.live,
+                        "told a volume is not served: its live layer is not in the storage server's store, which is new to it"
+                    );
+                    heard.change(|heard| {
+                        let volume = VolumeName::from(behind.volume);
+                        heard.warm.remove(&volume);
+                        heard.lives.remove(&volume);
+                        heard.behind.insert(volume, LayerName::from(behind.live));
+                    });
+                }
+                T::Dropped(dropped)
+                    if heard.keeps_held(&VolumeName::from(dropped.volume.clone())) =>
+                {
+                    let volume = VolumeName::from(dropped.volume);
+                    tracing::error!(%volume, "{DROPPED_NOT_SERVED}");
+                    let cut = heard.unanswered(&|order| {
+                        matches!(order, Order::Drop { volume: of, .. } | Order::GiveUp(of) if *of == volume)
+                    });
+                    heard.answered(|order| cut.iter().any(|waiting| waiting.same(order)));
+                    heard.change(|heard| {
+                        for order in cut {
+                            heard.failed.push((order, DROPPED_NOT_SERVED.to_owned()));
+                        }
+                    });
+                }
                 T::Dropped(dropped) => {
                     tracing::info!(volume = dropped.volume, "told dropped");
                     heard.answered(|order| {
-                        matches!(order, Order::Drop(volume) | Order::GiveUp(volume) if volume.0 == dropped.volume)
+                        matches!(order, Order::Drop { volume, .. } | Order::GiveUp(volume) if volume.0 == dropped.volume)
                     });
                     heard.change(|heard| {
                         let volume = VolumeName::from(dropped.volume.clone());
@@ -1060,6 +1216,7 @@ async fn hear<C: Cluster>(
                             heard.given_up.insert(volume.clone());
                         }
                         heard.give_up_refused.remove(&volume);
+                        heard.behind.remove(&volume);
                         heard.dropped.insert(volume);
                     });
                     cluster.register(Change::Dropped {
@@ -1116,7 +1273,13 @@ async fn hear<C: Cluster>(
                 }
                 T::Sizes(sizes) => {
                     tracing::info!(?sizes, "told the pool volumes' sizes");
-                    heard.change(|heard| heard.keeps_logs = sizes.keeps_logs);
+                    heard.change(|heard| {
+                        heard.keeps_logs = sizes.keeps_logs;
+                        heard.store = (!sizes.store.is_empty()).then(|| Store {
+                            id: sizes.store.clone(),
+                            fresh: sizes.fresh,
+                        });
+                    });
                     cluster.sizes(
                         sizes
                             .pools
@@ -1469,7 +1632,8 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Saving(_)
         | T::Released(_)
         | T::Resumed(_)
-        | T::Followed(_) => {
+        | T::Followed(_)
+        | T::Behind(_) => {
             return None;
         }
     })

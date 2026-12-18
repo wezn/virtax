@@ -223,8 +223,10 @@ impl GatewayHandle {
     ///
     /// # Errors
     ///
-    /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine) when there is no such machine, and
-    /// [`Conflict::NoInit`](crate::Conflict::NoInit) when it is an efi machine.
+    /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine) when there is no such machine,
+    /// [`Conflict::NoInit`](crate::Conflict::NoInit) when it is an efi machine, and
+    /// [`Conflict::NetConnected`](crate::Conflict::NetConnected) when its first net is on a connected network: a gateway is never pointed at such
+    /// a machine.
     pub async fn point(&self, to: Option<MachineId>) -> Result<Gateway, Error> {
         let request = api::PointRequest {
             gateway: self.id.clone().into(),
@@ -309,7 +311,8 @@ pub struct CreateGateway {
 }
 
 impl CreateGateway {
-    /// Lands clients in this oci machine.
+    /// Lands clients in this oci machine. A gateway is never pointed at a machine whose first net is on a connected
+    /// network: the gateway is then refused with [`Conflict::NetConnected`](crate::Conflict::NetConnected).
     pub fn to(mut self, machine: impl Into<MachineId>) -> Self {
         self.request.to = Some(machine.into().into());
         self

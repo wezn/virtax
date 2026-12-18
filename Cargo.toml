@@ -10,6 +10,11 @@ members = [
     "control/api",
     "control/bin",
     "control/license",
+    "fabric",
+    "fabric/endpoint",
+    "fabric/names",
+    "fabric/maps",
+    "fabric/try",
     "guest/init",
     "guest/init/proto",
     "guest/program",
@@ -49,6 +54,8 @@ publish = false
 [workspace.dependencies]
 virtax-client = { path = "client" }
 virtax-cluster = { path = "cluster" }
+virtax-fabric-endpoint = { path = "fabric/endpoint" }
+virtax-fabric-names = { path = "fabric/names" }
 virtax-cluster-proto = { path = "cluster/protocol" }
 virtax-control-api = { path = "control/api" }
 virtax-guest-program = { path = "guest/program" }
@@ -56,6 +63,8 @@ virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
 virtax-license = { path = "control/license" }
 virtax-init-proto = { path = "guest/init/proto" }
+virtax-fabric = { path = "fabric" }
+virtax-fabric-maps = { path = "fabric/maps" }
 virtax-network = { path = "worker/network" }
 virtax-network-maps = { path = "worker/network/maps" }
 virtax-machine = { path = "machine" }
@@ -70,6 +79,7 @@ aes-gcm = "0.10"
 hkdf = "0.13"
 anyhow = "1"
 aya = "0.16"
+aya-obj = "0.6"
 base64 = "0.22"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 bytes = "1"
@@ -88,6 +98,7 @@ hyper = "1"
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 include_dir = "0.7"
+ipnet = "2"
 jiff = "1"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
 kvm-ioctls = "0.25"
@@ -113,6 +124,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "for
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+socket2 = { version = "0.6", features = ["all"] }
 rpds = "1"
 smallvec = "1"
 ssh-key = { version = "0.6", features = ["ed25519", "getrandom", "std"] }

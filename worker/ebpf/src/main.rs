@@ -12,14 +12,17 @@
 
 mod answer;
 mod arp;
+mod connected;
 mod decision;
 mod deliver;
 mod dhcp;
 mod egress;
+mod fabric;
 mod from_other_hosts;
 mod from_this_host;
 mod machine;
 mod maps;
+mod names;
 mod nodes;
 mod packet;
 mod wrap;
@@ -37,10 +40,43 @@ pub fn at_the_machine(ctx: TcContext) -> i32 {
     }
 }
 
+/// The program at the tap of a net of a connected network: one of its own,
+/// so that neither it nor the cluster's own runs out of the verifier's
+/// stack for the other's sake.
+#[classifier]
+pub fn at_the_connected_machine(ctx: TcContext) -> i32 {
+    let Some(config) = maps::config() else {
+        return not_configured();
+    };
+    let ifindex = packet::fields(&ctx).ifindex;
+    match maps::scoped_tap(ifindex) {
+        Some(tap) => connected::at_the_machine(ctx, config, ifindex, tap),
+        None => decision::Decision::Drop(decision::Reason::NoTap).conclude(&ctx, config),
+    }
+}
+
 #[classifier]
 pub fn from_other_hosts(ctx: TcContext) -> i32 {
     match maps::config() {
         Some(config) => from_other_hosts::from_other_hosts(&ctx, config),
+        None => not_configured(),
+    }
+}
+
+#[classifier]
+pub fn from_the_fabric(ctx: TcContext) -> i32 {
+    match maps::config() {
+        Some(config) => fabric::from_the_fabric(&ctx, config),
+        None => not_configured(),
+    }
+}
+
+/// The program where a device for names lets out what the names' sockets
+/// of its routed network answer.
+#[classifier]
+pub fn from_the_names(ctx: TcContext) -> i32 {
+    match maps::config() {
+        Some(config) => names::answered(&ctx, config),
         None => not_configured(),
     }
 }

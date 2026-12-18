@@ -503,7 +503,7 @@ fn state(dice: &mut Dice) -> State {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "net");
-        let _ = state.put::<Networks>(virtax_machine::proto::Network {
+        let _ = state.put::<Networks>(virtax_cluster::proto::KeptNetwork {
             id,
             range: dice.chance(50).then(|| String::from("r")),
             ..Default::default()
@@ -692,7 +692,7 @@ fn changed(dice: &mut Dice, before: &State) -> State {
     shake(
         dice,
         &mut networks,
-        |dice| virtax_machine::proto::Network {
+        |dice| virtax_cluster::proto::KeptNetwork {
             id: fresh("net")(dice),
             ..Default::default()
         },
@@ -952,6 +952,8 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
                 node: format!("w{}", dice.roll(4)),
             })],
             2 => vec![Kind::CreateNetwork(virtax_cluster::proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: format!("net_{step}"),
                 made: None,
                 described: None,

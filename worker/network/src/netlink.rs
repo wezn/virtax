@@ -8,8 +8,8 @@ use netlink_packet_core::{
 };
 use netlink_packet_route::address::{AddressAttribute, AddressMessage};
 use netlink_packet_route::link::{
-    AfSpecInet6, AfSpecUnspec, In6AddrGenMode, InfoData, InfoGeneve, InfoKind, LinkAttribute,
-    LinkFlags, LinkInfo, LinkMessage,
+    AfSpecInet6, AfSpecUnspec, In6AddrGenMode, InfoData, InfoGeneve, InfoKind, InfoVxlan,
+    LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
 };
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
@@ -30,6 +30,7 @@ const HOST_PREFIX: u8 = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Tunnel { port: u16 },
+    Fabric { port: u16 },
     Dummy,
 }
 
@@ -51,6 +52,14 @@ impl std::fmt::Display for Range {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/{}", self.first, self.length)
     }
+}
+
+/// A device on the host, as listed.
+pub(crate) struct Device {
+    pub(crate) index: u32,
+    pub(crate) name: String,
+    pub(crate) alias: Option<String>,
+    pub(crate) up: bool,
 }
 
 pub(crate) struct Netlink {
@@ -150,6 +159,32 @@ impl Netlink {
             })
     }
 
+    /// Whether the device `index` is of `kind`, made with what `make` gives
+    /// it; only the tunnel to the fabric is ever asked.
+    pub(crate) fn is_made_as(&mut self, index: u32, kind: Kind) -> Result<bool, Error> {
+        let Kind::Fabric { port } = kind else {
+            return Ok(true);
+        };
+        let link = self.link(index)?;
+        let vxlan: Vec<&InfoVxlan> = link
+            .attributes
+            .iter()
+            .filter_map(|attribute| match attribute {
+                LinkAttribute::LinkInfo(infos) => Some(infos),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|info| match info {
+                LinkInfo::Data(InfoData::Vxlan(vxlan)) => Some(vxlan),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        Ok(vxlan.contains(&&InfoVxlan::CollectMetadata(true))
+            && vxlan.contains(&&InfoVxlan::Port(port))
+            && vxlan.contains(&&InfoVxlan::Learning(false)))
+    }
+
     pub(crate) fn make(&mut self, name: &str, kind: Kind) -> Result<bool, Error> {
         let mut link = LinkMessage::default();
         link.attributes.push(LinkAttribute::IfName(name.to_owned()));
@@ -159,6 +194,14 @@ impl Netlink {
                 LinkInfo::Data(InfoData::Geneve(vec![
                     InfoGeneve::CollectMetadata,
                     InfoGeneve::Port(port),
+                ])),
+            ],
+            Kind::Fabric { port } => vec![
+                LinkInfo::Kind(InfoKind::Vxlan),
+                LinkInfo::Data(InfoData::Vxlan(vec![
+                    InfoVxlan::CollectMetadata(true),
+                    InfoVxlan::Port(port),
+                    InfoVxlan::Learning(false),
                 ])),
             ],
             Kind::Dummy => vec![LinkInfo::Kind(InfoKind::Dummy)],
@@ -212,7 +255,44 @@ impl Netlink {
         )
     }
 
-    #[cfg(test)]
+    /// Every device of the host, by its index, with its name and alias.
+    /// Every device on the host.
+    pub(crate) fn devices(&mut self) -> Result<Vec<Device>, Error> {
+        let answers = self.dump(
+            "listing the devices",
+            RouteNetlinkMessage::GetLink(LinkMessage::default()),
+        )?;
+        Ok(answers
+            .into_iter()
+            .filter_map(|answer| match answer {
+                RouteNetlinkMessage::NewLink(link) => Some(link),
+                _ => None,
+            })
+            .filter_map(|link| {
+                let name = link
+                    .attributes
+                    .iter()
+                    .find_map(|attribute| match attribute {
+                        LinkAttribute::IfName(name) => Some(name.clone()),
+                        _ => None,
+                    })?;
+                let alias = link
+                    .attributes
+                    .iter()
+                    .find_map(|attribute| match attribute {
+                        LinkAttribute::IfAlias(alias) => Some(alias.clone()),
+                        _ => None,
+                    });
+                Some(Device {
+                    index: link.header.index,
+                    name,
+                    alias,
+                    up: link.header.flags.contains(LinkFlags::Up),
+                })
+            })
+            .collect())
+    }
+
     pub(crate) fn link(&mut self, index: u32) -> Result<LinkMessage, Error> {
         let mut request = LinkMessage::default();
         request.header.index = index;
@@ -254,6 +334,11 @@ impl Netlink {
                         vec![AfSpecInet6::AddrGenMode(In6AddrGenMode::None)],
                     )]))
             }
+            Change::NoArp => {
+                link.header.flags = LinkFlags::Noarp;
+                link.header.change_mask = LinkFlags::Noarp;
+            }
+            Change::Alias(ref alias) => link.attributes.push(LinkAttribute::IfAlias(alias.clone())),
         }
         self.ack(
             || format!("setting {change:?} on device {index}"),
@@ -472,7 +557,7 @@ impl Netlink {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Change {
     Up,
     Mtu(u16),
@@ -480,6 +565,9 @@ pub(crate) enum Change {
     QueueLength(u32),
     Hardware(virtax_network_maps::Hardware),
     NoIpv6,
+    NoArp,
+    /// The device's alias: what marks a device as the worker's own.
+    Alias(String),
 }
 
 /// The host's address and route changes, as the kernel tells them: subscribed before

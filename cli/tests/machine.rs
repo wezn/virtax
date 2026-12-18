@@ -60,6 +60,7 @@ fn placed() -> Placed {
                 },
                 model::Device {
                     kind: Some(model::device::Kind::Net(model::NetDevice {
+                        scope: None,
                         name: "eth0".to_owned(),
                         network: "n-1".to_owned(),
                         address: Some("10.0.0.2".to_owned()),

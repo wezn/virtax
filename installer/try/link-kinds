@@ -1,0 +1,26 @@
+#!/bin/bash
+# Whether this machine's kernel makes every kind of link the installer's root tests make (installer/src/
+# endpoint_host_tests.rs: a bond and its ports, a bridge, a VLAN, a VRF, pairs of cards, a dummy card), tried in a
+# network namespace of its own that is removed again. Prints the kinds it lacks and exits 1, or says all are there.
+#
+# usage: installer/try/link-kinds      (needs sudo without a password, as ./check does)
+set -uo pipefail
+space=vxkinds-$$
+sudo -n ip netns add "$space" || { echo "link-kinds: cannot make a network namespace (sudo -n ip netns add)" >&2; exit 1; }
+trap 'sudo -n ip netns delete "$space" 2>/dev/null' EXIT
+made() { sudo -n ip -n "$space" link add "$@" >/dev/null 2>&1; }
+missing=""
+made kb type bond mode active-backup || missing="$missing bond"
+made kr type bridge || missing="$missing bridge"
+if made kv type veth peer name kw; then
+    made link kv name kv.100 type vlan id 100 || missing="$missing vlan"
+else
+    missing="$missing veth vlan"
+fi
+made kf type vrf table 10 || missing="$missing vrf"
+made kd type dummy || missing="$missing dummy"
+if [ -n "$missing" ]; then
+    echo "link-kinds: this kernel makes no link of the kinds:$missing; the installer's root tests make them: run them on a machine whose kernel has them (for a kernel with modules: modprobe bonding 8021q vrf dummy)" >&2
+    exit 1
+fi
+echo "link-kinds: bond, bridge, veth, vlan, vrf and dummy links can be made here"

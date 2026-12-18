@@ -40,6 +40,7 @@ message OverLimit {
     WHAT_RULES = 6;
     WHAT_FROM = 7;
     WHAT_NAMES = 8;
+    WHAT_TARGETS = 9;
   }
   What what = 1;
 }
@@ -72,6 +73,121 @@ message Network {
   // The addresses the nets on this network are given, as an IPv4 block, when
   // the network was made with a range of its own.
   optional string range = 6;
+  // What the network is connected to outside the cluster, with what the
+  // cluster's hosts last said of it; none on a network of the cluster's
+  // own. Only an answer has it: the cluster's state keeps a network as a
+  // KeptNetwork, whose field 7 is the Extern a caller sent, so that the
+  // seen numbers never reach a row or the log.
+  optional ExternSeen extern = 7;
+}
+
+// What a network is connected to outside the cluster.
+message Extern {
+  oneof kind {
+    Evpn evpn = 1;
+  }
+}
+
+// A routed network of an EVPN fabric, as a caller names it.
+message Evpn {
+  uint32 vni = 1;
+  repeated string import = 2;
+  repeated string export = 3;
+}
+
+// A change of the route targets of a connected network: each list given
+// replaces the one it had, and one not given stays as it is.
+message ExternChange {
+  oneof kind {
+    EvpnChange evpn = 1;
+  }
+}
+
+message EvpnChange {
+  optional Targets import = 1;
+  optional Targets export = 2;
+}
+
+message Targets {
+  repeated string targets = 1;
+}
+
+// A connected network as it is read back: what the caller said of the
+// fabric, and what the cluster's hosts last said of it. Its fields 1 to 3
+// are Evpn's, so an Extern's bytes read as an ExternSeen with nothing seen.
+message ExternSeen {
+  oneof kind {
+    EvpnSeen evpn = 1;
+  }
+}
+
+message EvpnSeen {
+  uint32 vni = 1;
+  repeated string import = 2;
+  repeated string export = 3;
+  Routes routes = 4;
+  Sessions sessions = 5;
+  // When a host last said any of this; none until one has.
+  google.protobuf.Timestamp said = 6;
+}
+
+message Routes {
+  // Routes of the fabric taken in, on the host that holds the most.
+  uint64 learned = 1;
+  // Routes the cluster's hosts announce, added up.
+  uint64 announced = 2;
+}
+
+message Sessions {
+  // The sessions with the fabric up, over every host that has an endpoint,
+  // and how many the hosts' configurations name.
+  uint32 up = 1;
+  uint32 of = 2;
+}
+
+message NotAVni {
+  uint64 vni = 1;
+}
+
+message NotATarget {
+  string target = 1;
+}
+
+message NoTargets {
+  enum Missing {
+    MISSING_UNSPECIFIED = 0;
+    MISSING_IMPORT = 1;
+    MISSING_EXPORT = 2;
+  }
+  Missing missing = 1;
+}
+
+message NoRangeGiven {}
+
+message InOwnAddresses {
+  string range = 1;
+  string addresses = 2;
+}
+
+message NotConnected {
+  string network = 1;
+}
+
+message NetConnected {
+  string machine = 1;
+  string net = 2;
+}
+
+message NoEndpointThere {
+  string node = 1;
+}
+
+// A routed network or route targets the cluster's configuration reserves:
+// the number when it is the reserved thing, and each reserved target the
+// request names, importing or exporting.
+message ReservedInTheFabric {
+  optional uint32 vni = 1;
+  repeated string targets = 2;
 }
 
 message NotOfTheNetwork {
@@ -172,6 +288,9 @@ message NetDevice {
   optional string address = 3;
   Egress egress = 4;
   repeated string names = 5;
+  // From rules 7: the routed network whose scope the address is in, by its
+  // number in the fabric; none for the cluster's own addresses.
+  optional uint32 scope = 6;
 }
 
 message Device {
@@ -394,7 +513,10 @@ message NoInit {
   string machine = 1;
 }
 
-message NoRoom {}
+message NoRoom {
+  // In words, when it says more than the reason does.
+  optional string why = 1;
+}
 
 message SecretStore {
   string id = 1;

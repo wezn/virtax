@@ -8,6 +8,8 @@ use crate::{Agreed, LARGEST_CHANGE, Position};
 fn change(at: u64, bytes: usize) -> Agreed {
     let named = |name: String| proto::Change {
         change: Some(Kind::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: format!("net-{at}"),
             made: None,
             described: Some(virtax_machine::proto::Described {

@@ -21,11 +21,17 @@ import { guestServiceArea, hostServiceArea } from "./services";
 
 export type { Face } from "./answer";
 
-export function fakeApi(face: () => Face): Api {
+export type FakeOptions = { rules?: number; reserved?: { vnis?: number[]; targets?: string[] } };
+
+export function fakeApi(face: () => Face, options: FakeOptions = {}): Api {
   const rows = seedRows();
   enliven(rows);
   if (many() > 0) night(rows, many());
   const ctx: Ctx = { face, rows, empty: seedEmpty() };
+  for (const world of [ctx.rows, ctx.empty]) {
+    if (options.rules !== undefined) world.rules = options.rules;
+    world.reserved = { vnis: [...(options.reserved?.vnis ?? [])], targets: [...(options.reserved?.targets ?? [])] };
+  }
   return {
     cluster: clusterArea(ctx),
     network: networkArea(ctx),

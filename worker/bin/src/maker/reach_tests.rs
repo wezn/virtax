@@ -46,7 +46,7 @@ fn a_cluster() -> State {
         }),
         ..Default::default()
     });
-    let Ok(_) = state.put::<Networks>(model::Network {
+    let Ok(_) = state.put::<Networks>(virtax_cluster::proto::KeptNetwork {
         id: String::from("net_a"),
         range: Some(String::from("192.0.2.0/24")),
         ..Default::default()

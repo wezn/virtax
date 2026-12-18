@@ -115,6 +115,7 @@ async fn life(api: &Channel, proof: &Proof, up: &mut Up, network: &str, stays: b
             described: None,
             devices: vec![Device {
                 kind: Some(device::Kind::Net(NetDevice {
+                    scope: None,
                     name: "eth0".to_owned(),
                     network: network.to_owned(),
                     address: None,
@@ -219,6 +220,7 @@ async fn round_trip(api: &Channel, proof: &Proof) -> Duration {
         let started = Instant::now();
         let made = networks
             .create(network::CreateRequest {
+                extern_: None,
                 described: None,
                 range: None,
             })
@@ -342,6 +344,7 @@ async fn probe_control_under_load() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let network = NetworkClient::with_interceptor(api.clone(), proof.clone())
         .create(network::CreateRequest {
+            extern_: None,
             described: None,
             range: None,
         })

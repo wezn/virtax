@@ -140,6 +140,7 @@ fn file(path: &str, secret: Option<model::SecretRef>, user: Option<&str>) -> mod
 
 fn net(name: &str, network: &str, address: Option<&str>) -> model::NetDevice {
     model::NetDevice {
+        scope: None,
         name: s(name),
         network: s(network),
         address: address.map(s),
@@ -1238,6 +1239,7 @@ async fn certificate_network_point_and_disk_requests_name_what_they_leave_out() 
     case!(
         "range",
         n.create(network::CreateRequest {
+            extern_: None,
             described: None,
             range: Some(s("")),
         })
@@ -1832,6 +1834,7 @@ async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_b
         refused,
         "Network.Create",
         n.create(network::CreateRequest {
+            extern_: None,
             described: unnamed(),
             range: None,
         })
@@ -1840,6 +1843,7 @@ async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_b
         refused,
         "Network.Update",
         n.update(network::UpdateRequest {
+            extern_: None,
             network: s("net_x"),
             described: unnamed(),
         })

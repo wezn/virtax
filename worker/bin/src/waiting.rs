@@ -113,17 +113,52 @@ fn set(machine: &MachineId, source: Source, why: Option<String>) {
         .reasons
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(now) = reasons.set(machine, source, why)
-        && let Some(report) = waiting.report.get()
-    {
+    if let Some(now) = reasons.set(machine, source, why) {
+        tell(waiting, machine, now);
+    }
+}
+
+fn tell(waiting: &Waiting, machine: &MachineId, now: Option<String>) {
+    #[cfg(test)]
+    TOLD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((machine.clone(), now.clone()));
+    if let Some(report) = waiting.report.get() {
         report(machine, now);
     }
+}
+
+/// Every `waiting` told, in order, whatever reports it.
+#[cfg(test)]
+static TOLD: Mutex<Vec<(MachineId, Option<String>)>> = Mutex::new(Vec::new());
+
+/// What was told of `machine`'s `waiting`, in order.
+#[cfg(test)]
+pub fn told(machine: &MachineId) -> Vec<Option<String>> {
+    TOLD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|(of, _)| of == machine)
+        .map(|(_, now)| now.clone())
+        .collect()
 }
 
 /// Has a machine's `waiting` told to the cluster: all its reasons together,
 /// or `None` once none is left. Once set, it stays.
 pub fn report_with(report: impl Fn(&MachineId, Option<String>) + Send + Sync + 'static) {
     let _ = waiting().report.set(Box::new(report));
+}
+
+/// Tells what holds `machine` back now, `None` when nothing does, though it
+/// did not change here: a worker that started again and found the machine
+/// running does not know what it told before, and the cluster keeps it.
+pub fn found(machine: &MachineId) {
+    let waiting = waiting();
+    let reasons = waiting
+        .reasons
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    tell(waiting, machine, reasons.joined(machine));
 }
 
 /// Says why `source` holds `machine` back, in place of what it said before.
@@ -136,19 +171,6 @@ pub fn says(machine: &MachineId, source: Source, why: impl Into<String>) {
 /// is reported when its text changes, and as over when no reason is left.
 pub fn over(machine: &MachineId, source: Source) {
     set(machine, source, None);
-}
-
-/// The previous worker may have exited before it could say a wait was
-/// over. Serialize that correction with new reports so it can never
-/// overwrite a reason this worker has already seen.
-pub fn if_clear(machine: &MachineId, report: impl FnOnce()) {
-    let reasons = waiting()
-        .reasons
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if !reasons.0.contains_key(machine) {
-        report();
-    }
 }
 
 /// Whether `source` holds `machine` back.
@@ -254,21 +276,6 @@ mod tests {
             reasons.set(&machine, Source::Variables, Some(String::new())),
             Some(None)
         );
-    }
-
-    #[test]
-    fn a_previous_wait_is_cleared_only_when_no_current_reason_is_left() {
-        let machine = MachineId::from("mch_rejoined");
-        let mut reports = 0;
-        says(&machine, Source::Lost, "the disk is gone");
-        says(&machine, Source::Reset, "a device must reset");
-        if_clear(&machine, || reports += 1);
-        over(&machine, Source::Lost);
-        if_clear(&machine, || reports += 1);
-        assert_eq!(reports, 0);
-        over(&machine, Source::Reset);
-        if_clear(&machine, || reports += 1);
-        assert_eq!(reports, 1);
     }
 
     #[test]

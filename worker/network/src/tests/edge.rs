@@ -183,7 +183,9 @@ fn reopening_keeps_the_edge_in_order_moves_it_to_a_new_card_and_takes_it_away_wi
         let mut network =
             Network::open(with_edge(settings.clone(), first.clone())).expect("the network opens");
         let machine = tap("vx-reopen-e");
-        network.tap(&machine, MACHINE).expect("the tap");
+        network
+            .tap(&machine, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut given = routes(&machine);
         given.public = vec![public(443, Transport::Tcp, target(MACHINE, 8443), None)];
         network.apply(&given).expect("apply");
@@ -246,7 +248,9 @@ fn apply_brings_the_public_ports_and_their_way_back_to_the_routes_given() {
         let card = card("vx-edge");
         let mut network = Network::open(with_edge(settings, card)).expect("the network opens");
         let machine = tap("vx-apply-e");
-        network.tap(&machine, MACHINE).expect("the tap");
+        network
+            .tap(&machine, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut given = routes(&machine);
         given.public = vec![
             public(443, Transport::Tcp, target(MACHINE, 8443), None),
@@ -354,7 +358,9 @@ fn apply_has_the_answers_of_ports_in_ranges_whose_answers_leave_from_the_worker_
         let card = card("vx-edge-w");
         let mut network = Network::open(with_edge(settings, card)).expect("the network opens");
         let machine = tap("vx-from-w");
-        network.tap(&machine, MACHINE).expect("the tap");
+        network
+            .tap(&machine, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut given = routes(&machine);
         given.public = vec![
             public(443, Transport::Tcp, target(MACHINE, 8443), None),
@@ -397,7 +403,9 @@ fn apply_caps_the_largest_segment_of_each_tcp_public_port_where_it_changes_somet
         let card = card("vx-edge-s");
         let mut network = Network::open(with_edge(settings, card)).expect("the network opens");
         let machine = tap("vx-segment");
-        network.tap(&machine, MACHINE).expect("the tap");
+        network
+            .tap(&machine, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut given = routes(&machine);
         given.public = vec![
             public(443, Transport::Tcp, target(MACHINE, 8443), None),
@@ -427,7 +435,9 @@ fn public_ports_without_an_edge_are_an_error_and_change_nothing() {
         let mut network = Network::open(settings).expect("the network opens");
         assert!(network.edge.is_none());
         let machine = tap("vx-none-e");
-        network.tap(&machine, MACHINE).expect("the tap");
+        network
+            .tap(&machine, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut given = routes(&machine);
         given.public = vec![public(443, Transport::Tcp, target(MACHINE, 8443), None)];
         assert!(matches!(network.apply(&given), Err(Error::NoEdge)));
@@ -443,7 +453,9 @@ fn remove_takes_the_edge_away_and_leaves_the_card() {
         let card = card("vx-edge");
         let mut network = Network::open(with_edge(settings, card)).expect("the network opens");
         let machine = tap("vx-remove-e");
-        network.tap(&machine, MACHINE).expect("the tap");
+        network
+            .tap(&machine, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut given = routes(&machine);
         given.public = vec![public(443, Transport::Tcp, target(MACHINE, 8443), None)];
         network.apply(&given).expect("apply");
@@ -470,7 +482,9 @@ fn what_arrives_at_a_public_port_reaches_the_machine_here_with_the_callers_addre
         let settings = with_edge(settings, name.as_str().parse().expect("a device name"));
         let mut network = Network::open(settings).expect("the network opens");
         let machine = tap("vx-carry-e");
-        network.tap(&machine, MACHINE).expect("the tap");
+        network
+            .tap(&machine, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut given: Routes = routes(&machine);
         given.public = vec![public(
             7777,
@@ -553,7 +567,9 @@ fn the_edge_on_two_cards_carries_a_public_port_from_either_and_leaves_every_othe
         });
         let mut network = Network::open(settings).expect("the network opens");
         let machine = tap("vx-shared-m");
-        network.tap(&machine, MACHINE).expect("the tap");
+        network
+            .tap(&machine, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut given: Routes = routes(&machine);
         given.public = vec![public(7777, Transport::Udp, target(MACHINE, 9999), None)];
         network.apply(&given).expect("apply");

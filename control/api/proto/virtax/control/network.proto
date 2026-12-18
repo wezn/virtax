@@ -15,6 +15,9 @@ service Network {
 message CreateRequest {
   virtax.machine.Described described = 1;
   optional string range = 2;
+  // What the network is connected to outside the cluster; nothing, unless
+  // given, and never afterwards.
+  optional virtax.machine.Extern extern = 3;
 }
 
 message GetRequest {
@@ -32,6 +35,9 @@ message ListAnswer {
 message UpdateRequest {
   string network = 1;
   virtax.machine.Described described = 2;
+  // The route targets a connected network takes from now on; they stay as
+  // they are when not given.
+  optional virtax.machine.ExternChange extern = 3;
 }
 
 message RemoveRequest {

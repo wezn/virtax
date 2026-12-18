@@ -23,6 +23,7 @@ use virtax_storage::storage_link_client::StorageLinkClient;
 use super::*;
 
 mod order;
+mod store;
 use crate::real::{Fitted, Real};
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -443,9 +444,20 @@ impl StorageLink for Between {
             .into_inner();
         let (refusing, tampering) = (Arc::clone(&self.refusing), Arc::clone(&self.tampering));
         let refused = to_worker.clone();
+        // The conversation ends with the storage server's side of it, as a
+        // storage server that stops ends it, and the worker talks again.
+        let ended = CancellationToken::new();
+        let ending = ended.clone();
         tokio::spawn(async move {
             use wire::ordered::Order as O;
-            while let Ok(Some(mut said)) = from_worker.message().await {
+            loop {
+                let mut said = tokio::select! {
+                    () = ended.cancelled() => return,
+                    said = from_worker.message() => match said {
+                        Ok(Some(said)) => said,
+                        _ => return,
+                    },
+                };
                 if let Some(wire::talk_request::FromWorker::Ordered(wire::Ordered {
                     order: Some(O::Keep(keep)),
                     ..
@@ -483,6 +495,7 @@ impl StorageLink for Between {
         let late = take_one(&self.warm_late)
             .then(|| tokio::time::Instant::now() + Duration::from_millis(late_ms));
         tokio::spawn(async move {
+            let _ending = ending.drop_guard();
             while let Some(answer) = server.next().await {
                 let warm = matches!(
                     &answer,
@@ -532,9 +545,37 @@ struct Staged {
     between: Between,
     stop: CancellationToken,
     worker: Option<Running>,
+    storage: Option<Serving>,
     silences: crate::work::Silences,
     after_waking: Duration,
     _logs: tracing::dispatcher::DefaultGuard,
+}
+
+/// The storage server, as its own program: stopped and started again apart
+/// from the worker.
+struct Serving {
+    stop: CancellationToken,
+    served: tokio::task::JoinHandle<Result<(), virtax_storage::Error>>,
+}
+
+/// Serves the storage server of `directory`'s storage.toml, until `stop` or
+/// its own stop.
+fn serve_storage(directory: &Path, memories: &Memories, stop: &CancellationToken) -> Serving {
+    std::fs::create_dir_all(directory.join("local")).unwrap();
+    let stop = stop.child_token();
+    let (config, module, sockets) = (
+        virtax_storage::Config::load(&directory.join("storage.toml")).unwrap(),
+        Arc::new(memories.clone()),
+        virtax_storage::Sockets {
+            blocks: directory.join("blocks.sock"),
+            link: directory.join("link.sock"),
+        },
+    );
+    let served = tokio::spawn({
+        let stop = stop.clone();
+        async move { virtax_storage::serve(config, module, &sockets, stop).await }
+    });
+    Serving { stop, served }
 }
 
 /// What this file's tests log, to their own output and only while each runs:
@@ -642,20 +683,7 @@ impl Staged {
             blocks: directory.path().join("blocks.sock"),
             link: directory.path().join("link.sock"),
         };
-        {
-            let (config, module, sockets, stop) = (
-                virtax_storage::Config::load(&pools).unwrap(),
-                Arc::new(memories.clone()),
-                virtax_storage::Sockets {
-                    blocks: sockets.blocks.clone(),
-                    link: sockets.link.clone(),
-                },
-                stop.clone(),
-            );
-            tokio::spawn(
-                async move { virtax_storage::serve(config, module, &sockets, stop).await },
-            );
-        }
+        let storage = serve_storage(directory.path(), &memories, &stop);
         let between = Between {
             to: sockets.link.clone(),
             refusing: Arc::default(),
@@ -734,6 +762,7 @@ impl Staged {
             between,
             stop,
             worker: None,
+            storage: Some(storage),
             silences,
             after_waking,
             _logs: logs,
@@ -749,6 +778,8 @@ impl Staged {
         staged
             .propose(cluster::change::Change::CreateNetwork(
                 cluster::CreateNetwork {
+                    extern_: None,
+                    own: None,
                     id: "net-0".into(),
                     made: None,
                     described: None,
@@ -833,6 +864,35 @@ impl Staged {
             running.runtime.shutdown_background();
         }
         self.start_worker();
+    }
+
+    /// Stops the storage server and starts it again over the same pool, with
+    /// its local store as it was, or emptied when `emptied`, as a new disk or
+    /// an emptied directory leaves it. The worker runs on.
+    async fn restart_storage(&mut self, emptied: bool) {
+        self.stop_storage().await;
+        self.start_storage(emptied);
+    }
+
+    /// Stops the storage server; the worker runs on, its link down.
+    async fn stop_storage(&mut self) {
+        if let Some(serving) = self.storage.take() {
+            serving.stop.cancel();
+            let _ = serving.served.await;
+        }
+    }
+
+    /// Starts the storage server again, its local store emptied when
+    /// `emptied`.
+    fn start_storage(&mut self, emptied: bool) {
+        if emptied {
+            std::fs::remove_dir_all(self.directory.path().join("local")).unwrap();
+        }
+        self.storage = Some(serve_storage(
+            self.directory.path(),
+            &self.memories,
+            &self.stop,
+        ));
     }
 
     async fn propose(&self, proposed: cluster::change::Change) -> Vec<u8> {
@@ -2075,38 +2135,6 @@ async fn a_hibernation_asked_for_while_two_layers_behind_waits_to_hear_what_its_
     .await;
     assert!(ready.is_ok(), "both copies are ready");
     staged.wake_and_compare("mch-told-late").await;
-    staged.down().await;
-}
-
-/// The old worker saw the disk go away. While it was down the VMM
-/// repaired the link, so the new worker never saw a lost block to clear.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_worker_finding_a_healthy_vmm_clears_the_previous_workers_wait() {
-    let mut staged = Staged::up(42).await;
-    let id = "mch-recovered-disk";
-    staged.machine(id, SMALL).await;
-    staged.stop_worker().await;
-    staged.real.register(Change::Waiting {
-        machine: id.into(),
-        why: Some("its block boot cannot be had back from the storage server: the machine gets no answer from it".into()),
-    });
-    for waiting in [true, false] {
-        if !waiting {
-            staged.start_worker();
-        }
-        tokio::time::timeout(PATIENCE, async {
-            loop {
-                let placed = staged.placed(id).unwrap();
-                assert_eq!(placed.phase(), model::Phase::Running);
-                if placed.waiting.is_some() == waiting {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("the cluster sees the current worker's waiting status");
-    }
     staged.down().await;
 }
 

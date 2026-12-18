@@ -1,0 +1,57 @@
+#!/bin/bash
+# What rollout says of the cluster's rules before a roll (rules_check), with stand-ins for the build's manifest and for
+# control's vx, so that nothing here reaches a host: a build that applies newer rules than the cluster's, onto a
+# cluster on the older ones (evpn's 6 to 7 onto main's 6), is said framed, in a dry run and a real roll alike: the
+# cluster raises itself once every node runs it, and no build of main can follow after that; a build whose newest rules
+# are the cluster's says nothing more; one that cannot apply the cluster's rules is refused as before.
+#
+# usage: rollout-rules-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016,SC2034,SC2317 # the functions taken from rollout read these names and call these stand-ins
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+eval "$(sed -n '/^say() {/p;/^fail() {/p;/^rules_rise_words() {/,/^}$/p;/^rules_check() {/,/^}$/p' "$tool")"
+for function in rules_rise_words rules_check; do
+    declare -f "$function" >/dev/null || { echo "FAIL: no $function in $tool"; exit 1; }
+done
+sha=0123456789abcdef0123456789abcdef01234567
+built_rules="" cluster_rules=""
+manifest_value() { [ "$2" = rules ] && echo "$built_rules"; }
+vx_on_control() { printf '{"build": "b", "rules": %s}\n' "$cluster_rules"; }
+failed=0
+result() {
+    if eval "$2"; then echo "ok: $1"; else
+        echo "FAILED: $1"
+        printf '%s\n' "$out" | sed 's/^/    /'
+        failed=1
+    fi
+}
+check() { (dry_run=$1 && rules_check "$sha" 2>&1); }
+
+for dry_run in 1 ""; do
+    built_rules=6-7 cluster_rules=6
+    out=$(check "$dry_run")
+    code=$?
+    result "evpn's build (rules 6 to 7) onto main's cluster (rules 6), $([ -n "$dry_run" ] && echo 'a dry run' || echo 'a roll'): the rise is said, framed" \
+        '[ "$code" = 0 ] && grep -q "^!!!!!!!!!!" <<<"$out" && grep -q "^!!! THE CLUSTER.S RULES RISE: it applies rules 6, and 0123456789ab.s build applies rules up to 7.$" <<<"$out"'
+    result "  that the cluster raises itself once every node runs it, after the leader's wait" \
+        'grep -q "the leader raises the cluster to rules 7 by itself" <<<"$out" && grep -q "raise_after in control.s configuration: an hour unless set" <<<"$out"'
+    result "  and that no build of main can follow after that" \
+        'grep -q "no node can be given a build that applies only rules 6, a build of main among them" <<<"$out" && grep -q "there is no going back" <<<"$out"'
+done
+built_rules=6-7 cluster_rules=7
+out=$(check 1)
+result "the same build onto a cluster already on rules 7 says nothing of a rise" '! grep -q "RULES RISE" <<<"$out" && grep -q "applies changes by rules 7" <<<"$out"'
+built_rules=5-6 cluster_rules=6
+out=$(check 1)
+result "main's build onto main's cluster says nothing of a rise" '! grep -q "RULES RISE" <<<"$out"'
+built_rules=6-6 cluster_rules=7
+out=$(check 1)
+result "a build that cannot apply the cluster's rules is refused as before" 'grep -q "^rollout: refused: the cluster applies changes by rules 7" <<<"$out" && ! grep -q "RULES RISE" <<<"$out"'
+result "no flag of rollout leaves the rise out: rules_check says it whenever the build's newest rules are newer" \
+    '[ "$(sed -n "/^rules_check() {/,/^}\$/p" "$tool" | grep -c "rules_rise_words")" = 1 ] && ! grep -qE -- "--(no|skip|quiet)[a-z-]*rules" "$tool"'
+
+if [ "$failed" = 0 ]; then echo PASS; else
+    echo FAIL
+    exit 1
+fi

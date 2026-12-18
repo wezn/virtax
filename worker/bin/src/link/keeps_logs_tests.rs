@@ -36,6 +36,7 @@ impl StorageLink for SaysOnce {
                         told: Some(wire::told::Told::Sizes(wire::TellSizes {
                             pools: Vec::new(),
                             keeps_logs: true,
+                            ..Default::default()
                         })),
                     })),
                 }))

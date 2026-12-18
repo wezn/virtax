@@ -158,6 +158,14 @@ named! {
 failures! {
     proto::SegmentTaken => "virtax.cluster.SegmentTaken", Conflict, "the segment is not free";
     model::NoSuchNetwork => "virtax.machine.NoSuchNetwork", Missing, "no such network";
+    model::NotAVni => "virtax.machine.NotAVni", Invalid, "this is not a number a fabric knows a routed network by";
+    model::NotATarget => "virtax.machine.NotATarget", Invalid, "this is not a route target";
+    model::NoTargets => "virtax.machine.NoTargets", Invalid, "a connected network imports at least one route target and exports at least one";
+    model::NoRangeGiven => "virtax.machine.NoRangeGiven", Invalid, "a connected network needs a range of its own";
+    model::InOwnAddresses => "virtax.machine.InOwnAddresses", Invalid, "the range of a connected network shares addresses with the addresses the cluster gives its own machines";
+    model::NotConnected => "virtax.machine.NotConnected", Conflict, "the network is not connected to anything outside the cluster";
+    model::NetConnected => "virtax.machine.NetConnected", Conflict, "the net is on a connected network, which the outside reaches through the fabric it is connected to";
+    model::NoEndpointThere => "virtax.machine.NoEndpointThere", Conflict, "the worker the machine is on has no endpoint in the fabric with a session up";
     model::NoSuchDisk => "virtax.machine.NoSuchDisk", Missing, "no such disk";
     model::NoSuchPoint => "virtax.machine.NoSuchPoint", Missing, "no such point";
     model::PointFailed => "virtax.machine.PointFailed", Conflict, "the point could not be kept, and never becomes ready";
@@ -284,7 +292,7 @@ macro_rules! described_things {
 }
 
 described_things!(
-    model::Network,
+    proto::KeptNetwork,
     model::Disk,
     model::Point,
     model::SecretStore,
@@ -747,6 +755,10 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::BringBack(back) => bring_back(state, &back),
         Change::Identify(identify) => self::identify(state, &identify),
         Change::SetLicense(set) => set_license(state, set),
+        Change::EndpointSaid(said) => match crate::rules::seventh(state) {
+            true => fabric::endpoint_said(state, said),
+            false => Err(unknown_below_seventh()),
+        },
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -793,8 +805,19 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::LeaderElected(_) => Ok(Answer::of(&proto::Noted {})),
         Change::CreateNetwork(change) => create_network(state, change),
         Change::UpdateNetwork(change) => {
+            let seventh = crate::rules::seventh(state);
             match state.update::<Networks, Applied>(&change.network, |network| {
-                update(network, change.described)
+                let by = change.described.unwrap_or_default();
+                within_limits(&by)?;
+                let reconnected = match change.extern_.as_ref().filter(|_| seventh) {
+                    Some(extern_) => Some(fabric::reconnected(network, extern_)?),
+                    None => None,
+                };
+                described(network, by);
+                if let Some(reconnected) = reconnected {
+                    network.extern_ = Some(reconnected);
+                }
+                Ok(Answer::of(&crate::state::answered(network)))
             }) {
                 Some(Ok(applied)) => applied,
                 Some(Err(never)) => match never {},
@@ -1031,7 +1054,7 @@ fn no_such_network(id: &str) -> Refusal {
     .into()
 }
 
-fn network_of<'a>(state: &'a State, id: &str) -> Result<&'a model::Network, Refusal> {
+fn network_of<'a>(state: &'a State, id: &str) -> Result<&'a proto::KeptNetwork, Refusal> {
     state
         .table::<Networks>()
         .get(&String::from(id))
@@ -1309,18 +1332,56 @@ fn create_network(state: &mut State, change: proto::CreateNetwork) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
+    let extern_ = change.extern_.filter(|_| crate::rules::seventh(state));
+    let scope = match fabric::connecting(extern_.as_ref())? {
+        None => fabric::Scope::Cluster,
+        Some(evpn) => {
+            if change.range.is_none() {
+                return Err(model::NoRangeGiven {}.into());
+            }
+            fabric::Scope::Evpn(evpn.vni)
+        }
+    };
     if let Some(range) = &change.range {
-        range_free(state, range)?;
+        range_free(state, range, scope)?;
+        if scope != fabric::Scope::Cluster {
+            let own = change
+                .own
+                .as_deref()
+                .ok_or_else(|| malformed("the addresses the cluster gives its own machines"))?;
+            in_own_addresses(range, own)?;
+        }
     }
-    let mut network = model::Network {
+    let mut network = proto::KeptNetwork {
         id: change.id,
         made: change.made,
         range: change.range,
+        extern_,
         ..Default::default()
     };
     described(&mut network, by);
-    let Ok(_) = state.put::<Networks>(network.clone());
-    Ok(Answer::of(&network))
+    let answer = crate::state::answered(&network);
+    let Ok(_) = state.put::<Networks>(network);
+    Ok(Answer::of(&answer))
+}
+
+/// A connected network's range shares no address with `own`, the addresses
+/// the cluster gives its own machines, as the change carries them.
+fn in_own_addresses(range: &str, own: &str) -> Result<(), Refusal> {
+    let block =
+        block_of(range).ok_or_else(|| malformed("an IPv4 block for the network's range"))?;
+    let addresses = block_of(own)
+        .ok_or_else(|| malformed("the addresses the cluster gives its own machines"))?;
+    if block.0 < addresses.0.saturating_add(addresses.1)
+        && addresses.0 < block.0.saturating_add(block.1)
+    {
+        return Err(model::InOwnAddresses {
+            range: String::from(range),
+            addresses: String::from(own),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn devices(shape: Option<&model::Shape>) -> impl Iterator<Item = &model::device::Kind> {
@@ -2003,6 +2064,15 @@ fn unknown_below_sixth() -> Refusal {
     malformed("the change is empty")
 }
 
+/// The same for a change of the seventh rules while the cluster applies
+/// older ones.
+fn unknown_below_seventh() -> Refusal {
+    malformed("the change is empty")
+}
+
+#[cfg(test)]
+mod connected_below_tests;
+
 /// The cluster is given its id: the first that is agreed is its id for
 /// good, and one that comes after changes nothing. From the sixth rules.
 fn identify(state: &mut State, identify: &proto::Identify) -> Applied {
@@ -2461,17 +2531,26 @@ fn holds(block: (u32, u32), address: &str) -> bool {
 }
 
 /// The ranges of the networks that have one.
-fn ranges(state: &State) -> Vec<(u32, u32)> {
+fn ranges(state: &State, scope: fabric::Scope) -> Vec<(u32, u32)> {
     state
         .table::<Networks>()
         .in_order()
+        .filter(|network| fabric::scope_of_row(network) == scope)
         .filter_map(|network| block_of(network.range.as_deref()?))
         .collect()
 }
 
+/// The addresses of the nets of `scope`, as they are written.
+fn addresses_in(state: &State, scope: fabric::Scope) -> impl Iterator<Item = &str> {
+    machines(state)
+        .flat_map(|machine| nets(machine.shape.as_ref()))
+        .filter(move |net| fabric::Scope::of_carried(net.scope) == scope)
+        .filter_map(|net| net.address.as_deref())
+}
+
 /// A network may take `range`: it shares no address with another network's
 /// range and holds no address a net already has.
-fn range_free(state: &State, range: &str) -> Result<(), Refusal> {
+fn range_free(state: &State, range: &str, scope: fabric::Scope) -> Result<(), Refusal> {
     let block =
         block_of(range).ok_or_else(|| malformed("an IPv4 block for the network's range"))?;
     let taken = |network: Option<String>, address: Option<String>| -> Refusal {
@@ -2483,24 +2562,21 @@ fn range_free(state: &State, range: &str) -> Result<(), Refusal> {
         .into()
     };
     let overlapping = state.table::<Networks>().in_order().filter(|network| {
-        network
-            .range
-            .as_deref()
-            .and_then(block_of)
-            .is_some_and(|other| {
-                block.0 < other.0.saturating_add(other.1)
-                    && other.0 < block.0.saturating_add(block.1)
-            })
+        fabric::scope_of_row(network) == scope
+            && network
+                .range
+                .as_deref()
+                .and_then(block_of)
+                .is_some_and(|other| {
+                    block.0 < other.0.saturating_add(other.1)
+                        && other.0 < block.0.saturating_add(block.1)
+                })
     });
     let named = overlapping.min_by(|one, other| one.id.cmp(&other.id));
     if let Some(network) = named {
         return Err(taken(Some(network.id.clone()), None));
     }
-    if let Some(address) = machines(state)
-        .flat_map(|machine| nets(machine.shape.as_ref()))
-        .filter_map(|net| net.address.as_deref())
-        .find(|address| holds(block, address))
-    {
+    if let Some(address) = addresses_in(state, scope).find(|address| holds(block, address)) {
         return Err(taken(None, Some(String::from(address))));
     }
     Ok(())
@@ -2518,12 +2594,23 @@ fn numbered<'a>(addresses: impl Iterator<Item = &'a str>) -> HashSet<u32> {
 
 /// The addresses machines' nets have, and those `claimed` and `kept`, as
 /// numbers.
-fn unavailable(state: &State, claimed: &HashSet<String>, kept: &[String]) -> HashSet<u32> {
+/// The addresses of a change's nets so far, each within its scope.
+type Claimed = HashSet<(fabric::Scope, String)>;
+
+fn unavailable(
+    state: &State,
+    scope: fabric::Scope,
+    claimed: &Claimed,
+    kept: &[String],
+) -> HashSet<u32> {
     numbered(
-        machines(state)
-            .flat_map(|machine| nets(machine.shape.as_ref()))
-            .filter_map(|net| net.address.as_deref())
-            .chain(claimed.iter().map(String::as_str))
+        addresses_in(state, scope)
+            .chain(
+                claimed
+                    .iter()
+                    .filter(|(of, _)| *of == scope)
+                    .map(|(_, address)| address.as_str()),
+            )
             .chain(kept.iter().map(String::as_str)),
     )
 }
@@ -2533,12 +2620,13 @@ fn unavailable(state: &State, claimed: &HashSet<String>, kept: &[String]) -> Has
 fn free_in_range(
     state: &State,
     range: &str,
-    claimed: &HashSet<String>,
+    scope: fabric::Scope,
+    claimed: &Claimed,
     kept: &[String],
 ) -> Result<String, Refusal> {
     let (first, size) =
         block_of(range).ok_or_else(|| malformed("an IPv4 block for the network's range"))?;
-    let unavailable = unavailable(state, claimed, kept);
+    let unavailable = unavailable(state, scope, claimed, kept);
     (0..size)
         .map(|offset| first + offset)
         .find(|candidate| !unavailable.contains(candidate))
@@ -2557,7 +2645,7 @@ fn free_in_range(
 fn free_address(
     state: &State,
     block: &str,
-    claimed: &HashSet<String>,
+    claimed: &Claimed,
     kept: &[String],
 ) -> Result<String, Refusal> {
     let unreadable = || malformed("an IPv4 block of addresses for machines");
@@ -2569,8 +2657,8 @@ fn free_address(
     }
     let size = 1u32 << (32 - prefix);
     let first = (u32::from(address) & !(size - 1)) + 2;
-    let unavailable = unavailable(state, claimed, kept);
-    let ranges = ranges(state);
+    let unavailable = unavailable(state, fabric::Scope::Cluster, claimed, kept);
+    let ranges = ranges(state, fabric::Scope::Cluster);
     (0..size - 3)
         .map(|offset| first + offset)
         .find(|candidate| {
@@ -2593,17 +2681,18 @@ mod walks_tests;
 
 fn usable_address(
     state: &State,
+    scope: fabric::Scope,
     address: &str,
-    claimed: &mut HashSet<String>,
+    claimed: &mut Claimed,
     kept: &[String],
 ) -> Result<(), Refusal> {
     given(address, "the net's address")?;
     let taken = kept.iter().any(|kept| kept == address)
         || state
             .table::<Machines>()
-            .count::<MachineAddress>(&String::from(address))
+            .count::<MachineAddress>(&(scope.carried(), String::from(address)))
             > 0;
-    if taken || !claimed.insert(String::from(address)) {
+    if taken || !claimed.insert((scope, String::from(address))) {
         return Err(model::AddressTaken {
             address: String::from(address),
         }
@@ -2617,7 +2706,7 @@ fn placed_device(
     device: proto::NewDevice,
     machine: &str,
     disks: &mut HashSet<String>,
-    addresses: &mut HashSet<String>,
+    addresses: &mut Claimed,
 ) -> Result<model::device::Kind, Refusal> {
     match device.kind {
         Some(proto::new_device::Kind::Block(block)) => {
@@ -2625,9 +2714,11 @@ fn placed_device(
             Ok(model::device::Kind::Block(block))
         }
         Some(proto::new_device::Kind::Net(net)) => {
-            let range = network_of(state, &net.network)?.range.clone();
+            let network = network_of(state, &net.network)?;
+            let scope = fabric::scope_of(state, network);
+            let range = network.range.clone();
             let address = match (net.address.as_str(), range) {
-                ("", Some(range)) => free_in_range(state, &range, addresses, &net.kept)?,
+                ("", Some(range)) => free_in_range(state, &range, scope, addresses, &net.kept)?,
                 ("", None) => free_address(state, &net.pick_from, addresses, &net.kept)?,
                 (given, Some(range)) => {
                     if !block_of(&range).is_some_and(|block| holds(block, given)) {
@@ -2640,7 +2731,10 @@ fn placed_device(
                     String::from(given)
                 }
                 (given, None) => {
-                    if ranges(state).iter().any(|range| holds(*range, given)) {
+                    if ranges(state, scope)
+                        .iter()
+                        .any(|range| holds(*range, given))
+                    {
                         return Err(model::AddressTaken {
                             address: String::from(given),
                         }
@@ -2649,7 +2743,7 @@ fn placed_device(
                     String::from(given)
                 }
             };
-            usable_address(state, &address, addresses, &net.kept)?;
+            usable_address(state, scope, &address, addresses, &net.kept)?;
             Ok(model::device::Kind::Net(model::NetDevice {
                 name: net.name,
                 network: net.network,
@@ -2658,6 +2752,7 @@ fn placed_device(
                     egress: Some(model::egress::Egress::Everything(true)),
                 })),
                 names: net.names,
+                scope: scope.carried(),
             }))
         }
         None => Err(malformed("the device's kind")),
@@ -2972,6 +3067,7 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let need = place::Need {
         cpus: start.cpus,
         memory: start.memory,
+        reach: place::Reach::of(&devices),
     };
     let unready = start
         .from
@@ -3146,10 +3242,15 @@ fn settle_unplaced(state: &mut State) {
                 change_machine(state, id, |machine| placed(machine, placing))
             }
             Err(_) => {
-                let why = if named.is_empty() {
+                let room = if named.is_empty() {
                     String::from("no worker has room for it")
                 } else {
                     format!("{named} has no room for it")
+                };
+                let fabric = place::only_the_fabric_why(state, &named, need);
+                let why = match fabric {
+                    Some(fabric) => format!("{room}: {fabric}"),
+                    None => room,
                 };
                 if says(state, &why) {
                     Ok(())
@@ -3580,6 +3681,22 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
         &mut HashSet::new(),
         &mut HashSet::new(),
     )?;
+    if let model::device::Kind::Net(net) = &kind
+        && net.scope.is_some()
+    {
+        let machine = machine_at(state, &change.machine)?;
+        endpoint_there(state, machine)?;
+        let pointed = state
+            .table::<crate::state::Ports>()
+            .by_in_order::<crate::state::PortByMachine>(machine.id.clone()..=machine.id.clone())
+            .any(|port| port.to.as_ref().is_some_and(|to| to.net == net.name));
+        if pointed {
+            return Err(net_connected(machine, net));
+        }
+        if nets(machine.shape.as_ref()).next().is_none() {
+            way_in_by_first_net(state, machine, net)?;
+        }
+    }
     let opened = match (&kind, open_on(machine_at(state, &change.machine)?)) {
         (model::device::Kind::Block(block), Some(on)) => Some((block.disk.clone(), on)),
         _ => None,
@@ -3611,6 +3728,59 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
     Ok(answer)
 }
 
+fn net_connected(machine: &proto::Placed, net: &model::NetDevice) -> Refusal {
+    model::NetConnected {
+        machine: machine.id.clone(),
+        net: net.name.clone(),
+    }
+    .into()
+}
+
+/// `net` may become the first net of `machine` only if it is of the
+/// cluster's own, or no host and no SSH gateway's forwarding points at the
+/// machine: those reach a machine by its first net.
+fn way_in_by_first_net(
+    state: &State,
+    machine: &proto::Placed,
+    net: &model::NetDevice,
+) -> Result<(), Refusal> {
+    if net.scope.is_none() {
+        return Ok(());
+    }
+    let id = machine.id.clone();
+    let reached = state
+        .table::<crate::state::Hosts>()
+        .count::<crate::state::HostByMachine>(&id)
+        > 0
+        || state
+            .table::<crate::state::Gateways>()
+            .count::<crate::state::GatewayByMachine>(&id)
+            > 0;
+    match reached {
+        true => Err(net_connected(machine, net)),
+        false => Ok(()),
+    }
+}
+
+/// A machine that runs or is paused on a worker, or is wanted so there, is
+/// given a net of a connected network only when that worker's endpoint has
+/// a session up and its build follows the seventh rules; a stopped or
+/// hibernated one takes it, and is then placed by it.
+fn endpoint_there(state: &State, machine: &proto::Placed) -> Result<(), Refusal> {
+    let placed = matches!(machine.phase(), Phase::Running | Phase::Paused)
+        || matches!(machine.wanted(), Phase::Running | Phase::Paused);
+    let Some(on) = machine.on.as_deref().filter(|_| placed) else {
+        return Ok(());
+    };
+    match fabric::carries(state, worker_at(state, on)?) {
+        true => Ok(()),
+        false => Err(model::NoEndpointThere {
+            node: String::from(on),
+        }
+        .into()),
+    }
+}
+
 /// The worker a machine's volumes are open on, as its last transition set
 /// them: the one it runs or is paused on.
 fn open_on(machine: &proto::Placed) -> Option<String> {
@@ -3621,6 +3791,15 @@ fn open_on(machine: &proto::Placed) -> Option<String> {
 }
 
 fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
+    if let Ok(machine) = machine_at(state, &change.machine) {
+        let after = nets(machine.shape.as_ref()).find(|net| net.name != change.name);
+        let first = nets(machine.shape.as_ref()).next();
+        if let Some(after) = after
+            && first.is_some_and(|first| first.name == change.name)
+        {
+            way_in_by_first_net(state, machine, after)?;
+        }
+    }
     let (removed, answer) =
         change_machine(state, &change.machine, |machine| -> Result<_, Refusal> {
             pluggable(machine)?;
@@ -4978,6 +5157,11 @@ mod order_tests;
 #[cfg(test)]
 mod overlap_tests;
 mod place;
+
+pub mod fabric;
+
+#[cfg(test)]
+mod fabric_tests;
 mod registries;
 mod room;
 #[cfg(test)]
@@ -5134,6 +5318,8 @@ mod tests {
         done::<model::Network>(apply_to(
             &mut state,
             change(Change::CreateNetwork(proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: String::from("n1"),
                 made: None,
                 described: named("lan"),
@@ -6398,6 +6584,8 @@ mod tests {
         let refusal = refused(apply(
             &mut state,
             change(Change::CreateNetwork(proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: String::from("n1"),
                 made: None,
                 described: named(&"x".repeat(LIMITS.name + 1)),

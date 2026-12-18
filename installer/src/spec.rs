@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use virtax_cluster::Overcommit;
 use virtax_cluster::configuration::{MoveConnections, MoveReader, MoveWay, PutAway, Size};
+use virtax_fabric_endpoint::{Block, Endpoint, Judged, Number, Said};
 
 pub const DEFAULT_RELEASE_URL: &str = "https://storage.googleapis.com/virtax-releases";
 
@@ -99,7 +100,58 @@ pub struct ClusterConfig {
     /// Whether the cluster sends boxd its usage reports (`usage_reports = false` turns them off
     /// while a license allows it); written into every node's configuration as given
     pub usage_reports: Option<bool>,
+    /// What the endpoints of the cluster's hosts in an EVPN fabric have in common (`[cluster.evpn]`),
+    /// and what of the fabric no network may name
+    pub evpn: Option<ClusterEvpn>,
 }
+
+/// `[cluster.evpn]`: the AS number and the links when every host has the same, said once, and the
+/// routed networks and route targets reserved from the cluster's networks. It makes no host an
+/// endpoint by itself.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterEvpn {
+    #[serde(rename = "as", default, deserialize_with = "as_number")]
+    pub number: Option<Number>,
+    pub links: Option<Vec<String>>,
+    /// Given to every control node as it is: `{ vnis = [...], targets = [...] }`
+    pub reserved: Option<toml::Value>,
+}
+
+/// A worker's own `evpn` table: its endpoint address, and its AS number and links where they are
+/// not the cluster part's. What it says wins over the cluster part, whole.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerEvpn {
+    #[serde(rename = "as", default, deserialize_with = "as_number")]
+    pub number: Option<Number>,
+    pub endpoint: Option<String>,
+    pub links: Option<Vec<String>>,
+}
+
+/// An AS number as the cluster file writes it: a whole number, or a number that is not whole,
+/// which the endpoint's one rule refuses as no AS number; anything else leaves the file unreadable.
+fn as_number<'de, D: serde::Deserializer<'de>>(into: D) -> Result<Option<Number>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Whole(i64),
+        NotWhole(
+            #[expect(
+                dead_code,
+                reason = "read only to tell a number that is not whole from no number"
+            )]
+            f64,
+        ),
+    }
+    Ok(Some(match Written::deserialize(into)? {
+        Written::Whole(number) => Number::Whole(number),
+        Written::NotWhole(_) => Number::NotWhole,
+    }))
+}
+
+/// The addresses the cluster gives machines when the cluster file names none.
+pub const MACHINE_ADDRESSES: &str = "10.64.0.0/10";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -271,6 +323,8 @@ pub struct WorkerNode {
     /// Omit to let the cluster dynamically assign and reclaim 64 GiB pool pieces.
     #[serde(default)]
     pub stretches: Vec<String>,
+    /// This host's endpoint in an EVPN fabric (`evpn = { as = ..., endpoint = "..." }`)
+    pub evpn: Option<WorkerEvpn>,
     /// Storage configuration (NVMe-oF namespaces or file-backed pools)
     pub storage: WorkerStorageSpec,
 }
@@ -278,6 +332,44 @@ pub struct WorkerNode {
 impl WorkerNode {
     pub fn listen_ip(&self) -> IpAddr {
         self.listen.unwrap_or(IpAddr::V4(self.at))
+    }
+
+    /// This host's endpoint in a fabric, its own table with the cluster part, judged by everything
+    /// the cluster file alone tells; none for a worker without an `evpn` table.
+    pub fn endpoint(&self, cluster: &ClusterConfig) -> Result<Option<Endpoint>> {
+        let Some(own) = &self.evpn else {
+            return Ok(None);
+        };
+        let common = cluster.evpn.as_ref();
+        let links = own
+            .links
+            .as_ref()
+            .or_else(|| common.and_then(|common| common.links.as_ref()))
+            .map_or(&[][..], Vec::as_slice);
+        let said = Said {
+            number: own
+                .number
+                .or_else(|| common.and_then(|common| common.number)),
+            endpoint: own.endpoint.as_deref(),
+            links,
+        };
+        let addresses = cluster.addresses.as_deref().unwrap_or(MACHINE_ADDRESSES);
+        let machines = Block::parse(addresses).with_context(|| {
+            format!("cluster.addresses ({addresses:?}) is not a block of IPv4 addresses")
+        })?;
+        let judged = Judged {
+            node: IpAddr::V4(self.at),
+            machines,
+        };
+        virtax_fabric_endpoint::endpoint(said, judged)
+            .map(Some)
+            .map_err(|wrong| {
+                anyhow::anyhow!(
+                    "worker '{}' evpn does not describe an endpoint in a fabric: {wrong} ({})",
+                    self.name,
+                    wrong.why()
+                )
+            })
     }
 
     pub fn resolved_stretches(&self) -> Result<Vec<ResolvedStretch>> {
@@ -550,6 +642,7 @@ impl ClusterSpec {
         }
 
         check_file_pools(&self.worker)?;
+        check_evpn(self)?;
 
         for (nguid, mut spans) in by_nguid {
             spans.sort_by_key(|(from, to, _, _)| (*from, *to));
@@ -588,6 +681,34 @@ impl ClusterSpec {
 
         Ok(())
     }
+}
+
+/// Every worker's endpoint in a fabric, its own table with the cluster part, judged as its own
+/// program judges it, and what the cluster part reserves read as a control node reads it.
+fn check_evpn(spec: &ClusterSpec) -> Result<()> {
+    let mut given: BTreeMap<Ipv4Addr, &str> = BTreeMap::new();
+    for node in &spec.worker {
+        if let Some(endpoint) = node.endpoint(&spec.cluster)?
+            && let Some(first) = given.insert(endpoint.address, &node.name)
+        {
+            bail!(
+                "workers '{first}' and '{}' give one endpoint address, {}: no two hosts of a fabric have the same one",
+                node.name,
+                endpoint.address
+            );
+        }
+    }
+    if let Some(reserved) = spec
+        .cluster
+        .evpn
+        .as_ref()
+        .and_then(|evpn| evpn.reserved.clone())
+    {
+        reserved
+            .try_into::<virtax_cluster::configuration::Reserved>()
+            .context("cluster.evpn.reserved is not a list of routed networks and route targets")?;
+    }
+    Ok(())
 }
 
 /// The cluster takes one control node, or three, or five: an odd number, so

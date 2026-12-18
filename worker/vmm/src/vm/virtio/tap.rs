@@ -4,12 +4,14 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const TUNGETIFF: libc::c_ulong = 0x8004_54d2;
 const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
 const TUNSETVNETHDRSZ: libc::c_ulong = 0x4004_54d8;
 const IFF_TAP: i16 = 0x0002;
 const IFF_NO_PI: i16 = 0x1000;
 const IFF_VNET_HDR: i16 = 0x4000;
 const IFF_MULTI_QUEUE: i16 = 0x0100;
+const IFF_PERSIST: i16 = 0x0800;
 pub const HEADER: i32 = 12;
 
 pub const OFFLOAD_CSUM: u32 = 0x01;
@@ -77,12 +79,66 @@ fn attach(name: &str, multi: bool) -> io::Result<File> {
     if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &raw mut request) } < 0 {
         return Err(io::Error::last_os_error());
     }
+    set_up(&file, name)?;
     let size: libc::c_int = HEADER;
     // SAFETY: TUNSETVNETHDRSZ reads one int through the pointer, which outlives the call.
     if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETVNETHDRSZ, &raw const size) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(file)
+}
+
+/// Refuses a tap the worker did not make and set up. TUNSETIFF makes a tap
+/// by the name it is given when there is none: a bare one, not persistent,
+/// down and with no program of the worker's, which would run a machine no
+/// one can reach. Such a tap goes again as its descriptor closes.
+fn set_up(file: &File, name: &str) -> io::Result<()> {
+    let mut request = Request {
+        name: [0; 16],
+        flags: 0,
+        padding: [0; 22],
+    };
+    // SAFETY: the request is a valid ifreq for TUNGETIFF, which writes into it, and outlives the call.
+    if unsafe { libc::ioctl(file.as_raw_fd(), TUNGETIFF, &raw mut request) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if request.flags & IFF_PERSIST == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "tap {name} is not there: the worker makes and sets up each tap, and a vmm makes none"
+            ),
+        ));
+    }
+    if !up(name)? {
+        return Err(io::Error::other(format!(
+            "tap {name} is down: the worker sets up each tap before a vmm takes it"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the device named `name` is up.
+fn up(name: &str) -> io::Result<bool> {
+    // SAFETY: socket takes no pointer; the descriptor it answers is owned below.
+    let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if socket < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor was just opened and is owned by nothing else.
+    let socket = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(socket) };
+    // SAFETY: ifreq is plain data for which all zeroes is a valid value.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (slot, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *slot = libc::c_char::from_ne_bytes([byte]);
+    }
+    // SAFETY: SIOCGIFFLAGS writes the flags into the ifreq, which outlives the call.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS, &raw mut request) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: SIOCGIFFLAGS filled the flags member of the union.
+    let flags = unsafe { request.ifr_ifru.ifru_flags };
+    Ok(i32::from(flags) & libc::IFF_UP != 0)
 }
 
 impl Queues {
@@ -152,5 +208,60 @@ impl Queues {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(arguments: &[&str]) {
+        let status = std::process::Command::new("ip")
+            .args(arguments)
+            .status()
+            .expect("ip runs");
+        assert!(status.success(), "ip {arguments:?}");
+    }
+
+    fn there(name: &str) -> bool {
+        std::process::Command::new("ip")
+            .args(["link", "show", "dev", name])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    /// A vmm takes only a tap the worker made and set up: one that is not
+    /// there is refused and not left made, one that is down is refused, and
+    /// one that is persistent and up is taken.
+    #[test]
+    #[ignore = "makes taps: needs root"]
+    fn a_tap_that_is_not_there_or_is_down_is_refused() {
+        let name = format!("vxt{}", std::process::id() % 100_000);
+        assert!(!there(&name));
+        let refused = Queues::open(&name, 1)
+            .err()
+            .expect("no tap there is refused");
+        assert_eq!(refused.kind(), io::ErrorKind::NotFound, "{refused}");
+        assert!(!there(&name), "the bare tap made by the open is gone again");
+
+        ip(&[
+            "tuntap",
+            "add",
+            "dev",
+            &name,
+            "mode",
+            "tap",
+            "multi_queue",
+            "vnet_hdr",
+        ]);
+        let refused = Queues::open(&name, 1)
+            .err()
+            .expect("a tap that is down is refused");
+        assert!(refused.to_string().contains("down"), "{refused}");
+
+        ip(&["link", "set", &name, "up"]);
+        let taken = Queues::open(&name, 2);
+        ip(&["link", "del", &name]);
+        assert_eq!(taken.expect("a tap set up is taken").0.len(), 2);
     }
 }

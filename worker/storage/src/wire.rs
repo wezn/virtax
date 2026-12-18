@@ -277,6 +277,10 @@ pub fn told(told: &Told) -> crate::Told {
             Told::Dropped(volume) => crate::told::Told::Dropped(crate::TellDropped {
                 volume: volume.as_str().to_owned(),
             }),
+            Told::Behind { volume, live } => crate::told::Told::Behind(crate::TellBehind {
+                volume: volume.as_str().to_owned(),
+                live: live.as_str().to_owned(),
+            }),
             Told::Frozen { volume, live } => crate::told::Told::Frozen(crate::TellFrozen {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
@@ -389,7 +393,10 @@ pub enum Order {
         point: PointId,
         seen: bool,
     },
-    Drop(VolumeName),
+    Drop {
+        volume: VolumeName,
+        removed: bool,
+    },
     Grow {
         volume: VolumeName,
         size: u64,
@@ -399,6 +406,12 @@ pub enum Order {
     /// them, which is told again no more.
     Forget(Vec<AnyLayer>),
     Local,
+    /// The store named so is no longer new, once each of the volumes, open
+    /// on this worker, is looked at against it.
+    KnownStore {
+        store: String,
+        volumes: Vec<VolumeName>,
+    },
     Release(VolumeName),
     Resume(VolumeName),
     GiveUp(VolumeName),
@@ -449,7 +462,10 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             point: point_id(fetch.point)?,
             seen: fetch.seen,
         }),
-        Some(crate::ordered::Order::Drop(drop)) => volume_name(drop.volume).map(Order::Drop),
+        Some(crate::ordered::Order::Drop(drop)) => Ok(Order::Drop {
+            volume: volume_name(drop.volume)?,
+            removed: drop.removed,
+        }),
         Some(crate::ordered::Order::Forget(forget)) => forget
             .layers
             .into_iter()
@@ -457,6 +473,10 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             .collect::<Result<_, _>>()
             .map(Order::Forget),
         Some(crate::ordered::Order::Local(crate::OrderLocal {})) => Ok(Order::Local),
+        Some(crate::ordered::Order::KnownStore(known)) => Ok(Order::KnownStore {
+            store: known.store,
+            volumes: known.volumes.into_iter().map(VolumeName::from).collect(),
+        }),
         Some(crate::ordered::Order::Grow(grow)) => Ok(Order::Grow {
             volume: volume_name(grow.volume)?,
             size: grow.size,

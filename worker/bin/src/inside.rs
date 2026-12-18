@@ -457,14 +457,17 @@ mod tests {
             Net {
                 name: "eth0".into(),
                 address: "10.64.0.3".into(),
+                scope: None,
             },
             Net {
                 name: "eth1".into(),
                 address: "10.64.0.9".into(),
+                scope: None,
             },
             Net {
                 name: "eth2".into(),
                 address: String::new(),
+                scope: None,
             },
         ];
         let begin = init::BeginRequest {

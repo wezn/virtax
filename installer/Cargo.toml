@@ -9,6 +9,11 @@ publish.workspace = true
 name = "virtax-install"
 path = "src/main.rs"
 
+[features]
+# The test cluster's own `endpoint` command (installer/try/endpoint builds with it): never in a release, which builds
+# virtax-install without features (release/build), so the released command line is the spec's alone.
+try = []
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -25,6 +30,7 @@ toml.workspace = true
 tonic.workspace = true
 tracing.workspace = true
 virtax-cluster.workspace = true
+virtax-fabric-endpoint.workspace = true
 virtax-control-api.workspace = true
 virtax-license.workspace = true
 virtax-program.workspace = true

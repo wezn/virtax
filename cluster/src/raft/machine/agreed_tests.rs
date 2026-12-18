@@ -22,6 +22,8 @@ fn id(index: u64) -> LogIdOf<Types> {
 fn entry(index: u64, bytes: usize) -> EntryOf<Types> {
     let change = proto::Change {
         change: Some(Kind::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: format!("n{index}"),
             made: None,
             described: (bytes > 0).then(|| virtax_machine::proto::Described {

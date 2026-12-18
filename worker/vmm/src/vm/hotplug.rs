@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use kvm_ioctls::VmFd;
 
 use super::bus::{Device, lock};
-use super::pci::Root;
+use super::pci::{Root, slot_bit as bit};
 
 pub const SIZE: u64 = 0x10;
 pub const UP: u64 = 0x0;
@@ -40,13 +40,6 @@ pub struct Hotplug {
 pub enum Ejected {
     ByTheMachine,
     TakenAway,
-}
-
-fn bit(slot: usize) -> u32 {
-    u32::try_from(slot)
-        .ok()
-        .and_then(|slot| 1u32.checked_shl(slot))
-        .unwrap_or(0)
 }
 
 impl Hotplug {
@@ -86,7 +79,7 @@ impl Hotplug {
             if left.is_zero() {
                 pending.down &= !bit(slot);
                 drop(pending);
-                lock(&self.root).remove(slot);
+                lock(&self.root).take_away(slot);
                 return Ok(Ejected::TakenAway);
             }
             pending = self
@@ -108,7 +101,7 @@ impl Hotplug {
         {
             let mut root = lock(&self.root);
             for slot in &removed {
-                if root.remove(*slot).is_some() {
+                if root.ejected(*slot).is_some() {
                     tracing::info!(slot, "the machine ejected a device");
                 }
             }
@@ -148,6 +141,102 @@ impl Device for Registers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::saved;
+    use crate::vm::virtio::Label;
+
+    /// A device that is only its name.
+    struct Named(Label);
+
+    impl super::super::pci::Function for Named {
+        fn label(&self) -> &Label {
+            &self.0
+        }
+        fn config_read(&mut self, _offset: usize, data: &mut [u8]) {
+            data.fill(0);
+        }
+        fn config_write(&mut self, _offset: usize, _data: &[u8]) {}
+        fn bar(&self) -> Option<(u64, u64)> {
+            None
+        }
+        fn bar_read(&mut self, _offset: u64, data: &mut [u8]) {
+            data.fill(0);
+        }
+        fn bar_write(&mut self, _offset: u64, _data: &[u8]) {}
+        fn quiesce(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn thaw(&mut self) {}
+        fn save(&mut self) -> anyhow::Result<saved::Device> {
+            Ok(saved::Device::default())
+        }
+        fn restore(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn disk(name: &str) -> Box<dyn super::super::pci::Function> {
+        Box::new(Named(Label {
+            kind: saved::Kind::Block,
+            name: name.to_owned(),
+        }))
+    }
+
+    /// A disk taken away after the machine was given its patience to let go
+    /// of it, and a disk of the same name plugged again at once, as a detach
+    /// and an attach of the same name are: the machine, slow to let go, has
+    /// read that the slot goes and ejects it late. The new disk is never put
+    /// where the machine's driver of the old one may still reach, and that
+    /// late eject never takes it away.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_disk_plugged_again_by_the_same_name_is_neither_put_where_the_old_one_was_let_go_late_nor_ejected_with_it()
+     {
+        let vm = crate::vm::vm_with_irqchip();
+        let root = Arc::new(Mutex::new(Root::new()));
+        let hotplug = Arc::new(Hotplug::new(
+            root.clone(),
+            vm,
+            crate::vm::arch::EVENT_INTERRUPT,
+        ));
+        let mut registers = Registers(hotplug.clone());
+        let old = lock(&root).free().expect("a free slot");
+        assert!(lock(&root).place(old, disk("data")));
+        hotplug.plugged(old).expect("raised");
+        let mut read = [0u8; 4];
+        registers.read(UP, &mut read);
+
+        let going = std::thread::spawn({
+            let hotplug = hotplug.clone();
+            move || hotplug.eject(old, Duration::from_millis(200))
+        });
+        let asked = Instant::now();
+        loop {
+            registers.read(DOWN, &mut read);
+            if u32::from_le_bytes(read) & bit(old) != 0 {
+                break;
+            }
+            assert!(
+                asked.elapsed() < Duration::from_secs(5),
+                "the machine is never asked to let go"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(going.join().unwrap().expect("ejected"), Ejected::TakenAway);
+
+        let again = lock(&root).free().expect("a free slot");
+        assert!(lock(&root).place(again, disk("data")));
+        hotplug.plugged(again).expect("raised");
+        registers.write(EJECTED, &bit(old).to_le_bytes());
+        assert_eq!(
+            lock(&root).slot_of(saved::Kind::Block, "data"),
+            Some(again),
+            "the machine's late eject of the old disk takes the new one away"
+        );
+        assert_ne!(
+            again, old,
+            "the new disk is put in the slot, and so behind the window, the machine's driver of the old one has not let go of"
+        );
+    }
 
     #[test]
     fn a_slot_is_one_bit() {

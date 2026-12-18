@@ -5,7 +5,7 @@ use crate::state::State;
 fn a_state_s_rows_and_size_are_its_own_and_every_copy_is_counted_alive() {
     let mut state = State::default();
     for at in 0..3 {
-        let Ok(_) = state.put::<crate::state::Networks>(virtax_machine::proto::Network {
+        let Ok(_) = state.put::<crate::state::Networks>(crate::proto::KeptNetwork {
             id: format!("net_{at}"),
             name: String::from("a network"),
             ..Default::default()

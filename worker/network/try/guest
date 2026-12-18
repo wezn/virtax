@@ -29,6 +29,7 @@ bound | renew)
     ip addr flush dev "$interface"
     ip addr add "$ip/$mask" dev "$interface"
     [ -n "$mtu" ] && ip link set "$interface" mtu "$mtu"
+    ip route replace "$router" dev "$interface" scope link
     ip route add default via "$router" dev "$interface"
     : >/etc/resolv.conf
     for server in $dns; do echo "nameserver $server" >>/etc/resolv.conf; done

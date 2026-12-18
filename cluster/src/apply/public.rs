@@ -409,17 +409,39 @@ fn fresh(state: &State, id: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn target(state: &State, to: Option<&proto::Target>) -> Result<(), Refusal> {
+pub(super) fn target(state: &State, to: Option<&proto::Target>) -> Result<(), Refusal> {
     let Some(to) = to else { return Ok(()) };
     let machine = machine_at(state, &to.machine)?;
-    if !nets(machine.shape.as_ref()).any(|net| net.name == to.net) {
+    let Some(net) = nets(machine.shape.as_ref()).find(|net| net.name == to.net) else {
         return Err(model::NoSuchDevice {
             name: to.net.clone(),
         }
         .into());
-    }
+    };
+    not_connected(machine, net)?;
     port_number(to.port)?;
     Ok(())
+}
+
+/// Nothing of the cluster's ingress side is pointed at a net of a connected
+/// network: the outside reaches it through the fabric.
+fn not_connected(machine: &proto::Placed, net: &model::NetDevice) -> Result<(), Refusal> {
+    match net.scope {
+        None => Ok(()),
+        Some(_) => Err(model::NetConnected {
+            machine: machine.id.clone(),
+            net: net.name.clone(),
+        }
+        .into()),
+    }
+}
+
+/// [`not_connected`] for what reaches a machine by its first net.
+fn first_not_connected(machine: &proto::Placed) -> Result<(), Refusal> {
+    match nets(machine.shape.as_ref()).next() {
+        Some(net) => not_connected(machine, net),
+        None => Ok(()),
+    }
 }
 
 fn no_such_port(id: &str) -> Refusal {
@@ -538,9 +560,9 @@ fn gateway_changed<T>(
     }
 }
 
-fn landing(state: &State, to: Option<&String>) -> Result<(), Refusal> {
+pub(super) fn landing(state: &State, to: Option<&String>) -> Result<(), Refusal> {
     let Some(to) = to else { return Ok(()) };
-    machine_at(state, to)?;
+    first_not_connected(machine_at(state, to)?)?;
     inside_of(state, to)
 }
 
@@ -1673,12 +1695,12 @@ fn no_such_host(id: &str) -> Refusal {
 
 /// Where a host goes: a machine and a port; or, under the second rules,
 /// nowhere, and it answers as for a machine that does not answer.
-fn host_target(state: &State, to: Option<&proto::HostTarget>) -> Result<(), Refusal> {
+pub(super) fn host_target(state: &State, to: Option<&proto::HostTarget>) -> Result<(), Refusal> {
     if to.is_none() {
         return Ok(());
     }
     let to = to.ok_or_else(|| malformed("where the host goes"))?;
-    machine_at(state, &to.machine)?;
+    first_not_connected(machine_at(state, &to.machine)?)?;
     port_number(to.port)?;
     Ok(())
 }

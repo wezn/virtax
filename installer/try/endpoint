@@ -1,0 +1,32 @@
+#!/bin/bash
+# The test cluster's endpoint for one worker's host, whose nodes worker/try/node and worker/try/rollout run and the
+# installer did not install: brings the host to what an endpoint in a fabric needs, or takes it back, with none of the
+# rest of an install. It is virtax-install built with the feature `try` (installer/src/endpoint.rs), which no release
+# builds: release/build builds virtax-install without features, so the released command line is the spec's alone.
+# It judges the endpoint by the endpoint crate, refuses the host as `virtax-install up`'s preflight does before it
+# changes anything, then runs install-node.sh's own ensure_endpoint (writing no speaker's unit: rollout runs the
+# speaker); down refuses while a virtax-speaker unit runs. --dry-run says every change and how down takes it back, and
+# makes none.
+#
+# usage:
+#   installer/try/endpoint up --ssh HOST --at NODE_ADDRESS --as NUMBER --endpoint ADDRESS --link CARD [--link CARD]
+#                             [--addresses BLOCK] [--dry-run]
+#   installer/try/endpoint down --ssh HOST [--dry-run]
+#
+# Built once into a target directory of its own (VIRTAX_TRY_TARGET, target/try-endpoint unless given), so that a
+# build with the feature never stands where the installer's own build does.
+set -euo pipefail
+export PATH="$HOME/.cargo/bin:$PATH"
+repository=$(cd "$(dirname "$0")/../.." && pwd)
+target=${VIRTAX_TRY_TARGET:-$repository/target/try-endpoint}
+case "${1:-}" in
+up | down) ;;
+*)
+    sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2
+    exit 2
+    ;;
+esac
+program=$(cd "$repository" && CARGO_TARGET_DIR=$target cargo build --quiet --release --package virtax-install --features try \
+    --message-format=json | sed -n 's/.*"executable":"\([^"]*virtax-install\)".*/\1/p')
+[ -x "$program" ] || { echo "installer/try/endpoint: virtax-install with the feature try did not build" >&2; exit 1; }
+exec "$program" endpoint "$@"

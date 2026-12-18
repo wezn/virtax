@@ -1,4 +1,4 @@
-import type { Conflict, Exhausted, Invalid, Missing, Rfc3339 } from "./failures";
+import type { Conflict, Exhausted, Forbidden, Invalid, Missing, Rfc3339 } from "./failures";
 import type { NodeName } from "./cluster";
 import type { AddressBlock, PortNumber, Ports } from "./ingress";
 import type { ImageName } from "./images";
@@ -17,15 +17,54 @@ export type Made = { made: Rfc3339 };
 
 export type Matching = { name?: string; labels?: Labels; tags?: string[] };
 
-export const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63 } as const;
+export const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63, targets: 16 } as const;
 
-export type OverLimit = Invalid<"a name, a label or a tag is longer than it may be, or there are too many of something", { what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "names" }>;
+export type OverLimit = Invalid<"a name, a label or a tag is longer than it may be, or there are too many of something", { what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "rules" | "from" | "names" | "targets" }>;
 
 export type NetworkId = string;
 export type DiskId = VolumeName;
 export type PointId = string;
 
-export type Network = { id: NetworkId } & Described & Made;
+export type Vni = number;
+export type RouteTarget = string;
+
+export type Evpn = { vni: Vni; import: RouteTarget[]; export: RouteTarget[] };
+export type EvpnSeen = Evpn & {
+  routes: { learned: number; announced: number };
+  sessions: { up: number; of: number };
+  said?: Rfc3339;
+};
+
+export type Extern = { kind: "evpn"; evpn: Evpn };
+export type ExternSeen = { kind: "evpn"; evpn: EvpnSeen };
+export type ExternChange = { kind: "evpn"; evpn: Partial<Pick<Evpn, "import" | "export">> };
+
+export type Network = { id: NetworkId; range?: AddressBlock; extern?: ExternSeen } & Described & Made;
+
+export function connected(network: Pick<Network, "extern">): boolean {
+  const extern: unknown = network.extern;
+  return typeof extern === "object" && extern !== null;
+}
+
+export function kindOf(network: Pick<Network, "extern">): string | undefined {
+  if (!connected(network)) return undefined;
+  const { kind } = network.extern as { kind?: unknown };
+  return typeof kind === "string" && kind !== "unknown" ? kind : undefined;
+}
+
+export function evpnOf(network: Pick<Network, "extern">): EvpnSeen | undefined {
+  if (kindOf(network) !== "evpn") return undefined;
+  const evpn: unknown = (network.extern as { evpn?: unknown }).evpn;
+  if (typeof evpn !== "object" || evpn === null) return undefined;
+  const said = evpn as Partial<EvpnSeen>;
+  return {
+    ...(said as EvpnSeen),
+    import: said.import ?? [],
+    export: said.export ?? [],
+    routes: { learned: said.routes?.learned ?? 0, announced: said.routes?.announced ?? 0 },
+    sessions: { up: said.sessions?.up ?? 0, of: said.sessions?.of ?? 0 },
+  };
+}
 
 export type ImageSays = {
   image: ImageName;
@@ -150,10 +189,25 @@ export type Mismatch = Conflict<"the devices do not line up with the point the m
 export type AddressTaken = Conflict<"another net in the cluster has the address", { address: MachineAddress }>;
 export type NotOfTheNetwork = Invalid<"the address is not one of the network's range", { address: MachineAddress; range: AddressBlock }>;
 export type NoInit = Conflict<"nothing of virtax runs inside an efi machine", { machine: MachineId }>;
+export type NoRoom = Exhausted<"no worker has room for the machine", { why?: string }>;
+
+export type RangeTaken = Conflict<"the range shares addresses with another network's range, or holds an address a net already has", { range: AddressBlock; network?: NetworkId; address?: MachineAddress }>;
+export type NotInAddresses = Invalid<"the range is not within the addresses the cluster gives machines, or holds the gateway's address", { range: AddressBlock; addresses: AddressBlock }>;
+export type NotAVni = Invalid<"this is not a number a fabric knows a routed network by", { vni: number }>;
+export type NotATarget = Invalid<"this is not a route target", { target: string }>;
+export type NoTargets = Invalid<"a connected network imports at least one route target and exports at least one", { missing: "import" | "export" }>;
+export type NoRangeGiven = Invalid<"a connected network needs a range of its own">;
+export type ReservedInTheFabric = Forbidden<
+  "the routed network or one of the route targets is reserved in the cluster's configuration, and no network may name it",
+  { vni?: Vni; targets: RouteTarget[] }
+>;
+export type InOwnAddresses = Invalid<"the range of a connected network shares addresses with the addresses the cluster gives its own machines", { range: AddressBlock; addresses: AddressBlock }>;
+export type NotConnected = Conflict<"the network is not connected to anything outside the cluster", { network: NetworkId }>;
+export type NetConnected = Conflict<"the net is on a connected network, which the outside reaches through the fabric it is connected to", { machine: MachineId; net: NetName }>;
+export type NoEndpointThere = Conflict<"the worker the machine is on has no endpoint in the fabric with a session up", { node: string }>;
 export type RuleNotRead = Invalid<"a part of a rule cannot be read", { rule: number; what: "action" | "to" | "protocol" | "ports" }>;
 export type NeverReady = Conflict<"the disk could not be made, and never becomes ready", { disk: DiskId; why: string }>;
 export type NoAddressFree = Exhausted<"no address of the machines' block is free", { block: AddressBlock }>;
-export type NoRoom = Exhausted<"no worker has room for the machine">;
 
 export type SecretStore = {
   id: StoreId;

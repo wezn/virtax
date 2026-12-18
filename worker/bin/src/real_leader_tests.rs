@@ -783,6 +783,8 @@ async fn a_public_port_of_the_state_held_gives_the_worker_its_reply_route() {
             applies: Some(virtax_cluster::APPLIES),
         }),
         Change::CreateNetwork(cluster::CreateNetwork {
+            extern_: None,
+            own: None,
             id: "n1".to_owned(),
             made: None,
             described: None,

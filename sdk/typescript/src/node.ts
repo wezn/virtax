@@ -65,6 +65,18 @@ export interface Node {
   readonly putAwayRoom?: Bytes;
   /** The most a worker's machines may be given, as a multiple of its memory, once the worker has said it; 2 until then. */
   readonly overcommit?: number | "disabled";
+  /** A worker's host's endpoint in a fabric, as the worker last said; not there on a worker whose host has none. */
+  readonly endpoint?: EndpointSeen;
+}
+
+/** A host's endpoint in a fabric as the cluster knows it, from what the worker on that host says each time it reports. */
+export interface EndpointSeen {
+  /** The host's number in the fabric, such as 4200001021. */
+  readonly as: number;
+  /** The host's own address in the fabric. */
+  readonly endpoint: string;
+  /** The host's cards cabled to the fabric, each as the host names it, with whether the session on it is up. */
+  readonly links: readonly { readonly link: string; readonly up: boolean }[];
 }
 
 export interface Version {

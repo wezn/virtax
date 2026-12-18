@@ -140,6 +140,8 @@ async fn the_node_starts_answers_what_it_does_not_do_yet_unimplemented_reaches_n
 #[tokio::test]
 async fn the_storage_server_starts_with_its_configuration_answers_and_stops() {
     let directory = tempfile::tempdir().unwrap();
+    // The storage server never makes its local store: the install does.
+    std::fs::create_dir_all(directory.path().join("local")).unwrap();
     let blocks = directory.path().join("blocks.sock");
     let link = directory.path().join("link.sock");
     let config = directory.path().join("storage.toml");

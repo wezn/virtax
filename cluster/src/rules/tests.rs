@@ -126,41 +126,6 @@ fn a_node_that_no_longer_applies_the_older_rules_still_counts_for_the_newer() {
 }
 
 #[test]
-fn what_only_this_build_knows_is_carried_only_once_every_running_node_runs_it() {
-    let mut w1 = member("w1", None, true);
-    w1.build = Some(String::from("new"));
-    let mut w2 = member("w2", None, false);
-    w2.build = Some(String::from("old"));
-    let mut state = with_members(proto::State::default(), [w1, w2]);
-    let _ = state.put::<ControlBuilds>(ControlBuild::new(
-        String::from("ctl-0"),
-        String::from("new"),
-    ));
-    assert!(
-        all_run(&state, "new"),
-        "a member that is down does not count"
-    );
-    edit_member(&mut state, 1, |member| {
-        member.set_health(proto::Health::Alive)
-    });
-    assert!(
-        !all_run(&state, "new"),
-        "a running node of the old build holds it back"
-    );
-    edit_member(&mut state, 1, |member| {
-        member.build = Some(String::from("new"))
-    });
-    let _ = state.put::<ControlBuilds>(ControlBuild::new(
-        String::from("ctl-1"),
-        String::from("old"),
-    ));
-    assert!(
-        !all_run(&state, "new"),
-        "so does a control node of the old build"
-    );
-}
-
-#[test]
 fn the_leader_and_the_apply_judge_a_raise_by_the_same_nodes() {
     let mut state = cluster(
         (5, 6),

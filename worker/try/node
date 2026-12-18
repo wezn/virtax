@@ -54,6 +54,9 @@ node_status() {
     for unit in "virtax-storage-$node" "virtax-worker-$node"; do
         say "$unit: $(systemctl show -p ActiveState -p MainPID -p NRestarts "$unit" 2>/dev/null | tr '\n' ' ')"
     done
+    if [ -e "/run/systemd/system/virtax-speaker-$node.service" ]; then
+        say "virtax-speaker-$node: $(systemctl show -p ActiveState -p MainPID -p NRestarts "virtax-speaker-$node" 2>/dev/null | tr '\n' ' ')$("$bin/virtax-worker" speaker-seen 2>&1)"
+    fi
     say "vmm processes: $(ls "$directory"/vmm/*.sock 2>/dev/null | wc -l), taps: $(ip -o link show | grep -c 'virtax-x'), module: $(grep -c '^virtax_host ' /proc/modules)"
     say "$node as the cluster has it: $(api cluster Node "{\"node\": \"$node\"}" 2>&1 | jq -c . 2>/dev/null)"
     api machine List "{\"on\": \"$node\"}" 2>/dev/null | jq -r '.machines[]? | "virtax-demo: machine \(.id) \(.name // "") \(.phase // "PHASE_STOPPED") wanted \(.wanted // "PHASE_STOPPED")"'
@@ -101,7 +104,9 @@ node_down() {
     local node=$1 directory pid exe
     directory=$(worker_dir "$node")
     set +e
-    if [ -f "$bin/node.env" ]; then
+    if [ -f "$bin/node.env" ] && holds_not_served "$node"; then
+        say "$node stays a member of the cluster: this worker holds a disk whose newest writes are not served: remove its machine first"
+    elif [ -f "$bin/node.env" ]; then
         . "$bin/node.env"
         if api cluster Leave "{\"node\": \"$node\"}" >/dev/null 2>&1; then
             say "$node left the cluster"
@@ -113,6 +118,11 @@ node_down() {
     fi
     units_down "$node" "virtax-worker-$node"
     ended "$directory/worker.pid"
+    units_down "$node" "virtax-speaker-$node"
+    if [ -e "/run/systemd/system/virtax-speaker-$node.service" ]; then
+        rm -f "/run/systemd/system/virtax-speaker-$node.service"
+        systemctl daemon-reload
+    fi
     vmms_down "$node"
     units_down "$node" "virtax-storage-$node"
     for pid in $(ls /proc | grep -E '^[0-9]+$'); do
@@ -182,7 +192,8 @@ there() {
         echo "set -E"
         printf '%s\n' "trap '[ \"\$BASH_SUBSHELL\" -eq 0 ] && echo \"virtax-worker: failed: \$BASH_COMMAND (in \${FUNCNAME[*]:-the script})\" >&2' ERR"
         echo "keeps=$keeps place=$place legacy=$legacy"
-        declare -f $joined_helpers remove_keeping_local node_up node_up_or_down failed_up node_status node_down node_wipe
+        declare -f $joined_helpers speaker_kept remove_keeping_local node_up node_up_or_down failed_up node_status node_down node_wipe
+        sed -n '/^endpoint_speaker_unit() {/,/^}$/p' "$repository/installer/node/install-node.sh"
         printf '%q ' "$steps" "$@"
         echo
     } | ssh "$host" "sudo bash -s"
@@ -239,6 +250,14 @@ up)
         exit 2
         ;;
     esac
+    evpn=${VIRTAX_TRY_EVPN:-}
+    if [ -n "$evpn" ]; then
+        read -r evpn_as evpn_endpoint evpn_links <<<"$evpn"
+        if [[ ! "$evpn_as" =~ ^[0-9]+$ ]] || [[ ! "$evpn_endpoint" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || [ -z "${evpn_links:-}" ]; then
+            echo "VIRTAX_TRY_EVPN is AS ENDPOINT LINK [LINK...], such as '4200001021 10.255.0.21 ens6f0np0 ens6f1np1', not '$evpn'" >&2
+            exit 2
+        fi
+    fi
     stretches=${VIRTAX_TRY_STRETCH:-}
     for given in $stretches; do
         case "$given" in
@@ -249,7 +268,7 @@ up)
             ;;
         esac
     done
-    echo "control_at=$control_at library=$library outside=$outside firmware=${firmware_url:+1} overcommit=$overcommit put_away=\"$put_away\" stretches=\"$stretches\"" | ssh "$host" "cat >$remote/bin/node.env"
+    echo "control_at=$control_at library=$library outside=$outside firmware=${firmware_url:+1} overcommit=$overcommit put_away=\"$put_away\" stretches=\"$stretches\" evpn=\"$evpn\"" | ssh "$host" "cat >$remote/bin/node.env"
     there node_up_or_down "$host" "${addresses[$host]}"
     ;;
 status)

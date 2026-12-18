@@ -5,9 +5,10 @@ use aya_ebpf::helpers::bpf_ktime_get_ns;
 use aya_ebpf::macros::map;
 use aya_ebpf::maps::lpm_trie::Key;
 use aya_ebpf::maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray};
+use virtax_fabric_maps::{Reached, Ways};
 use virtax_network_maps::{
-    Address, Back, Block, Blocks, Config, Egress, FlowKey, Host, Left, MOST_BLOCKS, Net, Tap,
-    Through, Trace, flags, host, most, reason,
+    Address, Back, Block, Blocks, Config, Egress, Fabric, FlowKey, Host, Left, MOST_BLOCKS, Net,
+    Range, Scoped, Tap, Through, Trace, flags, host, most, reason, scope,
 };
 
 use crate::packet::tcp;
@@ -17,6 +18,45 @@ static NETS: HashMap<Address, Net> = HashMap::pinned(most::NETS, 0);
 
 #[map(name = "VIRTAX_TAPS")]
 static TAPS: HashMap<u32, Tap> = HashMap::pinned(most::TAPS, 0);
+
+#[map(name = "VIRTAX_SNETS")]
+static SCOPED_NETS: HashMap<Scoped, Net> = HashMap::pinned(most::NETS, BPF_F_NO_PREALLOC);
+
+#[map(name = "VIRTAX_STAPS")]
+static SCOPED_TAPS: HashMap<u32, Scoped> = HashMap::pinned(most::TAPS, BPF_F_NO_PREALLOC);
+
+#[map(name = "VIRTAX_SSEEN")]
+static SCOPED_SEEN: HashMap<Scoped, u64> = HashMap::pinned(most::NETS, BPF_F_NO_PREALLOC);
+
+#[map(name = "VIRTAX_SEGRESS")]
+static SCOPED_EGRESS: HashMap<Scoped, Egress> = HashMap::pinned(most::NETS, BPF_F_NO_PREALLOC);
+
+#[map(name = "VIRTAX_SCOPES")]
+static SCOPES: HashMap<u32, u8> = HashMap::pinned(most::SCOPES, BPF_F_NO_PREALLOC);
+
+#[map(name = "VIRTAX_FABRIC")]
+static FABRIC: Array<Fabric> = Array::pinned(1, 0);
+
+#[map(name = "fabric_learned")]
+static LEARNED: LpmTrie<Reached, Ways> = LpmTrie::pinned(
+    virtax_fabric_maps::LEARNED_SHAPE.entries,
+    virtax_fabric_maps::LEARNED_SHAPE.flags,
+);
+
+#[map(name = "fabric_endpoints")]
+static ENDPOINTS: HashMap<Address, u8> = HashMap::pinned(
+    virtax_fabric_maps::ENDPOINTS_SHAPE.entries,
+    virtax_fabric_maps::ENDPOINTS_SHAPE.flags,
+);
+
+#[map(name = "VIRTAX_NDEVS")]
+static NAMES_DEVICES: HashMap<u32, u32> = HashMap::pinned(most::NAMES_DEVICES, BPF_F_NO_PREALLOC);
+
+#[map(name = "VIRTAX_NSCOPE")]
+static NAMES_SCOPES: HashMap<u32, u32> = HashMap::pinned(most::NAMES_DEVICES, BPF_F_NO_PREALLOC);
+
+#[map(name = "VIRTAX_RANGES")]
+static RANGES: LpmTrie<Range, u64> = LpmTrie::pinned(most::RANGES, 0);
 
 #[map(name = "VIRTAX_HOSTS")]
 static HOSTS: HashMap<Address, Host> = HashMap::pinned(most::HOSTS, 0);
@@ -165,6 +205,82 @@ pub fn config() -> Option<&'static Config> {
 pub fn net(address: Address) -> Option<Net> {
     // SAFETY: the value is copied out at once; a concurrent update can only make it a mix of two entries the worker wrote.
     unsafe { NETS.get(&address).copied() }
+}
+
+pub fn scoped_net(at: Scoped) -> Option<Net> {
+    // SAFETY: as in net.
+    unsafe { SCOPED_NETS.get(&at).copied() }
+}
+
+pub fn scoped_egress(at: Scoped) -> Option<&'static Egress> {
+    // SAFETY: as in egress.
+    unsafe { SCOPED_EGRESS.get(&at) }
+}
+
+/// Whether a connected network of the cluster is connected to the routed
+/// network `vni`.
+pub fn is_scope(vni: u32) -> bool {
+    SCOPES.get_ptr(&vni).is_some()
+}
+
+/// This host in the fabric, when it is an endpoint of one.
+pub fn fabric() -> Option<&'static Fabric> {
+    FABRIC.get(0).filter(|fabric| fabric.device != 0)
+}
+
+/// The ways the fabric said reach `address` of the routed network `vni`, by
+/// the longest block that holds it, read where they lie.
+pub fn learned(vni: u32, address: Address) -> Option<&'static Ways> {
+    LEARNED.get(&Key::new(64, Reached { vni, address }))
+}
+
+/// The device the questions for names of the routed network `vni` are
+/// handed to, when it has one here.
+pub fn names_device(vni: u32) -> Option<u32> {
+    // SAFETY: as in net.
+    unsafe { NAMES_DEVICES.get(&vni).copied() }
+}
+
+/// The routed network whose names' answers leave by the device `ifindex`.
+pub fn names_scope(ifindex: u32) -> Option<u32> {
+    // SAFETY: as in net.
+    unsafe { NAMES_SCOPES.get(&ifindex).copied() }
+}
+
+/// Whether `address` is a far endpoint of the fabric, one the fabric told
+/// this host the way to.
+pub fn is_far_endpoint(address: Address) -> bool {
+    ENDPOINTS.get_ptr(&address).is_some()
+}
+
+/// The network whose range holds `address` in the scope `vni`, when one
+/// does.
+pub fn range_of(vni: u32, address: Address) -> Option<u64> {
+    RANGES.get(&Key::new(64, Range { vni, address })).copied()
+}
+
+pub fn scoped_tap(ifindex: u32) -> Option<Scoped> {
+    // SAFETY: as in net.
+    unsafe { SCOPED_TAPS.get(&ifindex).copied() }
+}
+
+pub fn seen_in(vni: u32, address: Address) {
+    match vni {
+        scope::CLUSTER => seen(address),
+        vni => scoped_seen(Scoped { vni, address }),
+    }
+}
+
+fn scoped_seen(at: Scoped) {
+    // SAFETY: bpf_ktime_get_ns has no preconditions.
+    let now = unsafe { bpf_ktime_get_ns() };
+    match SCOPED_SEEN.get_ptr_mut(&at) {
+        // SAFETY: as in seen.
+        Some(was) => unsafe { was.write_volatile(now) },
+        None => {
+            let _ = SCOPED_SEEN.insert(&at, &now, u64::from(BPF_ANY));
+        }
+    }
 }
 
 pub fn tap(ifindex: u32) -> Option<Tap> {

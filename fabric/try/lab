@@ -1,0 +1,328 @@
+#!/bin/bash
+# A fabric lab on one helper host, for real workers to be cabled to: two FRR leaves, each a tunnel endpoint (VTEP) of
+# its own, and behind them one or two VPCs. A VPC is a VRF on one leaf with an L3 VNI and route targets of its own, and
+# a host in it (a namespace) that answers ping, UDP and TCP on port 7777 and can open a connection outward. Everything
+# is in namespaces and FRR pathspaces named lab<pid>-…, kept until `lab down`, and nothing is changed outside them but
+# the tunnels' outer ends, which live on the helper host itself.
+#
+#     worker n1 ==lab-l1==  lab<pid>-l1 (AS 65201, VTEP 10.255.1.1)  VPC 1: VRF vpc1, VNI 5001, 65100:5001,
+#              \\                                                     host 172.16.1.10 (gateway 172.16.1.1)
+#               ==lab-l2==  lab<pid>-l2 (AS 65202, VTEP 10.255.1.2)  VPC 2: VRF vpc2, VNI 5002, 65100:5002,
+#                                                                     host 172.16.2.10 (gateway 172.16.2.1)
+#
+# The cables. Each worker is another machine reached over an ordinary IP network of 1500 bytes. Each of its two links
+# is a layer-2 tunnel (gretap) over that network, one end on the helper (made on the helper, then moved into the
+# leaf's namespace, so the outer packets still leave by the helper's own routes) and one end a plain device on the
+# worker (lab-l1, lab-l2) that the installer is given as a link. A link must carry 1500-byte packets: a machine's 1450
+# and the 50 bytes of the fabric's wrapping. The tunnel adds 42 bytes (outer IPv4 20, GRE with a key 8, the inner
+# Ethernet header 14), so its outer packets, up to 1542 bytes, are larger than the network carries and are fragmented. For that, both
+# ends are made with `ttl 64 nopmtudisc ignore-df` and given `mtu 1500` by hand (a gretap makes itself 1458):
+# nopmtudisc, no DF on the outer packet; ignore-df, a packet with DF inside is sent on, not refused (without it the
+# tunnel refuses a 1500-byte packet whose DF is set); ttl 64, a TTL of the tunnel's own on the outer packet (without
+# it the outer TTL copies the inner one, and a BGP session's own packets, sent with a hop limit of 1 to a switch one
+# hop away, die at the first router between the helper and the worker: only the kernel's SYN-ACK gets through, and
+# the session never comes up). Each link has a GRE key of its own (100 x the worker's number + the leaf's number), so
+# the two links of a worker share the helper's and the worker's addresses.
+#
+# The tool prints, for each worker, the commands that make its two devices and those that remove them, and the
+# endpoint configuration that worker needs ([own.evpn]: as, endpoint, links), and writes them under
+# /run/fabric-lab/<id>/. It never logs in anywhere: an operator runs those commands on the worker.
+#
+# Each worker is printed what worker/try/node (VIRTAX_TRY_EVPN="AS ENDPOINT LINK LINK") and worker/try/rollout (a node
+# whose node.toml names [own] evpn gets its speaker started and checked) take, and the commands that bring the host
+# to what its endpoint needs as installer/try/endpoint up does (the endpoint address on lo, label lo:virtax; the
+# hash policy; each link's settings). installer/try/endpoint up itself refuses a gretap link today: its
+# endpoint_refused takes a link of any kind for no plain card (link-in-use), and only its tests let one through
+# (endpoint_kinds). Until it takes one, those printed commands stand for it, and the endpoint.env printed is for then.
+#
+# Before cabling a worker, whoever runs it checks:
+#   - the installer is given lab-l1 and lab-l2 as the endpoint's links and sets each up as for any link: no address of
+#     its own, not a member of a bond or bridge, not the card of the node's address (fits refuses those as
+#     link-in-use), up, and taking nothing from router advertisements (accept_ra 0; begin refuses a link that would
+#     take a default route, an address, routes, its MTU or its hop limit). The endpoint address goes on the worker as
+#     the installer puts it, and the worker's own address must not be reached through the tunnels.
+#   - the worker can reach the helper's address by its own routes, and both firewalls pass GRE (IP protocol 47) and
+#     fragments of it between the two addresses: nothing on the way may drop fragments or set DF.
+#   - reverse path: a packet from a leaf's VTEP comes in by the link to that leaf; rp_filter set to 0 or 2 on the
+#     links (strict filtering drops what arrives by the link that is not the route back).
+#   - the hash: net.ipv4.fib_multipath_hash_policy=1, so that flows spread over both links by their ports, and
+#     net.ipv4.conf.all.ignore_routes_with_linkdown=1, as the installer sets them for any endpoint.
+#   - a gretap has carrier for as long as it exists, so a broken tunnel shows as a link without carrier only to BFD:
+#     the speaker's check (several times a second) is what finds it dead, about a second after it stops passing. BFD
+#     held over these tunnels with fragmented 1500-byte packets crossing (fabric/try/lab-proof).
+#   - a VPC is behind one leaf only: with the link to that leaf down, the worker reaches nothing of that VPC.
+#
+# usage: lab up --here ADDRESS --worker NAME=ADDRESS [--worker NAME=ADDRESS ...] [--vpcs 1|2]
+#            ADDRESS after --here is the helper's own address on the network the workers reach it over; NAME is the
+#            worker's name here (a-z, 0-9, at most 12), ADDRESS its own address. Prints the lab's id.
+#        lab down ID          everything of the lab gone: its namespaces, leaves, VPC hosts, tunnels' helper ends
+#        lab list             the labs up on this host
+#        lab exec ID VPC COMMAND...   a command in VPC's host (vpc1, vpc2), such as ping or curl
+#        lab ask ID VPC ADDRESS [SIZE]   from VPC's host, a question on UDP 7777 to ADDRESS (as machine-stand-in asks),
+#                             SIZE bytes of IPv4 packet in all (default 64); says the answer and its size
+# As root, with FRR's bgpd, zebra and bfdd, iproute2 and python3.
+set -uo pipefail
+here_dir=$(cd "$(dirname "$0")" && pwd)
+. "$here_dir/parts"
+state=/run/fabric-lab
+[ "$(id -u)" = 0 ] || { echo "lab: run as root"; exit 2; }
+
+say() { echo "lab: $*" >&2; }
+
+vpc_leaf() { echo $(( ($1 - 1) % 2 + 1 )); } # vpc_leaf K: the leaf that has VPC K
+
+# The VPC host's answers, as machine-stand-in's: "question N" on UDP 7777 is answered "answer N" (with the rest of
+# what was asked, so that an answer is as large as its question less two bytes); a line on TCP 7777 the same way.
+responder() {
+    cat <<'PY'
+import socket, socketserver, threading
+class Udp(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        if data.startswith(b"question "):
+            sock.sendto(b"answer " + data[len(b"question "):], self.client_address)
+class Tcp(socketserver.StreamRequestHandler):
+    def handle(self):
+        for line in self.rfile:
+            self.wfile.write(b"answer " + line.removeprefix(b"question "))
+socketserver.ThreadingUDPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+threading.Thread(target=socketserver.ThreadingUDPServer(("0.0.0.0", 7777), Udp).serve_forever, daemon=True).start()
+socketserver.ThreadingTCPServer(("0.0.0.0", 7777), Tcp).serve_forever()
+PY
+}
+
+# A machine's own command that answers on TCP 7000 as the VPC hosts answer on 7777 ("question N" is answered
+# "answer N"): the machine's command itself, not something started in it by vx machine exec, so that a stop and a
+# start of the machine bring it back.
+machine_responder() {
+    cat <<'PY'
+import socketserver
+class Tcp(socketserver.StreamRequestHandler):
+    def handle(self):
+        for line in self.rfile:
+            self.wfile.write(b"answer " + line.removeprefix(b"question "))
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer(("0.0.0.0", 7000), Tcp).serve_forever()
+PY
+}
+
+asking() {
+    cat <<'PY'
+import socket, sys
+to, size = sys.argv[1], int(sys.argv[2])
+payload = b"question 1 " + b"x" * max(0, size - 28 - len(b"question 1 "))
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.IPPROTO_IP, 10, 2)  # IP_MTU_DISCOVER = IP_PMTUDISC_DO: DF set, never fragmented here
+s.settimeout(3)
+s.sendto(payload, (to, 7777))
+answer, sender = s.recvfrom(65536)
+print(f"answered by {sender[0]}: {len(answer) + 28} bytes")
+PY
+}
+
+leaf_conf() { # leaf_conf ID J VPCS WORKERS...: leaf J's FRR configuration
+    local id=$1 j=$2 vpcs=$3 k worker
+    shift 3
+    echo "frr defaults datacenter"
+    echo "hostname $id-l$j"
+    for k in $(seq "$vpcs"); do
+        [ "$(vpc_leaf "$k")" = "$j" ] || continue
+        printf 'vrf vpc%s\n vni 500%s\nexit-vrf\n' "$k" "$k"
+    done
+    cat <<EOF
+router bgp 6520$j
+ bgp router-id 10.255.1.$j
+ bgp bestpath as-path multipath-relax
+ neighbor WORKERS peer-group
+ neighbor WORKERS remote-as external
+ neighbor WORKERS bfd
+EOF
+    for worker in "$@"; do echo " neighbor $worker interface peer-group WORKERS"; done
+    cat <<EOF
+ address-family ipv4 unicast
+  redistribute connected route-map LOOPBACK
+ exit-address-family
+ address-family l2vpn evpn
+  neighbor WORKERS activate
+  neighbor WORKERS attribute-unchanged next-hop
+  advertise-all-vni
+ exit-address-family
+exit
+EOF
+    for k in $(seq "$vpcs"); do
+        [ "$(vpc_leaf "$k")" = "$j" ] || continue
+        cat <<EOF
+router bgp 6520$j vrf vpc$k
+ bgp router-id 10.255.1.$j
+ address-family ipv4 unicast
+  redistribute connected
+ exit-address-family
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target import 65100:500$k
+  route-target export 65100:500$k
+ exit-address-family
+exit
+EOF
+    done
+    cat <<EOF
+ip prefix-list LOOPBACK seq 5 permit 10.255.0.0/16 ge 32
+route-map LOOPBACK permit 10
+ match ip address prefix-list LOOPBACK
+exit
+EOF
+}
+
+up() {
+    local here="" vpcs=2 names=() addresses=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --here) here=$2; shift 2 ;;
+        --vpcs) vpcs=$2; shift 2 ;;
+        --worker)
+            [[ "$2" =~ ^([a-z0-9]{1,12})=([0-9.]+)$ ]] || { say "--worker is NAME=ADDRESS, NAME a-z and 0-9, at most 12: not $2"; exit 2; }
+            names+=("${BASH_REMATCH[1]}"); addresses+=("${BASH_REMATCH[2]}"); shift 2 ;;
+        *) say "unknown: $1"; exit 2 ;;
+        esac
+    done
+    [ -n "$here" ] || { say "--here ADDRESS, the helper's own address, is needed"; exit 2; }
+    [ "${#names[@]}" -ge 1 ] && [ "${#names[@]}" -le 9 ] || { say "one to nine --worker"; exit 2; }
+    [[ "$vpcs" =~ ^[12]$ ]] || { say "--vpcs is 1 or 2"; exit 2; }
+    ip -4 -o addr show | grep -q " inet $here/" || { say "$here is no address of this host"; exit 2; }
+    local id=lab$$ dir
+    dir=$state/$id
+    local all=("$id-l1" "$id-l2")
+    local k
+    for k in $(seq "$vpcs"); do all+=("$id-vpc$k"); done
+    if name=$(taken "${all[@]}") || [ -e "$dir" ]; then say "${name:-$dir} is in use already"; exit 2; fi
+    mkdir -p "$dir/log"
+    chmod 711 "$dir"
+    chown frr:frr "$dir/log"
+    printf '%s\n' "$vpcs" >"$dir/vpcs"
+    printf '%s\n' "${names[@]}" >"$dir/workers"
+    local j i name address
+    for j in 1 2; do
+        local leaf=$id-l$j
+        ip netns add "$leaf"
+        ns "$leaf" ip link set lo up
+        ip -n "$leaf" addr add "10.255.1.$j/32" dev lo
+        ns "$leaf" sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 \
+            net.ipv4.fib_multipath_hash_policy=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
+        for i in "${!names[@]}"; do
+            name=${names[$i]}; address=${addresses[$i]}
+            ip link add "$id-$j-$((i + 1))" type gretap local "$here" remote "$address" \
+                key "$(( (i + 1) * 100 + j ))" ttl 64 nopmtudisc ignore-df
+            ip link set "$id-$j-$((i + 1))" netns "$leaf"
+            ip -n "$leaf" link set "$id-$j-$((i + 1))" name "$name"
+            ip -n "$leaf" link set "$name" mtu 1500 up
+        done
+    done
+    for k in $(seq "$vpcs"); do
+        j=$(vpc_leaf "$k")
+        local leaf=$id-l$j host=$id-vpc$k
+        ip -n "$leaf" link add "vpc$k" type vrf table "10$k"
+        ip -n "$leaf" link set "vpc$k" up
+        ip -n "$leaf" link add "br500$k" type bridge
+        ip -n "$leaf" link set "br500$k" master "vpc$k" addrgenmode none address "02:fa:00:00:0$j:0$k"
+        ip -n "$leaf" link add "vx500$k" type vxlan id "500$k" local "10.255.1.$j" dstport 4789 nolearning
+        ip -n "$leaf" link set "vx500$k" master "br500$k" addrgenmode none
+        ip -n "$leaf" link set "vx500$k" type bridge_slave neigh_suppress on learning off
+        ip -n "$leaf" link set "br500$k" up
+        ip -n "$leaf" link set "vx500$k" up
+        ip netns add "$host"
+        ns "$host" ip link set lo up
+        ip link add "h$k" netns "$leaf" mtu 1450 type veth peer name eth0 netns "$host" mtu 1450
+        ip -n "$leaf" link set "h$k" master "vpc$k" up
+        ip -n "$leaf" addr add "172.16.$k.1/24" dev "h$k"
+        ip -n "$host" addr add "172.16.$k.10/24" dev eth0
+        ip -n "$host" link set eth0 up
+        ip -n "$host" route add default via "172.16.$k.1"
+        responder >"$dir/responder.py"
+        ns "$host" setsid python3 "$dir/responder.py" </dev/null >"$dir/vpc$k.log" 2>&1 &
+        echo $! >"$dir/vpc$k.pid"
+    done
+    for j in 1 2; do
+        leaf_conf "$id" "$j" "$vpcs" "${names[@]}" >"$dir/l$j.conf"
+        frr_up "$id-l$j" "$dir/l$j.conf" "$dir/log"
+    done
+    asking >"$dir/ask.py"
+    echo "$id"
+    for i in "${!names[@]}"; do
+        name=${names[$i]}; address=${addresses[$i]}
+        local n=$((i + 1))
+        {
+            # Each link's settings are set before it comes up, so it never takes anything from an advertisement.
+            for j in 1 2; do
+                echo "ip link add lab-l$j type gretap local $address remote $here key $(( n * 100 + j )) ttl 64 nopmtudisc ignore-df"
+                echo "ip link set lab-l$j mtu 1500"
+                echo "sysctl -qw net.ipv6.conf.lab-l$j.disable_ipv6=0 net.ipv6.conf.lab-l$j.accept_ra=0 net.ipv6.conf.lab-l$j.autoconf=0 net.ipv6.conf.lab-l$j.accept_redirects=0 net.ipv4.conf.lab-l$j.accept_redirects=0 net.ipv4.conf.lab-l$j.rp_filter=0 net.ipv4.conf.lab-l$j.ignore_routes_with_linkdown=1 net.ipv6.conf.lab-l$j.ignore_routes_with_linkdown=1"
+                echo "ip link set lab-l$j up"
+            done
+        } >"$dir/$name.make"
+        printf 'ip link del lab-l1\nip link del lab-l2\n' >"$dir/$name.remove"
+        local as=650$((10 + n)) endpoint=10.255.0.$((10 + n))
+        # As worker/try/node takes it (VIRTAX_TRY_EVPN) and worker/try/joined writes it into the node's [own].
+        echo "$as $endpoint lab-l1 lab-l2" >"$dir/$name.evpn"
+        echo "evpn = { as = $as, endpoint = \"$endpoint\", links = [\"lab-l1\", \"lab-l2\"] }" >"$dir/$name.own"
+        # What installer/try/endpoint up brings the host to (install-node.sh: endpoint_up, endpoint_settings).
+        {
+            echo "ip addr add $endpoint/32 dev lo label lo:virtax"
+            echo "sysctl -qw net.ipv4.fib_multipath_hash_policy=1"
+        } >"$dir/$name.host"
+        echo "ip addr del $endpoint/32 dev lo label lo:virtax" >"$dir/$name.unhost"
+        printf "VIRTAX_ENDPOINT=%s\nVIRTAX_LINKS='lab-l1 lab-l2'\nVIRTAX_NODE_AT=%s\n" "$endpoint" "$address" >"$dir/$name.endpoint.env"
+        cat <<EOF
+
+worker $name ($address)
+  1. its two links, each given its settings before it comes up (run on $name, as root):
+$(sed 's/^/    /' "$dir/$name.make")
+  2. the endpoint address and the hash policy, as installer/try/endpoint up brings them (it refuses a gretap link today):
+$(sed 's/^/    /' "$dir/$name.host")
+  3. worker/try/node and worker/try/rollout: VIRTAX_TRY_EVPN="$(cat "$dir/$name.evpn")", which puts this under the
+     node.toml's [own], and rollout starts and checks its speaker for it:
+$(sed 's/^/    /' "$dir/$name.own")
+  for installer/try/endpoint, once it takes a gretap link, /etc/virtax/endpoint.env:
+$(sed 's/^/    /' "$dir/$name.endpoint.env")
+  all of it gone, after its speaker and worker stop:
+$(sed 's/^/    /' "$dir/$name.unhost" "$dir/$name.remove")
+EOF
+    done
+    echo
+    for k in $(seq "$vpcs"); do
+        echo "VPC $k: on leaf $(vpc_leaf "$k"), VNI 500$k, route target 65100:500$k; its host 172.16.$k.10 answers ping and UDP and TCP on 7777"
+        echo "  a network connected to it: --evpn-vni 500$k --evpn-import 65100:500$k --evpn-export 65100:500$k, with a range"
+        echo "  of its own outside the cluster's block (10.64.0.0/10) and the VPC hosts' (172.16.0.0/16), such as 10.5$k.8.0/24"
+        echo "  a machine on it that answers TCP 7000 by its own command, so that a stop and a start bring it back (NETWORK: that"
+        echo "  network's id or name):"
+        echo "    disk=\$(vx --json disk from-image docker.io/library/python:3.12-alpine --name lab-vpc$k-answers | jq -r .id)"
+        echo "    vx machine create \"\$disk\" --name lab-vpc$k-answers --net eth0=NETWORK --when-it-ends restart --command python3 --command -c --command $(printf '%q' "$(machine_responder)")"
+    done
+    echo
+    echo "from a VPC's host: fabric/try/lab ask $id vpc1 ADDRESS [SIZE]; fabric/try/lab exec $id vpc1 COMMAND..."
+    echo "all of it gone: fabric/try/lab down $id"
+}
+
+down() {
+    local id=$1 dir=$state/$1 k j
+    [[ "$id" =~ ^lab[0-9]+$ ]] && [ -d "$dir" ] || { say "no lab $id here"; exit 2; }
+    for k in 1 2; do
+        [ -f "$dir/vpc$k.pid" ] && kill "$(cat "$dir/vpc$k.pid")" 2>/dev/null
+        ip netns del "$id-vpc$k" 2>/dev/null
+    done
+    for j in 1 2; do
+        frr_down "$id-l$j"
+        ip netns del "$id-l$j" 2>/dev/null
+    done
+    rm -rf "$dir"
+    say "$id is gone"
+}
+
+case "${1:-}" in
+up) shift; up "$@" ;;
+down) [ $# = 2 ] || { say "usage: lab down ID"; exit 2; }; down "$2" ;;
+list) ls "$state" 2>/dev/null ;;
+exec) [ $# -ge 4 ] || { say "usage: lab exec ID VPC COMMAND..."; exit 2; }; id=$2 vpc=$3; shift 3; ns "$id-$vpc" "$@" ;;
+ask) [ $# -ge 4 ] || { say "usage: lab ask ID VPC ADDRESS [SIZE]"; exit 2; }; ns "$2-$3" python3 "$state/$2/ask.py" "$4" "${5:-64}" ;;
+*) sed -n '/^# usage:/,/^# As root/p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

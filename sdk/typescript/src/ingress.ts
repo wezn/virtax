@@ -36,6 +36,7 @@ export interface PublicPort extends Described {
 }
 
 export interface Ports {
+  /** A port of a range given out. A port is never pointed at a net of a connected network, which the outside reaches through its fabric: that is refused `net-connected`. */
   allocate(
     options: {
       range: RangeName;
@@ -49,6 +50,7 @@ export interface Ports {
   get(port: Ref<PublicPort>): Promise<PublicPort>;
   list(options?: { range?: RangeName; machine?: Ref<Machine> } & Matching): Promise<PublicPort[]>;
   update: Update<PublicPort>;
+  /** Sends what arrives to another port of a machine from now on, or drops it; a net of a connected network is refused `net-connected`. */
   point(port: Ref<PublicPort>, to: { machine: Ref<Machine>; net: string; port: number } | undefined): Promise<PublicPort>;
   allow(port: Ref<PublicPort>, from: readonly string[] | undefined): Promise<PublicPort>;
   release(port: Ref<PublicPort>): Promise<void>;
@@ -76,6 +78,7 @@ export interface Host extends Described {
 }
 
 export interface Hosts {
+  /** A new host for a name in DNS. A host is never pointed at a machine whose first net is on a connected network: that is refused `net-connected`. */
   create(
     options: {
       hostname: string;
@@ -92,6 +95,7 @@ export interface Hosts {
   get(host: Ref<Host>): Promise<Host>;
   list(options?: { machine?: Ref<Machine>; certificate?: Ref<Certificate> } & Matching): Promise<Host[]>;
   update: Update<Host>;
+  /** Sends its connections to another port of a machine from now on, or nowhere; a machine whose first net is on a connected network is refused `net-connected`. */
   point(host: Ref<Host>, to: { machine: Ref<Machine>; port: number } | undefined): Promise<Host>;
   certify(host: Ref<Host>, certificate: Ref<Certificate> | { issuer: IssuerName }): Promise<Host>;
   allow(host: Ref<Host>, from: readonly string[] | undefined): Promise<Host>;

@@ -121,6 +121,8 @@ fn worker(at: Ipv4Addr) -> Learner {
 fn network(id: &str) -> Change {
     Change {
         change: Some(change::Change::CreateNetwork(CreateNetwork {
+            extern_: None,
+            own: None,
             id: id.to_owned(),
             made: None,
             described: None,

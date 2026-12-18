@@ -24,6 +24,7 @@ export interface SshGateway extends Described {
 }
 
 export interface Gateways {
+  /** A new SSH gateway. A gateway is never pointed at a machine whose first net is on a connected network: that is refused `net-connected`. */
   create(
     options: {
       range: RangeName;
@@ -37,6 +38,7 @@ export interface Gateways {
   get(gateway: Ref<SshGateway>): Promise<SshGateway>;
   list(options?: { range?: RangeName; machine?: Ref<Machine> } & Matching): Promise<SshGateway[]>;
   update: Update<SshGateway>;
+  /** Lands clients in another machine from now on, or nowhere; a machine whose first net is on a connected network is refused `net-connected`. */
   point(gateway: Ref<SshGateway>, to: Ref<OciMachine> | undefined): Promise<SshGateway>;
   allow(gateway: Ref<SshGateway>, from: readonly string[] | undefined): Promise<SshGateway>;
   authorize(gateway: Ref<SshGateway>, key: string, options?: { users?: readonly string[] } & Described): Promise<SshKey>;

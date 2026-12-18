@@ -90,9 +90,11 @@ crate::index!(
     })
 );
 crate::index!(
-    /// The machines by each address their nets have, as it is written.
-    pub MachineAddress on Machines: String = |machine: &proto::Placed| devices(machine).filter_map(|kind| match kind {
-        device::Kind::Net(net) => net.address.clone(),
+    /// The machines by each address their nets have, as it is written,
+    /// within the scope of the net: the routed network's number for a net of
+    /// a connected network, none for the cluster's own addresses.
+    pub MachineAddress on Machines: (Option<u32>, String) = |machine: &proto::Placed| devices(machine).filter_map(|kind| match kind {
+        device::Kind::Net(net) => net.address.clone().map(|address| (net.scope, address)),
         device::Kind::Block(_) => None,
     })
 );

@@ -208,7 +208,7 @@ async fn the_pool_shows_each_volume_and_what_is_kept() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "VOLUME  SIZE   USED     HANDED   FREE     WORKERS\nvast-0  4 TiB  100 GiB  128 GiB  3.9 TiB  w-1 60 GiB of 64 GiB, w-2 40 GiB of 64 GiB\nvast-1  4 TiB  0 B      0 B      4 TiB    \nKept for new disks, points and memory: 256 GiB.\n"
+        "VOLUME  SIZE   USED     HANDED   FREE     WORKERS\nvast-0  4 TiB  100 GiB  128 GiB  3.9 TiB  w-1 60 GiB of 64 GiB, w-2 40 GiB of 64 GiB\nvast-1  4 TiB  0 B      0 B      4 TiB\nKept for new disks, points and memory: 256 GiB.\n"
     );
     let output = fake.vx(&["--json", "cluster", "pool"]).await;
     let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
@@ -238,4 +238,29 @@ async fn events_follow_again_from_the_last_one_when_the_stream_breaks() {
         .map(|line| line.split_whitespace().nth(2).unwrap_or(""))
         .collect();
     assert_eq!(positions, ["11", "12", "13", "14", "15", "16"], "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_shows_its_endpoint_in_a_fabric_with_each_link() {
+    let fake = serve("127.42.0.21").await;
+    let output = fake.vx(&["node", "get", "w-4"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(
+        shown.contains(
+            "Fabric endpoint: 192.0.2.21\n      AS number: 4200001021\n   Fabric links: ens6f0np0 up, ens6f1np1 down\n"
+        ),
+        "{shown}"
+    );
+    let output = fake.vx(&["node", "get", "w-1"]).await;
+    assert!(
+        !text(&output.stdout).contains("Fabric"),
+        "a worker without one shows no such line"
+    );
+    let output = fake.vx(&["node", "get", "w-4", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let endpoint = &answer["endpoint"];
+    assert_eq!(endpoint["endpoint"], "192.0.2.21", "{answer}");
+    assert_eq!(endpoint["as"], 4_200_001_021u64, "{answer}");
+    assert_eq!(endpoint["links"][1]["up"], false, "{answer}");
 }

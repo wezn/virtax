@@ -141,7 +141,7 @@ impl Process {
 
 /// When the process `pid` started, in the kernel's ticks since boot; none when
 /// there is no such process.
-fn started_at(pid: u32) -> Option<u64> {
+pub(crate) fn started_at(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after_name = stat.rsplit_once(')')?.1;
     after_name.split_whitespace().nth(19)?.parse().ok()

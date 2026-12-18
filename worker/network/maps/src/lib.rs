@@ -2,6 +2,10 @@
 
 pub const GENEVE_PORT: u16 = 6082;
 
+/// Where a fabric's tunnel endpoints take what is wrapped for a routed
+/// network.
+pub const VXLAN_PORT: u16 = 4789;
+
 /// The largest IP packet a machine sends and a wrapped packet carries, on
 /// every node: the underlay's 1,500 bytes less the wrapping. Workers and
 /// ingress nodes judge by it whether a packet fits an option, so they must
@@ -22,11 +26,70 @@ pub const fn hardware(address: Address) -> Hardware {
     [0x02, 0x00, address[0], address[1], address[2], address[3]]
 }
 
+/// A net's scope as the programs keep it: the number of the routed network
+/// its network is connected to, or [`CLUSTER`](scope::CLUSTER) for the
+/// cluster's own, which is never a routed network's number.
+pub mod scope {
+    pub const CLUSTER: u32 = 0;
+    pub const MOST: u32 = 0x00ff_ffff;
+
+    /// The first three bytes of the inner destination of a packet wrapped
+    /// as [`SCOPED`](super::wrapped::SCOPED) or
+    /// [`SCOPED_SENT_ON`](super::wrapped::SCOPED_SENT_ON); the last three are
+    /// the routed network's number. Under any other kind the inner
+    /// destination is never read for a scope.
+    pub const MARK: [u8; 3] = [0x06, 0x00, 0x00];
+
+    pub const fn hardware(vni: u32) -> super::Hardware {
+        let number = vni.to_be_bytes();
+        [MARK[0], MARK[1], MARK[2], number[1], number[2], number[3]]
+    }
+
+    /// The routed network a wrapped packet's inner destination names, or
+    /// [`CLUSTER`] when it names none.
+    pub const fn of(destination: super::Hardware) -> u32 {
+        if destination[0] == MARK[0] && destination[1] == MARK[1] && destination[2] == MARK[2] {
+            u32::from_be_bytes([0, destination[3], destination[4], destination[5]])
+        } else {
+            CLUSTER
+        }
+    }
+}
+
+/// An address within a routed network: what finds a net of a connected
+/// network. A net of the cluster's own is found by its address alone.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Scoped {
+    pub vni: u32,
+    pub address: Address,
+}
+
 pub mod wrapped {
     pub const NORMAL: u32 = 1;
     pub const SENT_ON: u32 = 2;
     pub const PUBLIC: u32 = 3;
     pub const LEFT: u32 = 4;
+    /// For a net of a connected network, its scope in the inner destination
+    /// ([`scope::MARK`](super::scope::MARK)): as [`NORMAL`] in that scope.
+    pub const SCOPED: u32 = 5;
+    /// As [`SENT_ON`] in the scope the inner destination names.
+    pub const SCOPED_SENT_ON: u32 = 6;
+    /// Sent on once from the fabric, by a worker that does not have the net,
+    /// to the one that has it, in the scope the inner destination names:
+    /// given to the net there or dropped.
+    pub const FABRIC: u32 = 7;
+
+    /// The kind a packet for a net of the scope `vni` is wrapped as, for
+    /// what it would be wrapped as in the cluster's own.
+    pub const fn in_scope(kind: u32, vni: u32) -> u32 {
+        match (vni, kind) {
+            (super::scope::CLUSTER, kind) => kind,
+            (_, SENT_ON) => SCOPED_SENT_ON,
+            (_, FABRIC) => FABRIC,
+            (_, _) => SCOPED,
+        }
+    }
 }
 
 /// The Geneve option a worker adds to a public packet it sends on to the
@@ -58,6 +121,28 @@ pub mod option {
     pub const fn public_fits(length: u16, mtu: u16) -> bool {
         length as u32 + PUBLIC_BYTES as u32 <= mtu as u32
     }
+}
+
+/// What this host is in the fabric, for the programs: the tunnel device to
+/// the fabric, its endpoint, and the hardware address it writes as the
+/// sender inside what it wraps. A device of 0 is no endpoint: nothing is
+/// sent into the fabric.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fabric {
+    pub device: u32,
+    pub endpoint: Address,
+    pub router: Hardware,
+    pub _pad: [u8; 2],
+}
+
+/// The range of a connected network, within its scope: what a net of it
+/// never seeks in the fabric.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Range {
+    pub vni: u32,
+    pub address: Address,
 }
 
 pub mod place {
@@ -246,6 +331,26 @@ pub mod names {
     pub const WIDE: &str = "VIRTAX_WIDE";
     /// How many ranges [`WIDE`] holds: while none, it is not looked up.
     pub const WIDE_HELD: &str = "VIRTAX_WIDE_N";
+    /// The nets of connected networks, by [`Scoped`](super::Scoped).
+    pub const SCOPED_NETS: &str = "VIRTAX_SNETS";
+    /// The taps of nets of connected networks: each one's routed network and
+    /// address. A tap is in this map or in [`TAPS`], never in both.
+    pub const SCOPED_TAPS: &str = "VIRTAX_STAPS";
+    pub const SCOPED_SEEN: &str = "VIRTAX_SSEEN";
+    pub const SCOPED_EGRESS: &str = "VIRTAX_SEGRESS";
+    /// The routed networks the cluster's networks are connected to: what
+    /// arrives from the fabric under any other number is dropped.
+    pub const SCOPES: &str = "VIRTAX_SCOPES";
+    /// The ranges of connected networks, by [`Range`](super::Range): each
+    /// one's network.
+    pub const RANGES: &str = "VIRTAX_RANGES";
+    pub const FABRIC: &str = "VIRTAX_FABRIC";
+    /// For each routed network with a net on this worker, the device its
+    /// machines' questions for names are handed to.
+    pub const NAMES_DEVICES: &str = "VIRTAX_NDEVS";
+    /// For each such device, its routed network: what an answer leaving by it
+    /// is for.
+    pub const NAMES_SCOPES: &str = "VIRTAX_NSCOPE";
     pub const FLOWS: &str = "VIRTAX_FLOWS";
     pub const PUBLIC: &str = "VIRTAX_PUBLIC";
     pub const ENTERED: &str = "VIRTAX_ENTERED";
@@ -289,6 +394,9 @@ pub mod most {
     pub const LEFT: u32 = 65_536;
     pub const BY_NODES: u32 = 1_048_576;
     pub const WIDE: u32 = 1_024;
+    pub const SCOPES: u32 = 4_096;
+    pub const RANGES: u32 = 4_096;
+    pub const NAMES_DEVICES: u32 = 4_096;
 }
 
 pub mod reason {
@@ -337,6 +445,21 @@ pub mod reason {
     pub const NO_CONFIG: u32 = 22;
     /// A packet was to be sent on to a device and the kernel refused it.
     pub const NOT_REDIRECTED: u32 = 23;
+    /// A machine of a connected network sent to an address nothing the
+    /// fabric told this host reaches, or this host has no endpoint.
+    pub const NOT_REACHED: u32 = 24;
+    /// Something arrived from the fabric under a number no connected network
+    /// of the cluster has.
+    pub const UNKNOWN_SCOPE: u32 = 25;
+    /// Something arrived wrapped the fabric's way from an address that is no
+    /// far endpoint the fabric told this host the way to.
+    pub const NOT_AN_ENDPOINT: u32 = 26;
+    /// A machine of a connected network asked for names, and its routed
+    /// network has no device for names here (yet, or one not the worker's).
+    pub const NO_NAMES: u32 = 27;
+    /// What left a device for names was no answer from the gateway to a net
+    /// of its routed network on this worker.
+    pub const NOT_AN_ANSWER: u32 = 28;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 32;
 
@@ -377,6 +500,11 @@ pub mod reason {
             EVICTED => "opened-by-a-node-evicted",
             NO_CONFIG => "no-config",
             NOT_REDIRECTED => "not-redirected",
+            NOT_REACHED => "not-reached-in-the-fabric",
+            UNKNOWN_SCOPE => "unknown-routed-network",
+            NOT_AN_ENDPOINT => "not-a-far-endpoint",
+            NO_NAMES => "no-names-for-the-routed-network",
+            NOT_AN_ANSWER => "not-an-answer-of-names",
             _ => "other",
         }
     }
@@ -397,8 +525,8 @@ pub struct Trace {
 #[cfg(feature = "user")]
 mod user {
     use super::{
-        Back, Blocks, Config, Egress, FlowKey, Host, Left, Net, PortKey, Public, Tap, Through,
-        Trace,
+        Back, Blocks, Config, Egress, Fabric, FlowKey, Host, Left, Net, PortKey, Public, Range,
+        Scoped, Tap, Through, Trace,
     };
 
     macro_rules! pod {
@@ -410,6 +538,6 @@ mod user {
 
     pod!(
         Net, Tap, Host, PortKey, FlowKey, Through, Left, Public, Back, Egress, Config, Trace,
-        Blocks
+        Blocks, Scoped, Fabric, Range
     );
 }

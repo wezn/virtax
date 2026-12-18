@@ -329,6 +329,11 @@ build_now() {
         --package virtax-console --package virtax-ingress --package virtax-cli)
     local program
     for program in "${programs[@]}"; do install -m 0755 "$target/release/$program" "$out.part/$program"; done
+    # The speaker's unit as the installer writes it (installer/node/install-node.sh's endpoint_speaker_unit), so that a
+    # worker with an endpoint runs its speaker as an installed host does; a commit from before has none.
+    if grep -q '^endpoint_speaker_unit() {' "$src/installer/node/install-node.sh" 2>/dev/null; then
+        sed -n '/^endpoint_speaker_unit() {/,/^}$/p' "$src/installer/node/install-node.sh" >"$out.part/speaker-unit.sh"
+    fi
     # The cluster build these programs apply the cluster's changes with, as
     # the cluster crate's build script gives it to the compiler.
     local cluster
@@ -592,6 +597,24 @@ manifest_value() {
     fi
 }
 
+# What a roll of SHA onto a cluster on rules AGREED means when SHA's build applies rules up to TO, newer: the
+# cluster raises itself to TO once every node runs a build that applies it, the leader's wait (raise_after in control's
+# configuration, an hour unless set) after the last of them, and from then on no node can be given a build that
+# applies only AGREED, a build of main among them. Said framed, before the roll and again after a dry run's plan, and no
+# flag leaves it out.
+rules_rise_words() {
+    local sha=$1 agreed=$2 to=$3 bar
+    bar=$(printf '!%.0s' $(seq 100))
+    printf '%s\n' "$bar" \
+        "!!! THE CLUSTER'S RULES RISE: it applies rules $agreed, and ${sha:0:12}'s build applies rules up to $to." \
+        "!!! Once every node runs a build that applies rules $to, the leader raises the cluster to rules $to by itself," \
+        "!!! its wait after the last of them (raise_after in control's configuration: an hour unless set)." \
+        "!!! From then on no node can be given a build that applies only rules $agreed, a build of main among them:" \
+        "!!! there is no going back. To stay able to, roll back before every node runs it, or within that wait;" \
+        "!!! 'vx cluster version' says when the raise is due once every node runs it." \
+        "$bar"
+}
+
 # Refuses SHA when its build cannot apply the rules the cluster agreed, as
 # `vx cluster version` says them (1 when it says none): the build applies the
 # rules its manifest's rules=FROM-TO names, and the first rules only when the
@@ -607,6 +630,9 @@ rules_check() {
     [ -n "$applies" ] || { from=1; to=1; }
     if [ "$from" -le "$agreed" ] && [ "$agreed" -le "$to" ]; then
         say "the cluster applies changes by rules $agreed; ${sha:0:12}'s build applies rules $from to $to$([ -z "$applies" ] && echo ' (its manifest names none: the first only)')"
+        rules_rise=""
+        [ "$to" -le "$agreed" ] || rules_rise=$(rules_rise_words "$sha" "$agreed" "$to")
+        [ -z "$rules_rise" ] || printf '%s\n' "$rules_rise"
         return 0
     fi
     printf 'rollout: refused: the cluster applies changes by rules %s, and %s'"'"'s build applies rules %s to %s%s: a node given it would apply nothing more (or, built before held nodes, apply on by the wrong rules)\n' \
@@ -853,6 +879,51 @@ read_its_pool() {
     local node=$1 since=$2
     [ -n "$since" ] || return 1
     ssh "$node" "sudo sed 's/\x1b\[[0-9;]*m//g' $node_dir/run/$node/worker/worker.log | awk '\$1 >= \"$since\"' | grep -a -m1 \"the cluster records this worker's pieces of the pool\" | cut -c1-27"
+}
+
+# The control nodes that do not report SHA's cluster build (as its manifest names it), each as "NAME (on BUILD)", one
+# a line, as control's vx node list has them; nothing when every one does or the manifest names none. A worker brought
+# onto a cluster build that a control node, or the leader above all, does not run yet would be withheld the rules its
+# build applies: no worker's step of a roll begins until every control node reports the build.
+controls_lagging() {
+    local sha=$1 expected
+    expected=$(manifest_value "$sha" cluster)
+    [ -n "$expected" ] || return 0
+    vx_on_control "$sha" --json node list 2>/dev/null | python3 -c '
+import json, sys
+expected = sys.argv[1]
+try:
+    nodes = json.load(sys.stdin)
+except ValueError:
+    print("control (it does not answer vx node list)")
+    sys.exit()
+controls = nodes.get("controls", [])
+if not controls:
+    print("control (vx node list names no control node)")
+for control in controls:
+    if control.get("build") != expected:
+        print("%s (on %s)" % (control.get("name"), control.get("build") or "no build it has said"))
+' "$expected"
+}
+
+# Holds a worker's step of a roll of SHA until every control node reports SHA's cluster build, for at most WAIT
+# seconds (none: asked once); fails, naming the control nodes that lag, when they do not.
+controls_on_build() {
+    local sha=$1 wait=$2 lagging="" waited=0
+    if [ -n "$dry_run" ]; then
+        printf '  until every control node reports cluster build %s (vx node list on ctl-0; %s): no worker'"'"'s step begins before\n' \
+            "$(manifest_value "$sha" cluster || echo "of the manifest")" "$([ "$wait" = 0 ] && echo 'asked once, refused otherwise' || echo "$wait s at most")"
+        return 0
+    fi
+    while :; do
+        lagging=$(controls_lagging "$sha" | paste -sd, - | sed 's/,/, /g')
+        [ -n "$lagging" ] || return 0
+        [ "$waited" -lt "$wait" ] || break
+        sleep 5
+        waited=$((waited + 5))
+    done
+    echo "a control node does not report ${sha:0:12}'s cluster build ($(manifest_value "$sha" cluster)): $lagging; no worker is brought onto it before every control node is" >&2
+    return 1
 }
 
 # Waits until control has WORKER alive on the cluster build SHA's manifest
@@ -1468,6 +1539,26 @@ verify_worker() {
         ;;
     *) echo "DIFFERS: ${sha:0:12} has no module for kernel $(uname -r) and no package of the module's source: $(module_loaded_from "$bin")" ;;
     esac
+    if speaker_wanted "$node_dir/run/$host/worker/node.toml"; then
+        pid=$(systemctl show -p MainPID --value "virtax-speaker-$host" 2>/dev/null || echo 0)
+        if [ "${pid:-0}" = 0 ]; then
+            echo "DIFFERS: $host names an endpoint, and virtax-speaker-$host does not run"
+        else
+            now=$(sha256sum "/proc/$pid/exe" | cut -d' ' -f1)
+            [ "$now" = "$want" ] && echo "ok: virtax-speaker-$host (pid $pid) runs ${sha:0:12}'s virtax-worker speaker" ||
+                echo "DIFFERS: virtax-speaker-$host (pid $pid) runs ${now:0:16}, not ${sha:0:12}'s virtax-worker"
+            local seen
+            if seen=$("$bin/virtax-worker" speaker-seen 2>&1); then
+                python3 -c '
+import json, sys
+seen = json.loads(sys.argv[1])
+links = ", ".join("%s %s" % (l["link"], "up" if l.get("up") else "down") for l in seen.get("links", [])) or "none"
+print("ok: the speaker answers seen: endpoint %s, AS %s, sessions: %s; connected networks: %d" % (seen.get("endpoint"), seen.get("as"), links, len(seen.get("connected", []))))' "$seen"
+            else
+                echo "DIFFERS: the speaker does not answer seen: ${seen:0:300}"
+            fi
+        fi
+    fi
     local library running
     library=$(sed -n 's/^library=//p' "$new/manifest")
     running=$(systemctl show -p ExecStart --value "virtax-worker-$host" | grep -o -- '--library [0-9a-f]*' | cut -d' ' -f2)
@@ -1541,7 +1632,7 @@ verify() {
     for host in "${workers[@]}"; do
         named "$host" || continue
         say "$host against ${sha:0:12}"
-        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named verify_worker node_holds module_way module_differs module_loaded_from); verify_worker $host $node_dir $sha") || shown="DIFFERS: $host could not be read"
+        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named speaker_wanted verify_worker node_holds module_way module_differs module_loaded_from); verify_worker $host $node_dir $sha") || shown="DIFFERS: $host could not be read"
         # What control places here now, through its API (its kept state lags
         # what it has agreed by up to a keep).
         listed=$(machines "$sha" 2>/dev/null) || listed="?"
@@ -1611,7 +1702,7 @@ on() {
     if [ -n "$dry_run" ]; then
         printf '  on %-9s %s\n' "$host:" "$call"
     else
-        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight marks_cleared worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
+        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight marks_cleared speaker_wanted speaker_up speaker_down worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
     fi
 }
 
@@ -1952,6 +2043,14 @@ worker_plan() {
     done
     printf '  %s: guest-bzImage %s, firmware.fd %s\n' "$host" "$(cmp -s "$new/guest-bzImage" "$bin/guest-bzImage" && echo same || echo replaced)" \
         "$(cmp -s "$new/firmware.fd" "$bin/firmware.fd" && echo same || echo replaced)"
+    if speaker_wanted "$node_dir/run/$host/worker/node.toml"; then
+        if [ -f "$new/speaker-unit.sh" ]; then
+            printf '  %s: names an endpoint: its speaker (virtax-speaker-%s, the build'"'"'s virtax-worker speaker, the unit as the build'"'"'s installer writes it, in /run/systemd/system) is stopped after the worker and started before it; the host is brought to its endpoint first (installer/try/endpoint up), virtax-endpoint.service: %s\n' \
+                "$host" "$host" "$(systemctl is-active virtax-endpoint.service 2>/dev/null || echo "not there: installer/try/endpoint up first")"
+        else
+            printf '  %s: REFUSED: names an endpoint, and the build has no speaker'"'"'s unit (from before the speaker)\n' "$host"
+        fi
+    fi
 }
 
 # The init libraries a worker's assets dir holds, one per line.
@@ -2035,6 +2134,7 @@ print(struct.unpack("<5Q", buf)[4])' 2>/dev/null || echo 0)
     fi
     systemctl stop "virtax-worker-$host"
     systemctl stop "virtax-storage-$host"
+    speaker_down "$host"
     local pid left
     for pid in $(pids_named virtax-vmm); do kill -TERM "$pid" 2>/dev/null || :; done
     for _ in $(seq 50); do
@@ -2250,6 +2350,62 @@ marks_cleared() {
     done
 }
 
+# On a worker: whether its node configuration NODE_TOML names an endpoint in a fabric ([own] evpn).
+speaker_wanted() {
+    python3 - "$1" <<'PYTHON'
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    sys.exit(0 if "evpn" in tomllib.load(f).get("own", {}) else 1)
+PYTHON
+}
+
+# On a worker that names an endpoint: its speaker started before the worker, as the build's installer writes the
+# speaker's unit (SHA's speaker-unit.sh) with this node's program, configuration and worker unit, under
+# /run/systemd/system as the other units are transient. It waits for the speaker to answer on its socket. A worker
+# that names none: nothing.
+speaker_up() {
+    local host=$1 node_dir=$2 sha=$3
+    local toml=$node_dir/run/$host/worker/node.toml unit=virtax-speaker-$host
+    speaker_wanted "$toml" || return 0
+    local function=${VIRTAX_STAGED:-/var/tmp}/virtax-$sha/speaker-unit.sh written=${VIRTAX_UNITS:-/run/systemd/system}/$unit.service
+    [ -f "$function" ] || { echo "$host names an endpoint, and ${sha:0:12}'s build has no speaker's unit (speaker-unit.sh): it is from before the speaker" >&2; return 1; }
+    # shellcheck source=/dev/null
+    . "$function"
+    endpoint_speaker_unit "$node_dir/bin/virtax-worker" "$toml" "virtax-worker-$host.service" >"$written.new"
+    if ! cmp -s "$written.new" "$written"; then
+        mv "$written.new" "$written"
+        systemctl daemon-reload
+    else
+        rm -f "$written.new"
+    fi
+    systemctl reset-failed "$unit" 2>/dev/null || :
+    systemctl restart "$unit" || {
+        echo "the speaker of $host does not start:" >&2
+        journalctl -u "$unit" -n 10 --no-pager -o cat >&2 || :
+        return 1
+    }
+    local socket=/run/virtax/speaker/speaker.sock
+    for _ in $(seq 300); do
+        ss -xln | grep -q " $socket " && break
+        [ "$(systemctl show -p ActiveState --value "$unit")" = active ] || break
+        sleep 0.1
+    done
+    ss -xln | grep -q " $socket " || {
+        echo "the speaker of $host does not answer on $socket (its begin refuses a host not brought to its endpoint: installer/try/endpoint up); what it said:" >&2
+        journalctl -u "$unit" -n 10 --no-pager -o cat >&2 || :
+        return 1
+    }
+    echo "$host's speaker runs (pid $(systemctl show -p MainPID --value "$unit")), before its worker"
+}
+
+# On a worker: its speaker stopped, once the worker is; nothing on a worker that has none.
+speaker_down() {
+    local host=$1 unit=virtax-speaker-$1
+    [ "$(systemctl show -p LoadState --value "$unit" 2>/dev/null)" = loaded ] || return 0
+    systemctl stop "$unit"
+    echo "$host's speaker is stopped, after its worker"
+}
+
 # Starts the storage server, then the worker, with the arguments of the
 # units kept by worker_down, the worker's --library turned to the build's
 # when ARGV is "new" and as they were when it is "before". The worker's unit
@@ -2280,6 +2436,7 @@ worker_up() {
     socket=$(grep -o -- '--link [^ ]*' <<<"$storage" | cut -d' ' -f2)
     for _ in $(seq 600); do ss -xln | grep -q " $socket " && break; sleep 0.1; done
     ss -xln | grep -q " $socket " || { echo "nothing listens on $socket" >&2; tail -n 20 "$run/storage.log" >&2; return 1; }
+    speaker_up "$host" "$node_dir" "$sha" || return 1
     unit_started "virtax-worker-$host" "$run/worker/worker.log" 60 "$worker" || return 1
     local pid="" listening=""
     for _ in $(seq 600); do
@@ -2366,6 +2523,7 @@ worker_restore() {
     fi
     systemctl stop "virtax-worker-$host" 2>/dev/null || :
     systemctl stop "virtax-storage-$host" 2>/dev/null || :
+    speaker_down "$host" || :
     local name pid
     if [ -z "$quiet" ]; then
         for pid in $(pids_named virtax-vmm); do kill -TERM "$pid" 2>/dev/null || :; done
@@ -2613,7 +2771,7 @@ state_lists() {
     set -uo pipefail
     # shellcheck disable=SC1090 # ctl-0's operator environment
     source ~/virtax-env >/dev/null 2>&1
-    local vx=/var/tmp/virtax-$sha/vx kind differ="" said new=0
+    local vx=/var/tmp/virtax-$sha/vx kind differ="" said new=0 moved=""
     local compare='
 import datetime, json, sys
 kind, before_file, after_file, taken = sys.argv[1:5]
@@ -2630,7 +2788,24 @@ def instant(text):
         digits = rest[:len(rest) - len(rest.lstrip("0123456789"))]
         text = whole + "." + digits[:6].ljust(6, "0") + rest[len(digits):]
     return datetime.datetime.fromisoformat(text)
+# What the hosts of the cluster have seen of a connected network and said to control is no part of its state (the
+# State of the spec says so of what the hosts learned and announced for it): the routes learned and announced, the
+# sessions up of all, and when a host last said them. They move every few seconds
+# whatever a roll does, so they are left out; everything a network is made with and keeps (its kind, VNI, targets,
+# range) is compared.
+SEEN = ("said", "routes", "sessions")
+def kept(thing):
+    connected = thing.get("extern") if isinstance(thing, dict) else None
+    if not isinstance(connected, dict):
+        return thing
+    thing = dict(thing)
+    thing["extern"] = {kind: ({key: value for key, value in seen.items() if key not in SEEN} if isinstance(seen, dict) else seen)
+                       for kind, seen in connected.items()}
+    return thing
 before, after = things(before_file), things(after_file)
+if kind == "network":
+    before = {key: kept(thing) for key, thing in before.items()}
+    after = {key: kept(thing) for key, thing in after.items()}
 since = instant(taken)
 failing = 0
 for key in sorted(set(before) - set(after)):
@@ -2658,8 +2833,9 @@ sys.exit(1 if failing else 0)
         [ -n "$against" ] || continue
         cmp -s "$against/$kind.json" "$dir/$kind.json" && continue
         if said=$(python3 -c "$compare" "$kind" "$against/$kind.json" "$dir/$kind.json" "$(cat "$against/taken" 2>/dev/null)" 2>&1); then
-            printf '%s\n' "$said" | sed 's/^/  /'
+            [ -z "$said" ] || printf '%s\n' "$said" | sed 's/^/  /'
             new=$((new + $(grep -c '^NEW' <<<"$said")))
+            [ -n "$said" ] || moved="$moved $kind"
         else
             printf '%s\n' "$said" | sed 's/^/  /' >&2
             echo "the cluster's $kind list differs after the roll: $against/$kind.json and $dir/$kind.json" >&2
@@ -2667,7 +2843,9 @@ sys.exit(1 if failing else 0)
         fi
     done
     if [ -n "$against" ] && [ -z "$differ" ]; then
-        if [ "$new" = 0 ]; then
+        if [ "$new" = 0 ] && [ -n "$moved" ]; then
+            echo "the cluster's state lists are the same after the roll but for what the hosts have seen of connected networks, which is no part of the state (left out:${moved}'s routes, sessions and when they were said; 15 kinds, in $dir)"
+        elif [ "$new" = 0 ]; then
             echo "the cluster's state lists are byte for byte the same after the roll (15 kinds, in $dir)"
         else
             echo "the cluster's state lists hold everything they held before the roll, unchanged, and $new things another caller made while control rolled (said above; 15 kinds, in $dir)"
@@ -3169,7 +3347,7 @@ roll() {
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
-            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha '$module'$(own_args)"
+            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan speaker_wanted module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha '$module'$(own_args)"
         done
         if [ -n "$cluster_order" ]; then
             ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
@@ -3181,6 +3359,7 @@ roll() {
         printf '\n----- the calls, in order -----\n'
         printf '  (a worker refuses to roll while a machine runs on it, so its stop has no move to wait for; its unit\n'
         printf '   comes up with a stop timeout of 60 s, made anew when the old one had another, the storage unit 120 s)\n'
+        [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
     fi
     # The first-checks move their machine between the workers both ways after
     # the roll: every worker must then hold every library another holds.
@@ -3247,6 +3426,7 @@ roll() {
         fi
         [ -z "$with_ingress" ] || on "$control_host" "program_up virtax-ingress $sha"
         [ -n "$dry_run" ] || { sleep 3; vx_on_control "$sha" node list | sed 's/^/  /'; }
+        controls_on_build "$sha" 120 || fail "no worker is brought up on ${sha:0:12} (above); $(held_down "$with_ingress" "${rolling[@]}")"
         # Every worker comes up, verified by its own lines, before any
         # first-check: a disk made from an image is made by a worker the
         # cluster picks, and is never made while that worker is down.
@@ -3263,8 +3443,12 @@ roll() {
             end_check "$sha" "$node" || fail "the end-check on $node failed"
         done
         before_line "$sha" "$before_sha"
+        [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
         return 0
     fi
+    # Workers alone, control not rolled: refused before any of them is changed while a control node runs another
+    # cluster build than the commit's.
+    controls_on_build "$sha" 0 || fail "refused: roll control onto ${sha:0:12} first; nothing is changed"
     local figures_before
     for node in "${rolling[@]}"; do
         figures_before=""
@@ -3276,6 +3460,7 @@ roll() {
         end_check "$sha" "$node" || fail "the end-check on $node failed: nothing more is rolled"
     done
     before_line "$sha" "$before_sha"
+    [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
 }
 
 # --- one by one ------------------------------------------------------------------
@@ -3599,13 +3784,15 @@ roll_one_by_one() {
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
-            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha module$(own_args)"
+            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan speaker_wanted module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha module$(own_args)"
         done
+        [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
         printf '\n----- the calls, in order -----\n'
     fi
     local done_workers=() worker target missing figures_before
     for worker in "${rolling[@]}"; do
         say "--- $worker"
+        controls_on_build "$sha" 0 || fail "$worker is not rolled: roll control onto ${sha:0:12} first; it is not drained, and nothing of it is changed"
         read_libraries "$sha" "${done_workers[@]}"
         for target in "${workers[@]}"; do
             [ "$target" != "$worker" ] || continue
@@ -3766,6 +3953,7 @@ roll_one_by_one() {
     [ -n "$dry_run" ] && return 0
     verify "$sha" "${nodes[@]}" || fail "a roll one by one onto ${sha:0:12} ended, and not every node it rolled runs it (above)"
     before_line "$sha" "$before_sha"
+    [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
 }
 
 # The cross-build gate's checkout: SHA's worker/try and release/ in a new

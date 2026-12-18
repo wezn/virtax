@@ -106,6 +106,11 @@ struct Ready {
     last: Duration,
     released_at: Duration,
     handed: Duration,
+    /// From the rounds' end to the pause, when the rounds said when they
+    /// ended.
+    end_to_pause: Option<Duration>,
+    /// What read the last, let go of once the hold is over.
+    reader: module_calls::Reader,
 }
 
 impl<C: Cluster, P: Processes> Hand<C, P> {
@@ -152,17 +157,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
         to: &NodeName,
-        left: Vec<straight::Run>,
+        rounds: super::Rounds,
         built: Option<vmm::AsBuilt>,
-        disks: Option<disks::DisksTold>,
     ) -> anyhow::Result<()> {
-        let carrying = match self.shared.carry_ahead(id, wanted, to).await {
-            Ok(Some(_)) => redirect::Carrying::Ahead,
-            Ok(None) => redirect::Carrying::AtTheHold,
-            Err(error) => {
-                tracing::warn!(%id, %to, "the machine's connections are not carried ahead; they go at its hold: {error:#}");
-                redirect::Carrying::AtTheHold
-            }
+        let super::Rounds {
+            left,
+            disks,
+            reader,
+            carrying,
+            ended,
+            ..
+        } = rounds;
+        let carrying = match carrying {
+            Some(carrying) => carrying,
+            None => self.carrying_ahead(id, wanted, to).await,
         };
         let still = Instant::now();
         let mut window = Some(self.window_opens());
@@ -178,6 +186,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 built,
                 disks,
                 carrying,
+                reader,
+                ended,
                 &mut window,
             )
             .await
@@ -236,11 +246,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         built: Option<vmm::AsBuilt>,
         disks: Option<disks::DisksTold>,
         carrying: redirect::Carrying,
+        reader: Option<super::KeptReader>,
+        ended: Option<Instant>,
         window: &mut Option<durable::Window>,
     ) -> Switched {
         let at_most = wanted.held_still_at_most.unwrap_or(self.still_at_most);
         let ready = match self
-            .ready_to_switch(id, wanted, to, still, at_most, left, built, disks, carrying)
+            .ready_to_switch(
+                id, wanted, to, still, at_most, left, built, disks, carrying, reader, ended,
+            )
             .await
         {
             Ok(ready) => ready,
@@ -324,8 +338,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             ran_us = ?ran.map(|ran| ran.ran_us),
             held_us = held.as_micros(),
             still_us,
+            end_to_pause_us = ?ready.end_to_pause.map(|took| took.as_micros()),
             "the move's switch, step by step"
         );
+        // What read the last is let go of only now, the hold over and the
+        // machine run there: undoing a mapping of a large machine takes
+        // long, and delays only what this worker gives up of it below.
+        let let_go = Instant::now();
+        module_calls::let_go(ready.reader).await;
+        tracing::info!(%id, %to, took_us = let_go.elapsed().as_micros(), "what read the moved machine's memory is let go of, after its hold");
         if ran.is_some() {
             self.shared
                 .switched(held.saturating_sub(ready.last.saturating_sub(ready.saved)));
@@ -391,6 +412,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         })
     }
 
+    /// Carries `id`'s connections to `to` ahead of its hold, and says how
+    /// they go: ahead, or at its hold when they cannot be carried now.
+    pub(super) async fn carrying_ahead(
+        &self,
+        id: &MachineId,
+        wanted: &Machine,
+        to: &NodeName,
+    ) -> redirect::Carrying {
+        match self.shared.carry_ahead(id, wanted, to).await {
+            Ok(Some(_)) => redirect::Carrying::Ahead,
+            Ok(None) => redirect::Carrying::AtTheHold,
+            Err(error) => {
+                tracing::warn!(%id, %to, "the machine's connections are not carried ahead; they go at its hold: {error:#}");
+                redirect::Carrying::AtTheHold
+            }
+        }
+    }
+
     /// Everything of the switch up to the change: the machine held still,
     /// its state taken and sent with the last of its memory, its disks let
     /// go as they are, its connections and packets handed to `to`.
@@ -406,6 +445,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         built: Option<vmm::AsBuilt>,
         disks: Option<disks::DisksTold>,
         carrying: redirect::Carrying,
+        reader: Option<super::KeptReader>,
+        ended: Option<Instant>,
     ) -> anyhow::Result<Ready> {
         let remaining = || at_most.saturating_sub(still.elapsed());
         let peers = self.move_clients_of(id, to);
@@ -429,6 +470,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .running
             .as_mut()
             .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
+        let end_to_pause = ended.map(|ended| ended.elapsed());
         if running.phase == Phase::Running {
             running
                 .orders
@@ -480,17 +522,34 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let written: u64 = fresh.iter().map(|run| run.len).sum();
         let mut runs = left;
         runs.extend(fresh);
-        let reader =
-            module_calls::reading(&memory, memory_name(id), regions, module_calls::For::Last)
-                .await
-                .context("the machine's memory cannot be read to be sent")?;
+        // The rounds' reader reads the last only while the machine's regions
+        // are those it was made for; otherwise it is let go of and the last
+        // gets a reader of its own, as before the rounds kept theirs.
+        let kept = match reader {
+            Some(kept) if kept.regions == regions => Some(kept.reader),
+            Some(kept) => {
+                tracing::info!(%id, %to, made_for = kept.regions.len(), now = regions.len(), "the machine's regions are not those its rounds' reader was made for: the last is read through a reader of its own");
+                module_calls::let_go(kept.reader).await;
+                None
+            }
+            None => None,
+        };
+        let reader = match kept {
+            Some(reader) => reader,
+            None => {
+                module_calls::reading(&memory, memory_name(id), regions, module_calls::For::Last)
+                    .await
+                    .context("the machine's memory cannot be read to be sent")?
+            }
+        };
         tracing::info!(%id, %to, carried_bytes = carried, written_bytes = written, "the last carries what the rounds left and what was written since");
+        let pages = reader.share();
         let sending = async {
             let sent = tokio::time::timeout(
                 remaining(),
                 straight::send_last(
                     &peers,
-                    reader.share(),
+                    pages,
                     straight::units(&runs),
                     &id.0,
                     state.bytes,
@@ -500,7 +559,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 ),
             )
             .await;
-            module_calls::let_go(reader).await;
             (sent, still.elapsed())
         };
         let releasing = async {
@@ -597,6 +655,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             last,
             released_at,
             handed,
+            end_to_pause,
+            reader,
         })
     }
 

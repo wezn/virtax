@@ -1,0 +1,97 @@
+#!/bin/bash
+# rollout's speaker of a worker that names an endpoint, taken out of rollout and run with stand-ins for systemctl,
+# ss and journalctl, so that nothing here reaches a host: the unit is the one the installer writes
+# (installer/node/install-node.sh's endpoint_speaker_unit, copied into a build as rollout build copies it) with the
+# node's program, configuration and worker unit; it starts before the worker and stops after it; a worker that names
+# no endpoint gets nothing of the speaker; a build from before the speaker is refused for one that names one.
+#
+# usage: rollout-speaker-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016,SC2034,SC2317 # the functions taken from rollout read these names and call these stand-ins
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+repository=$(cd "$(dirname "$tool")/../.." && pwd)
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+eval "$(sed -n '/^speaker_wanted() {/,/^}$/p;/^speaker_up() {/,/^}$/p;/^speaker_down() {/,/^}$/p' "$tool")"
+for function in speaker_wanted speaker_up speaker_down; do
+    declare -f "$function" >/dev/null || { echo "FAIL: no $function in $tool"; exit 1; }
+done
+sha=0123456789abcdef0123456789abcdef01234567
+export VIRTAX_STAGED=$here/staged VIRTAX_UNITS=$here/units
+mkdir -p "$VIRTAX_STAGED/virtax-$sha" "$VIRTAX_UNITS" "$here/node/run/worker-0/worker" "$here/node/run/worker-1/worker"
+# The copy rollout build makes of the installer's function, made the same way.
+sed -n "$(grep -o "sed -n '/^endpoint_speaker_unit() {/,/^}\$/p'" "$tool" | head -n 1 | sed "s/^sed -n '//; s/'\$//")" \
+    "$repository/installer/node/install-node.sh" >"$VIRTAX_STAGED/virtax-$sha/speaker-unit.sh"
+printf '[common]\naddresses = "10.64.0.0/10"\n\n[own]\nname = "worker-0"\nat = "10.0.0.20"\nevpn = { as = 4200001021, endpoint = "10.255.0.20", links = ["ens6f0np0", "ens6f1np1"] }\n' \
+    >"$here/node/run/worker-0/worker/node.toml"
+printf '[common]\naddresses = "10.64.0.0/10"\n\n[own]\nname = "worker-1"\nat = "10.0.0.21"\n' >"$here/node/run/worker-1/worker/node.toml"
+systemctl() {
+    echo "systemctl $*" >>"$here/calls"
+    case "$1" in
+    show) [ -e "$here/loaded" ] && echo loaded || echo active ;;
+    esac
+    return 0
+}
+ss() { echo "u_str LISTEN 0 0 /run/virtax/speaker/speaker.sock 1 * 0"; }
+journalctl() { echo "journal of $*"; }
+failed=0
+result() {
+    if eval "$2"; then echo "ok: $1"; else
+        echo "FAILED: $1"
+        printf '%s\n' "$out" | sed 's/^/    /'
+        failed=1
+    fi
+}
+
+speaker_wanted "$here/node/run/worker-0/worker/node.toml"
+result "a node configuration with [own] evpn names an endpoint" '[ $? = 0 ]'
+speaker_wanted "$here/node/run/worker-1/worker/node.toml"
+result "one without names none" '[ $? = 1 ]'
+
+rm -f "$here/calls"
+out=$(speaker_up worker-0 "$here/node" "$sha" 2>&1)
+code=$?
+want=$(bash -c ". <(sed -n '/^endpoint_speaker_unit() {/,/^}\$/p' '$repository/installer/node/install-node.sh'); endpoint_speaker_unit '$here/node/bin/virtax-worker' '$here/node/run/worker-0/worker/node.toml' virtax-worker-worker-0.service")
+result "the speaker's unit is the installer's, with the node's program, configuration and worker unit" \
+    '[ "$code" = 0 ] && [ "$(cat "$VIRTAX_UNITS/virtax-speaker-worker-0.service")" = "$want" ]'
+result "it runs the worker's own program as the speaker, with the installer's environment, before the worker and with it" \
+    'grep -qx "ExecStart=$here/node/bin/virtax-worker speaker --config $here/node/run/worker-0/worker/node.toml" "$VIRTAX_UNITS/virtax-speaker-worker-0.service" &&
+     grep -qx "Environment=VIRTAX_LOG=info" "$VIRTAX_UNITS/virtax-speaker-worker-0.service" &&
+     grep -qx "Before=virtax-worker-worker-0.service" "$VIRTAX_UNITS/virtax-speaker-worker-0.service" &&
+     grep -qx "PartOf=virtax-worker-worker-0.service" "$VIRTAX_UNITS/virtax-speaker-worker-0.service" &&
+     grep -qx "Wants=virtax-endpoint.service" "$VIRTAX_UNITS/virtax-speaker-worker-0.service" && ! grep -q "^Requires=" "$VIRTAX_UNITS/virtax-speaker-worker-0.service"'
+result "the unit is loaded and the speaker started, and it answers" \
+    'grep -qx "systemctl daemon-reload" "$here/calls" && grep -qx "systemctl restart virtax-speaker-worker-0" "$here/calls" && grep -q "speaker runs" <<<"$out"'
+rm -f "$here/calls"
+out=$(speaker_up worker-0 "$here/node" "$sha" 2>&1)
+result "a unit that is already so is not loaded again" '! grep -q "daemon-reload" "$here/calls" && grep -qx "systemctl restart virtax-speaker-worker-0" "$here/calls"'
+
+rm -f "$here/calls"
+out=$(speaker_up worker-1 "$here/node" "$sha" 2>&1)
+code=$?
+result "a worker that names no endpoint gets nothing of the speaker" '[ "$code" = 0 ] && [ -z "$out" ] && [ ! -e "$here/calls" ] && [ ! -e "$VIRTAX_UNITS/virtax-speaker-worker-1.service" ]'
+
+rm -f "$VIRTAX_STAGED/virtax-$sha/speaker-unit.sh"
+out=$(speaker_up worker-0 "$here/node" "$sha" 2>&1)
+code=$?
+result "a build from before the speaker is refused for a worker that names an endpoint" '[ "$code" = 1 ] && grep -q "has no speaker.s unit" <<<"$out"'
+
+rm -f "$here/calls"
+out=$(speaker_down worker-1 2>&1)
+result "a worker whose speaker is not loaded: nothing is stopped" '[ -z "$out" ] && ! grep -q "systemctl stop" "$here/calls" 2>/dev/null'
+touch "$here/loaded"
+out=$(speaker_down worker-0 2>&1)
+result "a loaded speaker is stopped" 'grep -qx "systemctl stop virtax-speaker-worker-0" "$here/calls" && grep -q "after its worker" <<<"$out"'
+
+up=$(sed -n '/^worker_up() {/,/^}$/p' "$tool")
+down=$(sed -n '/^worker_down() {/,/^}$/p' "$tool")
+result "a roll starts the speaker before the worker" \
+    '[ "$(grep -n "speaker_up " <<<"$up" | cut -d: -f1)" -lt "$(grep -n "unit_started \"virtax-worker-" <<<"$up" | cut -d: -f1)" ]'
+result "and stops it after the worker and the storage server" \
+    '[ "$(grep -n "speaker_down " <<<"$down" | cut -d: -f1)" -gt "$(grep -n "systemctl stop \"virtax-storage-" <<<"$down" | cut -d: -f1)" ]'
+
+if [ "$failed" = 0 ]; then echo PASS; else
+    echo FAIL
+    exit 1
+fi

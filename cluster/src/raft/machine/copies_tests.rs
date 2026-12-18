@@ -54,12 +54,15 @@ fn change(index: u64, dice: &mut Dice) -> Kind {
             node: format!("w{}", earlier(dice)),
         }),
         2 => Kind::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: format!("n{index}"),
             made: None,
             described: None,
             range: None,
         }),
         3 => Kind::UpdateNetwork(proto::UpdateNetwork {
+            extern_: None,
             network: format!("n{}", earlier(dice)),
             described: Some(virtax_machine::proto::Described {
                 name: Some(format!("named at {index}")),
@@ -199,6 +202,8 @@ impl Story {
                 ..Default::default()
             }),
             Kind::CreateNetwork(proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: String::from("n1"),
                 made: None,
                 described: None,
@@ -577,6 +582,8 @@ async fn a_raise_of_the_rules_is_in_both_copies() {
     let after = vec![entry(
         4,
         Kind::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: String::from("n4"),
             made: None,
             described: None,
@@ -681,6 +688,8 @@ async fn a_change_applied_before_an_error_is_in_what_readers_get_after_the_next_
         entry(
             4,
             Kind::CreateNetwork(proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: String::from("n-four"),
                 made: None,
                 described: None,
@@ -690,6 +699,8 @@ async fn a_change_applied_before_an_error_is_in_what_readers_get_after_the_next_
         entry(
             5,
             Kind::CreateNetwork(proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: String::from("n-five"),
                 made: None,
                 described: None,
@@ -931,6 +942,8 @@ fn regions(layer: &str) -> Kind {
 
 fn network(id: &str) -> Kind {
     Kind::CreateNetwork(proto::CreateNetwork {
+        extern_: None,
+        own: None,
         id: String::from(id),
         made: None,
         described: None,

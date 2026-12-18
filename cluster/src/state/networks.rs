@@ -16,14 +16,42 @@ pub struct Networks;
 impl Field for Networks {
     const FIELD: &'static str = "networks";
     type Key = String;
-    type Row = model::Network;
+    type Row = proto::KeptNetwork;
 }
 
 impl Kind for Networks {
     type Indexes = NoIndexes;
 
-    fn key(row: &model::Network) -> String {
+    fn key(row: &proto::KeptNetwork) -> String {
         row.id.clone()
+    }
+}
+
+/// A network as it is answered, from the network the state keeps: a
+/// connected one with no route and no session counted yet, and no time it
+/// was said, which only a control node's answer fills. The two messages hold the same fields under the same numbers.
+pub fn answered(kept: &proto::KeptNetwork) -> model::Network {
+    model::Network {
+        id: kept.id.clone(),
+        name: kept.name.clone(),
+        labels: kept.labels.clone(),
+        tags: kept.tags.clone(),
+        made: kept.made,
+        range: kept.range.clone(),
+        extern_: kept.extern_.as_ref().map(|extern_| model::ExternSeen {
+            kind: extern_.kind.as_ref().map(|kind| match kind {
+                model::extern_::Kind::Evpn(evpn) => {
+                    model::extern_seen::Kind::Evpn(model::EvpnSeen {
+                        vni: evpn.vni,
+                        import: evpn.import.clone(),
+                        export: evpn.export.clone(),
+                        routes: Some(model::Routes::default()),
+                        sessions: Some(model::Sessions::default()),
+                        said: None,
+                    })
+                }
+            }),
+        }),
     }
 }
 

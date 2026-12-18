@@ -109,6 +109,7 @@ async fn a_vmm_that_attaches_again_after_a_drop_that_was_called_off_is_served_at
 
     worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
         volume: "disk-back".to_owned(),
+        removed: false,
     }));
     assert!(matches!(worker.told().await, told::Told::Dropped(_)));
     assert!(!socket.exists(), "a drop ends what was served");
@@ -301,9 +302,186 @@ async fn a_storage_server_says_what_it_serves_and_follows_now() {
         .expect("let go");
     worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
         volume: "disk-served".to_owned(),
+        removed: false,
     }));
     assert!(matches!(worker.told().await, told::Told::Dropped(_)));
     assert_eq!(serving(&mut storage).await, none);
+    drop(worker);
+    server.stop().await;
+}
+
+/// The next tell of `volume` warm `worker` hears, past any other tell.
+async fn told_warm(worker: &mut FakeWorker, volume: &str) -> virtax_storage::TellWarm {
+    loop {
+        if let told::Told::Warm(warm) = worker.told().await
+            && warm.volume == volume
+        {
+            return warm;
+        }
+    }
+}
+
+/// A storage server started again under a running machine: its vmm attaches
+/// the volume again before any worker orders it warm, as nothing here said it
+/// was. The worker is told it is warm, with the layer its writes go to, on
+/// this link and on the next (a worker started again too): a point or a
+/// hibernation of the machine waits for that word.
+#[tokio::test]
+async fn a_volume_a_vmm_attaches_to_a_storage_server_started_again_is_told_warm_on_every_link() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    let attaching = tokio::spawn({
+        let mut storage = server.storage();
+        async move {
+            storage
+                .attach(AttachRequest {
+                    volume: "disk-reattached".to_owned(),
+                    r#as: "data".to_owned(),
+                })
+                .await
+        }
+    });
+    worker.answer_volume("disk-reattached", 1 << 20).await;
+    attaching.await.unwrap().expect("served");
+    let warm = tokio::time::timeout(PATIENCE, told_warm(&mut worker, "disk-reattached"))
+        .await
+        .expect("the worker is told the volume attached again is warm");
+    assert!(!warm.live.is_empty(), "it names the layer its writes go to");
+    drop(worker);
+    let mut again = server.talk().await;
+    tokio::time::timeout(PATIENCE, told_warm(&mut again, "disk-reattached"))
+        .await
+        .expect("a worker started again is told it too");
+    drop(again);
+    server.stop().await;
+}
+
+/// A storage server stopped after this worker froze a volume's live layer
+/// and before the cluster heard of it, as a point cut by a restart leaves
+/// it, and started again over the same pool: the vmm attaches the volume
+/// again, its opening tells the freeze again, and the worker is still told
+/// the volume is warm, with the layer its writes now go to.
+#[tokio::test]
+async fn a_volume_frozen_here_and_unheard_and_attached_again_is_told_warm() {
+    let first = Server::start().await;
+    let mut worker = first.talk().await;
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-unheard".to_owned(),
+        ..Default::default()
+    }));
+    worker.answer_volume("disk-unheard", 1 << 20).await;
+    told_warm(&mut worker, "disk-unheard").await;
+    worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
+        volume: "disk-unheard".to_owned(),
+        live: "disk-unheard-live-2".to_owned(),
+    }));
+    let whole = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let told::Told::Whole(whole) = worker.told().await
+                && whole.layer
+                    == Some(AnyLayer {
+                        kind: Some(any_layer::Kind::Disk("disk-unheard-live".to_owned())),
+                    })
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    whole.expect("the frozen layer is whole in the pool");
+    let cluster = worker.cluster.clone();
+    drop(worker);
+    let pool = first.directory.path().join("pool");
+    first.stop.cancel();
+    first
+        .served
+        .await
+        .expect("the fixture works")
+        .expect("the fixture works");
+
+    let fake = FakeModule::default();
+    let second = Server::start_with(
+        fake.clone(),
+        Arc::new(fake),
+        Some(format!(
+            "[pools.scratch]\nfile = \"{}\"\nsize = {POOL}\n",
+            pool.display()
+        )),
+    )
+    .await;
+    let mut again = second.talk().await;
+    again.cluster = cluster;
+    let attaching = tokio::spawn({
+        let mut storage = second.storage();
+        async move {
+            storage
+                .attach(AttachRequest {
+                    volume: "disk-unheard".to_owned(),
+                    r#as: "data".to_owned(),
+                })
+                .await
+        }
+    });
+    again.answer_volume("disk-unheard", 1 << 20).await;
+    attaching.await.unwrap().expect("served");
+    let warm = tokio::time::timeout(PATIENCE, told_warm(&mut again, "disk-unheard"))
+        .await
+        .expect("the worker is told the volume frozen here and unheard is warm");
+    assert_ne!(
+        warm.live, "disk-unheard-live",
+        "it names the layer after the freeze"
+    );
+    drop(again);
+    second.stop().await;
+    drop(first.directory);
+}
+
+/// A storage server started again is ordered a volume warm and held, for a
+/// machine arriving, and a vmm attaches the volume before the order is
+/// carried out (its question is answered after the attach's): the worker
+/// hears the volume warm only as the order says, held, never as the attach
+/// opened it.
+#[tokio::test]
+async fn a_volume_ordered_warm_and_held_and_attached_meanwhile_is_told_only_as_ordered() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-held".to_owned(),
+        until_resumed: true,
+    }));
+    let asked = worker.asked().await;
+    let attaching = tokio::spawn({
+        let mut storage = server.storage();
+        async move {
+            storage
+                .attach(AttachRequest {
+                    volume: "disk-held".to_owned(),
+                    r#as: "data".to_owned(),
+                })
+                .await
+        }
+    });
+    let attach_asked = tokio::time::timeout(Duration::from_secs(2), worker.asked())
+        .await
+        .expect("the attach asks for the volume too");
+    let to = worker.cluster.volume("disk-held", 1 << 20);
+    worker.answer(attach_asked.question, to);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let to = worker.cluster.volume("disk-held", 1 << 20);
+    worker.answer(asked.question, to);
+    let mut warm = Vec::new();
+    while let Ok(told) = tokio::time::timeout(Duration::from_millis(500), worker.told()).await {
+        if let told::Told::Warm(said) = told
+            && said.volume == "disk-held"
+        {
+            warm.push(said.held);
+        }
+    }
+    let _ = attaching.await;
+    assert!(
+        !warm.is_empty() && warm.iter().all(|held| *held),
+        "told warm: {warm:?}"
+    );
     drop(worker);
     server.stop().await;
 }

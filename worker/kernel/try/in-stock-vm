@@ -1,0 +1,199 @@
+#!/bin/bash
+# Runs a test program as root in a virtual machine of its own (KVM) that boots a stock Ubuntu kernel with its own
+# modules, over this machine's files (read-only, through virtme-ng, with /tmp and /run of the machine's own, and a bpf
+# file system at /sys/fs/bpf as a host has one). What this machine's kernel lacks or does otherwise is tried there:
+# bonds, VLANs, VRFs and dummy cards for the installer's root tests, another verifier for the packet programs. The
+# kernels are Ubuntu 24.04's: 6.8, the oldest virtax supports, and the hardware-enablement kernels 6.17 and 7.0
+# that hosts in the field run. Like in-vm beside it, it fetches what it boots once into the cache, from Launchpad,
+# verified by its sha256, and asks nothing of the host it runs on.
+#
+# usage:
+#   in-stock-vm [--kernel 6.8|6.17|7.0] installer        the installer's root tests, as ./check runs them
+#   in-stock-vm [--kernel 6.8|6.17|7.0] network          the packet programs' tests (virtax-network)
+#   in-stock-vm [--kernel 6.8|6.17|7.0] PROGRAM ARGS...  any program, as root in the machine, from /tmp
+#   in-stock-vm programs     loads every program of the worker and of the ingress on 6.8, 6.17 and 7.0 in turn
+#
+# The kernel is 6.8 unless given. The lines the tests print are passed on as they are; it exits as the program in the
+# machine exits (programs: fails when any kernel refuses any program). The installer's root tests take about two and
+# a half minutes on 4 processors, the boot a few seconds. ./setup installs virtme-ng and qemu. VIRTAX_TRY_CPUS and
+# VIRTAX_TRY_MEMORY (MiB) size the machine; 4 and 4096 unless given.
+set -euo pipefail
+# ./setup installs virtme-ng in a venv of its own and links only vng into ~/.local/bin; vng starts virtme-run and its
+# sister programs by name, which are in the venv's bin alone. That bin comes first, so that setup's pinned virtme-ng
+# is the one run whatever else is installed.
+virtme_venv=$HOME/.local/share/virtax-virtme
+export PATH="$virtme_venv/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin"
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+kernels="6.8 6.17 7.0"
+arch=$(uname -m)
+# The pinned virtme-ng wheel ships an x86-64 init binary even on ARM64.
+# Its shell init works with the native tools in the shared root.
+init=()
+case "$arch" in
+    x86_64) ;;
+    aarch64) init=(--no-virtme-ng-init) ;;
+    *) echo "in-stock-vm: unsupported host architecture $arch" >&2; exit 1 ;;
+esac
+
+usage() {
+    sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2
+    exit 2
+}
+
+# The packages of a kernel series, as Launchpad names them, each with its sha256; sets version and packages.
+choose() {
+    case "$arch:$1" in
+    x86_64:6.8)
+        version=6.8.0-155
+        packages="linux-image-$version-generic_$version.155_amd64.deb:eab1d540837a2c00ef51d32292eeaebff4513356c8de77de90889c989b1723fd
+linux-modules-$version-generic_$version.155_amd64.deb:724188657b98fa17f6d7119d19bacdc51128865e01434a7578255f8a92d0fee8
+linux-modules-extra-$version-generic_$version.155_amd64.deb:e16dad6c29516913092289d544d9a396ee1b2ff3e869d9e09c89dd17624c73a4"
+        ;;
+    x86_64:6.17)
+        version=6.17.0-42
+        packages="linux-image-unsigned-$version-generic_$version.42_amd64.deb:45b7e98dbad83c111a46129512071edb2793ced0f06db10f8fa3f318b57ea18a
+linux-modules-$version-generic_$version.42_amd64.deb:7a04e0295f578c191f6559ef2e36b47470e5127190abdad2164f84cbca5e677d
+linux-modules-extra-$version-generic_$version.42_amd64.deb:00af4cb0f0240518c401f84dbee6f0a3135c19f56ebf7aad5833a1e5a5e3a031"
+        ;;
+    x86_64:7.0)
+        version=7.0.0-44
+        packages="linux-image-unsigned-$version-generic_$version.44~24.04.1_amd64.deb:28f2944a2c66e472e65d3160113f3055ae467fb4a600008e4180cb01bcd4d10e
+linux-modules-$version-generic_$version.44~24.04.1_amd64.deb:17c1f3a8d3f8e8b0a7fac53939fb90066e2f7a8cd576413e6264d99fa1152683"
+        ;;
+    aarch64:6.8)
+        version=6.8.0-155
+        packages="linux-image-$version-generic_$version.155_arm64.deb:0f9404069dc2cf485093e1a976b1efe627a67569f6dafaed72cc81dad6d6c8ee
+linux-modules-$version-generic_$version.155_arm64.deb:55ef059894d12e08c128676ec099011913e1dc15a68cf70e7a06bb0c242e51cd
+linux-modules-extra-$version-generic_$version.155_arm64.deb:802e3ed980abb2f8148235c4ebff36c338f6d6549d86b2bfcb3a3ce128253ae2"
+        ;;
+    aarch64:6.17)
+        version=6.17.0-42
+        packages="linux-image-unsigned-$version-generic_$version.42_arm64.deb:d8115066234d9582175118b1f04f84d0513fdd9d655d1d724ddf5e2acd97ac49
+linux-modules-$version-generic_$version.42_arm64.deb:35b21b29d3d3d67eaaae9af398eff4e1b0d2eac8691b74ac7bd164da0602b744
+linux-modules-extra-$version-generic_$version.42_arm64.deb:9adf64142e645f39d0bc5776a03148dfadb30a7f80a3f8b6f834af79c71d2305"
+        ;;
+    aarch64:7.0)
+        version=7.0.0-44
+        packages="linux-image-unsigned-$version-generic_$version.44~24.04.1_arm64.deb:fa46ed1dc9e13d1c15772122e2cf18622e8cf0aa27b280f6fcb1ccfa196d9048
+linux-modules-$version-generic_$version.44~24.04.1_arm64.deb:27cdb8fd11379b622264b224b1f59ae7ecf2b27f387b6a2d0e4a383eae9c3688"
+        ;;
+    *) usage ;;
+    esac
+}
+
+# The kernel and its modules, unpacked once beside each other as vng takes them: boot/vmlinuz-* and lib/modules/*.
+fetch() {
+    kernel=$cache/stock-$arch-$version
+    [ -f "$kernel/ready" ] && return
+    rm -rf "$kernel" "$kernel.part"
+    mkdir -p "$kernel.part" "$cache"
+    while IFS=: read -r package sha256; do
+        if ! echo "$sha256  $cache/$package" | sha256sum --check --status 2>/dev/null; then
+            curl -fsSL --retry 3 -o "$cache/$package" "https://launchpad.net/ubuntu/+archive/primary/+files/$package"
+            echo "$sha256  $cache/$package" | sha256sum --check --quiet
+        fi
+        dpkg-deb -x "$cache/$package" "$kernel.part"
+    done <<<"$packages"
+    chmod 644 "$kernel.part/boot/vmlinuz-$version-generic"
+    depmod -b "$kernel.part" "$version-generic"
+    touch "$kernel.part/ready"
+    mv "$kernel.part" "$kernel"
+}
+
+# Runs the program in the machine and exits as it exits; 125 when the machine never ran it (it did not boot, or vng
+# did not start), which is said, so that it is not taken for the program's own failure.
+run() {
+    local inside said status
+    said=$(mktemp)
+    inside="modprobe bonding; modprobe 8021q; modprobe vrf; modprobe dummy; mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf; cd /tmp && echo \"in-stock-vm: running \$(uname -r)\" && $(printf '%q ' "$@")"
+    # The status is vng's, whatever the filter says of lines it drops (none left is no failure): taken with errexit
+    # off, which a caller that runs this unguarded has on.
+    local errexit=${-//[^e]/}
+    set +e
+    vng "${init[@]}" --run "$kernel/boot/vmlinuz-$version-generic" --user root --cpus "${VIRTAX_TRY_CPUS:-4}" \
+        --memory "${VIRTAX_TRY_MEMORY:-4096}M" -- "$inside" 2>&1 </dev/null |
+        grep -v -e '^WARNING: stdin/stdout/stderr not accessible' -e '^If full redirection is needed' \
+            -e "^script -q -c 'vng" -e '^(or use tmux/screen)' | tee "$said"
+    status=${PIPESTATUS[0]}
+    [ -z "$errexit" ] || set -e
+    if ! grep -q '^in-stock-vm: running ' "$said"; then
+        rm -f "$said"
+        echo "in-stock-vm: the machine with $version did not run the program (vng failed or the kernel did not boot: see above)" >&2
+        return 125
+    fi
+    rm -f "$said"
+    return "$status"
+}
+
+built() {
+    sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'
+}
+
+series=6.8
+if [ "${1:-}" = --kernel ]; then
+    series=${2:-}
+    shift 2 || usage
+fi
+[ $# -ge 1 ] || usage
+for program in vng virtme-run; do
+    command -v "$program" >/dev/null || {
+        echo "in-stock-vm: virtme-ng's $program is not found (looked in $virtme_venv/bin and the PATH): ./setup installs virtme-ng there" >&2
+        exit 1
+    }
+done
+[ -e /dev/kvm ] || { echo "in-stock-vm: this machine has no /dev/kvm" >&2; exit 1; }
+
+cd "$repository"
+case "$1" in
+installer)
+    choose "$series" && fetch
+    worker=$(cargo build --package virtax-worker --bin virtax-worker --message-format=json | built)
+    tests=$(cargo test --package virtax-install --bin virtax-install --no-run --message-format=json | built)
+    if [ -z "$worker" ] || [ -z "$tests" ]; then
+        echo "in-stock-vm: the worker or the installer's tests did not build" >&2
+        exit 1
+    fi
+    run env VIRTAX_WORKER="$worker" "$tests" --ignored as_root
+    ;;
+network)
+    choose "$series" && fetch
+    failed=0
+    for tests in $(cargo test --package virtax-network --no-run --message-format=json | built); do
+        run "$tests" --ignored || failed=1
+    done
+    exit "$failed"
+    ;;
+programs)
+    tests=$(cargo test --package virtax-network --test loads --no-run --message-format=json | built)
+    [ -n "$tests" ] || { echo "in-stock-vm: the programs' load test did not build" >&2; exit 1; }
+    refused=""
+    unrun=""
+    for series in $kernels; do
+        choose "$series" && fetch
+        status=0
+        run "$tests" --ignored --nocapture || status=$?
+        case "$status" in
+        0) ;;
+        125) unrun="$unrun $series" ;;
+        *) refused="$refused $series" ;;
+        esac
+    done
+    if [ -n "$unrun" ]; then
+        echo "in-stock-vm: the machine did not run the load test on:$unrun (see the lines above)" >&2
+    fi
+    if [ -n "$refused" ]; then
+        echo "in-stock-vm: a program is refused on:$refused" >&2
+    fi
+    if [ -n "$unrun$refused" ]; then
+        exit 1
+    fi
+    echo "in-stock-vm: every program loads on $kernels"
+    ;;
+*)
+    choose "$series" && fetch
+    run "$@"
+    ;;
+esac

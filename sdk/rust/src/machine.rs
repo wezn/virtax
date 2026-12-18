@@ -578,6 +578,7 @@ impl Device {
                     address: net.address,
                     egress: Some(net.egress.wire()),
                     names: net.names,
+                    scope: None,
                 }),
             }),
         }

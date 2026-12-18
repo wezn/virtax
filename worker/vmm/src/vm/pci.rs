@@ -43,6 +43,8 @@ pub trait Function: Send {
     fn lost(&self) -> bool {
         false
     }
+    /// What serves the function is lost until it can be had back.
+    fn lose(&mut self) {}
     /// What the function is, by its kind and name, when the machine left it
     /// needing a reset: it cannot run until the machine resets it.
     fn reset(&self) -> Option<String> {
@@ -160,10 +162,23 @@ impl Config {
     }
 }
 
+/// The bit of `slot` in a word of one bit per slot.
+pub fn slot_bit(slot: usize) -> u32 {
+    u32::try_from(slot)
+        .ok()
+        .and_then(|slot| 1u32.checked_shl(slot))
+        .unwrap_or(0)
+}
+
 pub struct Root {
     functions: Vec<Option<Box<dyn Function>>>,
     host: Option<Config>,
     address: u32,
+    /// The slots whose device was taken away before the machine let go of
+    /// it, one bit each: its driver may still reach the slot's window, and
+    /// its eject comes late. No device goes there until it does, and that
+    /// eject takes nothing away.
+    owed: u32,
 }
 
 impl Default for Root {
@@ -178,6 +193,7 @@ impl Root {
             functions: (0..SLOTS).map(|_| None).collect(),
             host: None,
             address: 0,
+            owed: 0,
         }
     }
 
@@ -191,11 +207,65 @@ impl Root {
     }
 
     pub fn free(&self) -> Option<usize> {
-        (1..SLOTS).find(|slot| self.functions[*slot].is_none())
+        (1..SLOTS).find(|slot| self.open(*slot))
     }
 
     pub fn free_but(&self, not: usize) -> Option<usize> {
-        (1..SLOTS).find(|slot| *slot != not && self.functions[*slot].is_none())
+        (1..SLOTS).find(|slot| *slot != not && self.open(*slot))
+    }
+
+    fn open(&self, slot: usize) -> bool {
+        self.functions[slot].is_none() && self.owed & slot_bit(slot) == 0
+    }
+
+    /// Takes away the device in `slot` though the machine has not let go of
+    /// it: the slot stays empty until the machine ejects it.
+    pub fn take_away(&mut self, slot: usize) -> Option<Box<dyn Function>> {
+        self.owed |= slot_bit(slot);
+        tracing::warn!(
+            slot,
+            owed = self.owed.count_ones(),
+            "a device is taken away before the machine let go of it: its slot takes no device until the machine ejects it"
+        );
+        self.remove(slot)
+    }
+
+    /// The slots whose eject the machine owes, for its saved state.
+    pub fn owed(&self) -> Vec<u32> {
+        (0..SLOTS)
+            .filter(|slot| self.owed & slot_bit(*slot) != 0)
+            .filter_map(|slot| u32::try_from(slot).ok())
+            .collect()
+    }
+
+    /// Why no device can be put in the machine: no slot is free, some of
+    /// them waiting for the machine to let go.
+    pub fn no_free_slot(&self) -> String {
+        match self.owed.count_ones() {
+            0 => String::from("the machine has no free PCI slot"),
+            1 => String::from(
+                "the machine has no free PCI slot: 1 slot waits for the machine to let go of a device",
+            ),
+            owed => format!(
+                "the machine has no free PCI slot: {owed} slots wait for the machine to let go of devices"
+            ),
+        }
+    }
+
+    /// The machine ejected the device in `slot`: it is taken away, unless it
+    /// was taken away already, when only the slot is free again.
+    pub fn ejected(&mut self, slot: usize) -> Option<Box<dyn Function>> {
+        match self.owed & slot_bit(slot) {
+            0 => self.remove(slot),
+            _ => {
+                self.owed &= !slot_bit(slot);
+                tracing::info!(
+                    slot,
+                    "the machine let go late of a device taken away: its slot is free again"
+                );
+                None
+            }
+        }
     }
 
     pub fn place(&mut self, slot: usize, function: Box<dyn Function>) -> bool {
@@ -301,17 +371,29 @@ impl Root {
         }
     }
 
-    /// Return true only while the link still needs repair. A later retry
-    /// must leave a healthy device alone, including a replacement in the slot.
-    pub fn repair(&mut self, slot: usize, retry: bool) -> bool {
-        let Some(Some(function)) = self.functions.get_mut(slot) else {
-            return false;
-        };
-        if retry && !function.lost() {
-            return false;
+    /// What serves the function in `slot` is lost until it can be had back:
+    /// a resume meanwhile tries it and, failing, refuses.
+    pub fn lose(&mut self, slot: usize) {
+        if let Some(Some(function)) = self.functions.get_mut(slot) {
+            function.lose();
         }
-        function.repair();
-        function.lost()
+    }
+
+    /// Whether what serves the function in `slot` is lost.
+    pub fn lost_at(&self, slot: usize) -> bool {
+        matches!(self.functions.get(slot), Some(Some(function)) if function.lost())
+    }
+
+    /// Sets the function in `slot` going again after its link broke, and
+    /// answers whether it is lost still.
+    pub fn repair(&mut self, slot: usize) -> bool {
+        match self.functions.get_mut(slot) {
+            Some(Some(function)) => {
+                function.repair();
+                function.lost()
+            }
+            _ => false,
+        }
     }
 
     /// The name and queue count of each function of `kind`.
@@ -393,6 +475,33 @@ impl Root {
             .collect::<anyhow::Result<Vec<_>>>()?;
         steps.push((String::from("save"), started.elapsed().as_micros()));
         Ok(saved)
+    }
+
+    /// Restores the devices of a saved state, and the slots whose eject the
+    /// machine owes in it, where no device of it may be.
+    pub fn restore_owing(&mut self, devices: &[saved::Device], owed: &[u32]) -> anyhow::Result<()> {
+        let mut bits = 0;
+        for slot in owed {
+            let slot = usize::try_from(*slot)?;
+            anyhow::ensure!(
+                (1..SLOTS).contains(&slot),
+                "the state owes slot {slot}, which is out of range"
+            );
+            bits |= slot_bit(slot);
+        }
+        if let Some(device) = devices
+            .iter()
+            .find(|device| bits & slot_bit(device.slot as usize) != 0 && device.slot != 0)
+        {
+            anyhow::bail!(
+                "the state puts {} in slot {}, whose eject the machine owes",
+                device.name,
+                device.slot
+            );
+        }
+        self.restore(devices)?;
+        self.owed = bits;
+        Ok(())
     }
 
     pub fn restore(&mut self, devices: &[saved::Device]) -> anyhow::Result<()> {
@@ -642,6 +751,79 @@ mod tests {
             self.restored = Some(device.slot);
             Ok(())
         }
+    }
+
+    /// A slot owed by the machine, through a save, the bytes a state is kept
+    /// as, and a restore into a machine whose devices were put elsewhere: it
+    /// takes no device there either, and the machine's late eject of it
+    /// takes nothing away. A state without it owes nothing.
+    #[test]
+    fn a_slot_the_machine_owes_stays_owed_through_a_saved_state() {
+        let mut root = Root::new();
+        assert!(root.place(1, Fake::boxed(saved::Kind::Block, "data")));
+        assert!(root.place(2, Fake::boxed(saved::Kind::Block, "root")));
+        assert!(root.take_away(1).is_some());
+        let state = saved::State {
+            devices: root.save().unwrap(),
+            owed: root.owed(),
+            ..Default::default()
+        };
+        let state = crate::saved::decode(&crate::saved::encode(&state)).unwrap();
+        assert_eq!(state.owed, [1]);
+
+        let mut there = Root::new();
+        assert!(there.place(5, Fake::boxed(saved::Kind::Block, "root")));
+        there.restore_owing(&state.devices, &state.owed).unwrap();
+        assert_eq!(there.slot_of(saved::Kind::Block, "root"), Some(2));
+        let free = there.free().unwrap();
+        assert_ne!(
+            free, 1,
+            "a new device goes where the machine still owes an eject"
+        );
+        assert!(there.place(free, Fake::boxed(saved::Kind::Block, "data")));
+        assert!(there.ejected(1).is_none());
+        assert_eq!(
+            there.slot_of(saved::Kind::Block, "data"),
+            Some(free),
+            "the late eject of the old device takes the new one away"
+        );
+        assert_eq!(there.free(), Some(1), "the slot is free once ejected");
+
+        let mut before = Root::new();
+        assert!(before.place(5, Fake::boxed(saved::Kind::Block, "root")));
+        before.restore_owing(&state.devices, &[]).unwrap();
+        assert!(before.owed().is_empty());
+        assert_eq!(before.free(), Some(1));
+    }
+
+    #[test]
+    fn a_state_that_puts_a_device_where_it_owes_an_eject_is_refused() {
+        let mut root = Root::new();
+        assert!(root.place(5, Fake::boxed(saved::Kind::Block, "root")));
+        let devices = [saved::Device {
+            kind: saved::Kind::Block.into(),
+            name: "root".into(),
+            slot: 2,
+            ..Default::default()
+        }];
+        let refused = root.restore_owing(&devices, &[2]).unwrap_err();
+        assert!(refused.to_string().contains("owes"), "{refused:#}");
+    }
+
+    #[test]
+    fn a_machine_with_no_free_slot_says_how_many_wait_for_it_to_let_go() {
+        let mut root = Root::new();
+        for slot in 1..SLOTS {
+            assert!(root.place(slot, Fake::boxed(saved::Kind::Block, &format!("d{slot}"))));
+        }
+        assert_eq!(root.no_free_slot(), "the machine has no free PCI slot");
+        root.take_away(3);
+        root.take_away(4);
+        assert_eq!(root.free(), None);
+        assert_eq!(
+            root.no_free_slot(),
+            "the machine has no free PCI slot: 2 slots wait for the machine to let go of devices"
+        );
     }
 
     fn slot_seen(root: &mut Root, slot: u64) -> u32 {

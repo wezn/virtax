@@ -85,6 +85,7 @@ const NEVER_TAKEN_AT_FIVE: &[&str] = &[
     "virtax.cluster.Change.change=raise_rules",
     "virtax.cluster.Change.change=identify",
     "virtax.cluster.Change.change=set_license",
+    "virtax.cluster.Change.change=endpoint_said",
 ];
 
 /// Kinds of change a log at rules 5 makes but no run applies, with why.
@@ -1088,4 +1089,57 @@ fn from_the_fifth_rules_every_zone_s_records_stand_in_the_order_of_their_keys() 
         }
     }
     assert!(zoned > 0, "the logs make zones of several records");
+}
+
+/// What the state keeps and the log holds is what reached.list names, and
+/// nothing else, however deep: a message new to either fails here until it
+/// is put on the list by hand. What the cluster's hosts say of a connected
+/// network is never on it: the state keeps a network as a KeptNetwork,
+/// whose extern is the Extern a caller sent; only an answer is a
+/// virtax.machine.Network, with the read shape and its figures.
+#[test]
+fn the_state_and_the_log_reach_only_the_messages_on_their_list() {
+    let pool = canonical::descriptors();
+    let listed: std::collections::BTreeSet<&str> = include_str!("same_state/reached.list")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    for never in [
+        "virtax.machine.ExternSeen",
+        "virtax.machine.EvpnSeen",
+        "virtax.machine.Routes",
+        "virtax.machine.Sessions",
+        "virtax.machine.Network",
+        "virtax.cluster.NetworkSeen",
+        "virtax.cluster.NetworkFigures",
+        "virtax.cluster.Usage",
+        "google.protobuf.Any",
+    ] {
+        assert!(!listed.contains(never), "{never} is listed");
+    }
+    let mut met = std::collections::BTreeSet::new();
+    for root in ["virtax.cluster.State", "virtax.cluster.Change"] {
+        let mut stack = vec![pool.get_message_by_name(root).expect("the root")];
+        while let Some(message) = stack.pop() {
+            if !met.insert(message.full_name().to_owned()) {
+                continue;
+            }
+            for field in message.fields() {
+                if let prost_reflect::Kind::Message(inner) = field.kind() {
+                    stack.push(inner);
+                }
+            }
+        }
+    }
+    let unlisted: Vec<&String> = met
+        .iter()
+        .filter(|name| !listed.contains(name.as_str()))
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "reached and not on same_state/reached.list: {unlisted:?}"
+    );
+    let gone: Vec<&&str> = listed.iter().filter(|name| !met.contains(**name)).collect();
+    assert!(gone.is_empty(), "listed and no longer reached: {gone:?}");
+    assert!(met.contains("virtax.machine.Extern"));
 }

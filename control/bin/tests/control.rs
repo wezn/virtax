@@ -137,6 +137,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         let mut networks = NetworkClient::with_interceptor(api.clone(), proof.clone());
         let network = networks
             .create(network::CreateRequest {
+                extern_: None,
                 described: named("front"), range: None, })
             .await
             .unwrap()
@@ -445,6 +446,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             described: named("one"),
             devices: vec![Device {
                 kind: Some(device::Kind::Net(NetDevice {
+                    scope: None,
                     name: "eth0".to_owned(),
                     network: network.id.clone(),
                     address: None,
@@ -916,6 +918,7 @@ async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_eve
 
         let network = NetworkClient::with_interceptor(api.clone(), proof.clone())
             .create(network::CreateRequest {
+                extern_: None,
                 described: named("front"),
                 range: None,
             })
@@ -962,6 +965,7 @@ async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_eve
 
         let net = |name: &str, counted: u32| Device {
             kind: Some(device::Kind::Net(NetDevice {
+                scope: None,
                 name: name.to_owned(),
                 network: network.id.clone(),
                 address: None,
@@ -1143,6 +1147,7 @@ async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_eve
             });
             let net = Device {
                 kind: Some(device::Kind::Net(NetDevice {
+                    scope: None,
                     name: "eth2".to_owned(),
                     network: network.id.clone(),
                     address: None,
@@ -1237,6 +1242,7 @@ async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_eve
         }
         let silent = Device {
             kind: Some(device::Kind::Net(NetDevice {
+                scope: None,
                 name: "eth3".to_owned(),
                 network: network.id.clone(),
                 address: None,
@@ -1281,6 +1287,7 @@ async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_eve
                 machine: placed.id.clone(),
                 device: Some(Device {
                     kind: Some(device::Kind::Net(NetDevice {
+                        scope: None,
                         name: "eth4".to_owned(),
                         network: network.id.clone(),
                         address: None,
@@ -1312,6 +1319,7 @@ async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_eve
         };
         let named_net = |name: &str, count: usize| Device {
             kind: Some(device::Kind::Net(NetDevice {
+                scope: None,
                 name: name.to_owned(),
                 network: network.id.clone(),
                 address: None,
@@ -1402,6 +1410,7 @@ async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_eve
         };
         let netted = |egress: Option<Egress>, names: Vec<String>| Device {
             kind: Some(device::Kind::Net(NetDevice {
+                scope: None,
                 name: "eth6".to_owned(),
                 network: network.id.clone(),
                 address: None,

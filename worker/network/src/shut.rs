@@ -70,6 +70,7 @@ mod tests {
 
     fn net(last: u8, here: bool, egress: Egress) -> NetRoute {
         NetRoute {
+            scope: crate::Scope::Cluster,
             address: Ipv4Addr::new(10, 0, 0, last),
             network: NetworkId::new("n"),
             place: match here {

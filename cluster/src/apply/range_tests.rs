@@ -16,6 +16,8 @@ fn network(state: &mut State, id: &str, range: Option<&str>) -> Outcome {
     apply(
         state,
         change(Change::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: String::from(id),
             made: None,
             described: None,

@@ -17,6 +17,7 @@ use virtax_cluster_proto as cluster;
 
 fn a_worker(membership: cluster::Membership) -> cluster::Member {
     cluster::Member {
+        endpoint: None,
         node: Some(cluster::Learner {
             kind: Some(cluster::learner::Kind::Worker(cluster::Worker {
                 name: "worker-1".into(),

@@ -3,8 +3,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use virtax_cluster::proto as cluster;
 use virtax_machine::proto as model;
 use virtax_network::{
-    Action, Block, Egress, HostKind, HostRoute, NetRoute, NetworkId, Place, Ports, Position,
-    Protocol, ReplyRoute, Routes, Rule, Transport,
+    Action, Block, ConnectedRoute, Egress, HostKind, HostRoute, NetRoute, NetworkId, Place, Ports,
+    Position, Protocol, ReplyRoute, Routes, Rule, Scope, Transport, Vni,
 };
 
 use crate::names::NodeName;
@@ -170,6 +170,91 @@ pub fn other_nodes<'a>(
     nodes
 }
 
+/// The workers whose build applies the seventh rules, under which a net has
+/// a scope other than the cluster's own, as each last said:
+/// the only ones a net of a connected network is ever placed on. One that
+/// falls behind, by saying less, is no longer among them at once.
+fn knowing_connected(state: &virtax_cluster::state::State) -> Vec<&str> {
+    state
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
+        .filter(|member| virtax_cluster::rules::can(member.applies, virtax_cluster::rules::SEVENTH))
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
+            cluster::learner::Kind::Ingress(_) => None,
+        })
+        .collect()
+}
+
+/// The scope of `net`, when it can be read: the cluster's own, or the
+/// routed network it names.
+pub(crate) fn scope_of(net: &model::NetDevice) -> Option<Scope> {
+    match net.scope {
+        None => Some(Scope::Cluster),
+        Some(number) => match Vni::new(number) {
+            Ok(vni) => Some(Scope::Evpn(vni)),
+            Err(error) => {
+                tracing::warn!(net = %net.name, %error, "a net whose scope cannot be read is not routed");
+                None
+            }
+        },
+    }
+}
+
+/// The scope a net of this worker's view of the cluster is in: the cluster's
+/// own when it names none, or none at all when the number it names is no
+/// routed network's.
+pub fn scope_of_net(net: &crate::state::Net) -> Option<Scope> {
+    match net.scope {
+        None => Some(Scope::Cluster),
+        Some(number) => Vni::new(number).ok().map(Scope::Evpn),
+    }
+}
+
+/// Every network of the cluster that is connected to a routed network, with
+/// its range.
+fn connected(state: &virtax_cluster::state::State) -> Vec<ConnectedRoute> {
+    state
+        .table::<virtax_cluster::state::Networks>()
+        .in_order()
+        .filter_map(|network| {
+            let model::extern_::Kind::Evpn(evpn) = network.extern_.as_ref()?.kind.as_ref()?;
+            let vni = Vni::new(evpn.vni).ok()?;
+            let range = Block::v4(network.range.as_deref()?).ok().flatten()?;
+            Some(ConnectedRoute {
+                vni,
+                network: NetworkId::new(network.id.as_str()),
+                range,
+            })
+        })
+        .collect()
+}
+
+/// Every network of the cluster connected to a routed network, as the
+/// host's speaker is told of it: its routed network, the targets it imports
+/// and exports, and its range; no nets yet.
+pub fn told(state: &virtax_cluster::state::State) -> crate::speaker::Told {
+    state
+        .table::<virtax_cluster::state::Networks>()
+        .in_order()
+        .filter_map(|network| {
+            let model::extern_::Kind::Evpn(evpn) = network.extern_.as_ref()?.kind.as_ref()?;
+            Some((
+                network.id.clone(),
+                crate::speaker::Network {
+                    evpn: crate::speaker::Evpn {
+                        vni: evpn.vni,
+                        import: evpn.import.clone(),
+                        export: evpn.export.clone(),
+                    },
+                    range: network.range.clone().unwrap_or_default(),
+                    nets: std::collections::BTreeSet::new(),
+                },
+            ))
+        })
+        .collect()
+}
+
 pub fn routes(
     state: &virtax_cluster::state::State,
     at: u64,
@@ -177,6 +262,7 @@ pub fn routes(
     tap: &dyn Fn(&str, &str) -> String,
 ) -> Routes {
     let workers: Vec<(&str, Ipv4Addr, HostKind)> = members(state).collect();
+    let knowing = knowing_connected(state);
     let nets = state
         .taken_order::<virtax_cluster::state::Machines>()
         .filter_map(|machine| Some((machine, machine.on.as_deref()?)))
@@ -186,17 +272,24 @@ pub fn routes(
                 .as_ref()
                 .map(|shape| shape.devices.as_slice())
                 .unwrap_or_default();
-            let place = match on == this.0.as_str() {
+            let here = on == this.0.as_str();
+            let place = match here {
                 true => None,
                 false => workers
                     .iter()
                     .find(|(name, _, _)| *name == on)
                     .map(|(_, underlay, _)| Place::On { worker: *underlay }),
             };
+            let on_a_knowing_worker = here || knowing.contains(&on);
             devices.iter().filter_map(move |device| {
                 let Some(model::device::Kind::Net(net)) = &device.kind else {
                     return None;
                 };
+                let scope = scope_of(net)?;
+                if matches!(scope, Scope::Evpn(_)) && !on_a_knowing_worker {
+                    tracing::debug!(machine = %machine.id, net = %net.name, worker = on, "a net of a connected network on a worker whose build cannot apply its rules is not routed");
+                    return None;
+                }
                 let place = match &place {
                     Some(place) => place.clone(),
                     None => Place::Here {
@@ -204,6 +297,7 @@ pub fn routes(
                     },
                 };
                 Some(NetRoute {
+                    scope,
                     owner: machine.id.clone(),
                     name: net.name.clone(),
                     address: address(net.address.as_deref()?)?,
@@ -230,6 +324,7 @@ pub fn routes(
         nodes: workers.iter().map(|(_, at, _)| *at).collect(),
         replies: replies(state, &workers),
         public: Vec::new(),
+        connected: connected(state),
     }
 }
 
@@ -350,6 +445,7 @@ mod tests {
             shape: Some(model::Shape {
                 devices: vec![model::Device {
                     kind: Some(model::device::Kind::Net(model::NetDevice {
+                        scope: None,
                         name: "eth0".into(),
                         network: "net_a".into(),
                         address: Some(address.into()),
@@ -395,6 +491,199 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    fn applying(mut member: cluster::Member, from: u32, to: u32) -> cluster::Member {
+        member.applies = Some(cluster::Applies { from, to });
+        member
+    }
+
+    fn connected_machine(id: &str, on: &str, address: &str, scope: u32) -> cluster::Placed {
+        let mut placed = machine(id, on, address);
+        if let Some(model::device::Kind::Net(net)) = placed
+            .shape
+            .as_mut()
+            .and_then(|shape| shape.devices.first_mut())
+            .and_then(|device| device.kind.as_mut())
+        {
+            net.scope = Some(scope);
+            net.network = "net_c".into();
+        }
+        placed
+    }
+
+    fn connected_network(id: &str, vni: u32, range: &str) -> cluster::KeptNetwork {
+        cluster::KeptNetwork {
+            id: id.into(),
+            range: Some(range.into()),
+            extern_: Some(model::Extern {
+                kind: Some(model::extern_::Kind::Evpn(model::Evpn {
+                    vni,
+                    import: vec!["65000:1".into()],
+                    export: vec!["65000:1".into()],
+                })),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A cluster of two workers, worker-1's build applying rules `from` to
+    /// `to`, with a machine of the cluster's own and one of a connected
+    /// network on each, and the connected network itself.
+    fn two_workers(from: u32, to: u32) -> virtax_cluster::state::State {
+        let mut state = with_members(
+            crate::machines_held::with(
+                cluster::State::default(),
+                vec![
+                    machine("mch_own0", "worker-0", "10.64.0.7"),
+                    connected_machine("mch_con0", "worker-0", "10.9.0.7", 10042),
+                    machine("mch_own1", "worker-1", "10.64.0.9"),
+                    connected_machine("mch_con1", "worker-1", "10.9.0.9", 10042),
+                ],
+            ),
+            vec![
+                applying(worker("worker-0", "10.1.0.1"), 5, 7),
+                applying(worker("worker-1", "10.1.0.2"), from, to),
+            ],
+        );
+        let Ok(_) = state.put::<virtax_cluster::state::Networks>(connected_network(
+            "net_c",
+            10042,
+            "10.9.0.0/24",
+        ));
+        state
+    }
+
+    fn routed(routes: &Routes) -> Vec<(&str, Scope)> {
+        routes
+            .nets
+            .iter()
+            .map(|net| (net.owner.as_str(), net.scope))
+            .collect()
+    }
+
+    #[test]
+    fn a_net_has_its_scope_and_a_connected_network_its_range_from_the_state() {
+        let state = two_workers(5, 7);
+        let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
+            format!("t-{machine}-{net}")
+        });
+        let vni = Vni::new(10042).expect("a number");
+        assert_eq!(
+            routed(&routes),
+            [
+                ("mch_own0", Scope::Cluster),
+                ("mch_con0", Scope::Evpn(vni)),
+                ("mch_own1", Scope::Cluster),
+                ("mch_con1", Scope::Evpn(vni)),
+            ]
+        );
+        assert_eq!(
+            routes.connected,
+            [ConnectedRoute {
+                vni,
+                network: NetworkId::new("net_c"),
+                range: Block::new(Ipv4Addr::new(10, 9, 0, 0), 24).expect("a block"),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_net_of_a_connected_network_is_placed_on_no_worker_whose_build_cannot_apply_its_rules() {
+        let own = |state: &virtax_cluster::state::State| {
+            let routes = routes(state, 7, &"worker-0".into(), &|machine, net| {
+                format!("t-{machine}-{net}")
+            });
+            routed(&routes)
+                .into_iter()
+                .map(|(owner, _)| owner.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            own(&two_workers(5, 6)),
+            ["mch_own0", "mch_con0", "mch_own1"],
+            "a worker of a build before rules 7 is never a connected net's place"
+        );
+        assert_eq!(
+            own(&two_workers(5, 7)),
+            ["mch_own0", "mch_con0", "mch_own1", "mch_con1"]
+        );
+        let mut behind = two_workers(5, 7);
+        let Ok(_) = behind.put::<virtax_cluster::state::Members>(applying(
+            worker("worker-1", "10.1.0.2"),
+            5,
+            6,
+        ));
+        assert_eq!(
+            own(&behind),
+            ["mch_own0", "mch_con0", "mch_own1"],
+            "a worker that falls behind is out of every connected net's place at once"
+        );
+        let mut unsaid = two_workers(5, 7);
+        let Ok(_) = unsaid.put::<virtax_cluster::state::Members>(worker("worker-1", "10.1.0.2"));
+        assert_eq!(
+            own(&unsaid),
+            ["mch_own0", "mch_con0", "mch_own1"],
+            "nor one that has not said what it applies"
+        );
+        let Ok(_) = behind.put::<virtax_cluster::state::Members>(applying(
+            worker("worker-1", "10.1.0.2"),
+            5,
+            7,
+        ));
+        assert_eq!(
+            own(&behind),
+            ["mch_own0", "mch_con0", "mch_own1", "mch_con1"],
+            "and a worker that comes back to rules 7 is a connected net's place again"
+        );
+    }
+
+    #[test]
+    fn a_net_is_the_net_a_vmm_holds_by_its_name_and_address_whatever_its_scope() {
+        let wanted = crate::state::Net {
+            name: "eth1".into(),
+            address: "10.9.0.7".into(),
+            scope: Some(10042),
+        };
+        let held = crate::state::Net {
+            scope: None,
+            ..wanted.clone()
+        };
+        assert!(wanted.is(&held), "what a vmm says it runs carries no scope");
+        let moved = crate::state::Net {
+            address: "10.9.0.8".into(),
+            ..wanted.clone()
+        };
+        assert!(!wanted.is(&moved));
+        assert_eq!(
+            scope_of_net(&wanted),
+            Some(Scope::Evpn(Vni::new(10042).expect("a number")))
+        );
+        assert_eq!(scope_of_net(&held), Some(Scope::Cluster));
+        let unreadable = crate::state::Net {
+            scope: Some(0),
+            ..wanted
+        };
+        assert_eq!(scope_of_net(&unreadable), None);
+    }
+
+    #[test]
+    fn a_net_whose_scope_names_no_routed_network_is_not_routed() {
+        let state = with_members(
+            crate::machines_held::with(
+                cluster::State::default(),
+                vec![
+                    connected_machine("mch_zero", "worker-0", "10.9.0.7", 0),
+                    connected_machine("mch_wide", "worker-0", "10.9.0.8", 1 << 24),
+                    machine("mch_own", "worker-0", "10.64.0.7"),
+                ],
+            ),
+            vec![applying(worker("worker-0", "10.1.0.1"), 5, 7)],
+        );
+        let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
+            format!("t-{machine}-{net}")
+        });
+        assert_eq!(routed(&routes), [("mch_own", Scope::Cluster)]);
     }
 
     #[test]

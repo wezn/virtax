@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use clap::Args;
 
+use crate::failure::Failure;
+
 #[derive(Args, Clone, Debug, Default)]
 pub struct Describe {
     #[arg(
@@ -24,6 +26,88 @@ pub struct Redescribe {
     pub no_labels: bool,
     #[arg(long, help = "take every tag away")]
     pub no_tags: bool,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub struct Connect {
+    #[arg(
+        long,
+        help = "connect it to this routed network of an EVPN fabric, by its number there, such as 10042; whoever runs the fabric gives it. Needs --evpn-import and --evpn-export, and a range"
+    )]
+    pub evpn_vni: Option<u32>,
+    #[command(flatten)]
+    pub targets: Reconnect,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub struct Reconnect {
+    #[arg(
+        long,
+        value_parser = target,
+        help = "a route target it takes routes in by, such as 65000:10042; give it once for each"
+    )]
+    pub evpn_import: Vec<String>,
+    #[arg(
+        long,
+        value_parser = target,
+        help = "a route target its own routes carry, such as 65000:10042; give it once for each"
+    )]
+    pub evpn_export: Vec<String>,
+}
+
+/// What a network is connected to: nothing when none of the three flags is
+/// given, the evpn kind with the number and both lists of targets, each in
+/// the order given, when all three are, and otherwise the failure that names
+/// what is missing. None of them is ever filled in from another.
+pub fn connecting(flags: Connect) -> Result<Option<virtax::Extern>, Failure> {
+    let Reconnect {
+        evpn_import: import,
+        evpn_export: export,
+    } = flags.targets;
+    let lacks: Vec<&str> = [
+        ("--evpn-vni", flags.evpn_vni.is_none()),
+        ("--evpn-import", import.is_empty()),
+        ("--evpn-export", export.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(flag, missing)| missing.then_some(flag))
+    .collect();
+    match (flags.evpn_vni, lacks.len()) {
+        (None, 3) => Ok(None),
+        (Some(vni), 0) => Ok(Some(virtax::Extern::Evpn(virtax::Evpn {
+            vni,
+            import,
+            export,
+        }))),
+        _ => Err(Failure::invalid(
+            "a network is connected to an EVPN fabric with its number there and its targets together",
+        )
+        .detail("lacks", lacks)),
+    }
+}
+
+/// What of a connected network's targets changes: nothing when neither list
+/// is given, and otherwise each list that is, whole, the other left as it is.
+pub fn reconnecting(flags: Reconnect) -> Option<virtax::ExternChange> {
+    if flags.evpn_import.is_empty() && flags.evpn_export.is_empty() {
+        return None;
+    }
+    Some(virtax::ExternChange::Evpn(virtax::EvpnChange {
+        import: (!flags.evpn_import.is_empty()).then_some(flags.evpn_import),
+        export: (!flags.evpn_export.is_empty()).then_some(flags.evpn_export),
+    }))
+}
+
+/// A route target as it was written: two whole numbers with a colon between,
+/// either a number up to 65535 and then one up to 4294967295, or a number up to
+/// 4294967295 and then one up to 65535; the one rule, the fabric's names'.
+pub fn target(word: &str) -> Result<String, String> {
+    match virtax_fabric_names::is_target(word) {
+        true => Ok(word.to_owned()),
+        false => Err(format!(
+            "'{word}' is not a route target: two whole numbers with a colon between, a number up to 65535 and then one up to 4294967295 or a number up to 4294967295 and then one up to 65535, such as 65000:10042"
+        )),
+    }
 }
 
 #[derive(Args, Clone, Debug, Default)]

@@ -86,6 +86,9 @@ message Member {
   optional uint64 disk_cached = 20;
   // The rules the member's build can apply, as it last said.
   Applies applies = 21;
+  // From rules 7: the endpoint the worker's host has in a fabric, as the
+  // worker last said; none on a worker whose host has none.
+  optional EndpointSeen endpoint = 22;
 }
 
 message WorkerPool {
@@ -204,6 +207,7 @@ message Change {
     BringBack bring_back = 117;
     Identify identify = 118;
     SetLicense set_license = 119;
+    EndpointSaid endpoint_said = 120;
   }
 }
 
@@ -293,7 +297,7 @@ message Transition {
 message State {
   repeated Member members = 1;
   repeated Placed machines = 2;
-  repeated virtax.machine.Network networks = 3;
+  repeated KeptNetwork networks = 3;
   repeated virtax.machine.Disk disks = 4;
   repeated virtax.machine.Point points = 5;
   repeated Range ranges = 6;
@@ -650,4 +654,19 @@ message ReportOutcomes {
     }
   }
   repeated Outcome outcomes = 1;
+}
+
+// A network as the cluster's state keeps it: virtax.machine.Network's
+// fields, field for field, with what it is connected to as the caller said
+// it. A network of the cluster's own is the same bytes in both.
+message KeptNetwork {
+  string id = 1;
+  string name = 2;
+  map<string, string> labels = 3;
+  repeated string tags = 4;
+  google.protobuf.Timestamp made = 5;
+  optional string range = 6;
+  // From rules 7: what the network is connected to outside the cluster, as
+  // it was made and as its targets were last changed.
+  optional virtax.machine.Extern extern = 7;
 }

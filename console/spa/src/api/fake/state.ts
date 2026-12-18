@@ -53,6 +53,8 @@ export type World = {
   license: Licensed;
   reportsOff: boolean;
   lastReport?: string;
+  rules: number;
+  reserved: { vnis: number[]; targets: string[] };
 };
 
 export function emptyWorld(person: Person): World {
@@ -61,6 +63,8 @@ export function emptyWorld(person: Person): World {
     members: [],
     machines: [],
     networks: [],
+    rules: 7,
+    reserved: { vnis: [], targets: [] },
     disks: [],
     points: [],
     ranges: [],

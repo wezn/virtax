@@ -35,6 +35,8 @@ use virtax_control_api::disk::disk_server::{Disk, DiskServer};
 use virtax_control_api::disk::{
     FromImageRequest, GetRequest, ListAnswer, ListRequest, ReadyRequest, credentials,
 };
+use virtax_control_api::network::network_server::{Network, NetworkServer};
+use virtax_control_api::network::{self as networks};
 use virtax_control_api::point::point_server::{Point, PointServer};
 use virtax_control_api::registry::registry_credential_server::{
     RegistryCredential, RegistryCredentialServer,
@@ -229,6 +231,22 @@ impl Cluster for Answers {
             found.held = Some("its own disk has no room for the cluster's changes".to_owned());
             found.overcommit = Some(Overcommit {
                 most: Some(overcommit::Most::Times(1.5)),
+            });
+        }
+        if name == "w-4" {
+            found.endpoint = Some(virtax_cluster_proto::EndpointSeen {
+                r#as: 4_200_001_021,
+                endpoint: "192.0.2.21".to_owned(),
+                links: vec![
+                    virtax_cluster_proto::LinkSeen {
+                        link: "ens6f0np0".to_owned(),
+                        up: true,
+                    },
+                    virtax_cluster_proto::LinkSeen {
+                        link: "ens6f1np1".to_owned(),
+                        up: false,
+                    },
+                ],
             });
         }
         if name == "w-3" {
@@ -663,6 +681,139 @@ impl RegistryCredential for Answers {
     }
 }
 
+/// A network: n-c is connected to a routed network of an EVPN fabric and its
+/// hosts have said what they learned and announced; n-u is connected by a kind
+/// of a newer cluster, its oneof member at a field number this build has none
+/// for; every other is the cluster's own.
+pub fn network(id: &str) -> model::Network {
+    let mut network = model::Network {
+        id: id.to_owned(),
+        name: "office".to_owned(),
+        ..Default::default()
+    };
+    if id == "n-c" {
+        network.name = "fabric".to_owned();
+        network.range = Some("10.200.0.0/24".to_owned());
+        network.extern_ = Some(model::ExternSeen {
+            kind: Some(model::extern_seen::Kind::Evpn(model::EvpnSeen {
+                vni: 10042,
+                import: vec!["65000:10042".to_owned(), "65000:1".to_owned()],
+                export: vec!["65000:10042".to_owned()],
+                routes: Some(model::Routes {
+                    learned: 12,
+                    announced: 3,
+                }),
+                sessions: Some(model::Sessions { up: 3, of: 4 }),
+                said: Some(moment(1_800_000_000)),
+            })),
+        });
+    }
+    if id == "n-u" {
+        use prost::Message;
+        network.name = "newer".to_owned();
+        network.range = Some("10.201.0.0/24".to_owned());
+        // Field 99, length-delimited, holding a message whose field 1 is 1.
+        network.extern_ = Some(
+            model::ExternSeen::decode(&[0x9a, 0x06, 0x02, 0x08, 0x01][..])
+                .expect("an extern of a newer kind"),
+        );
+    }
+    network
+}
+
+#[tonic::async_trait]
+impl Network for Answers {
+    async fn create(
+        &self,
+        request: Request<networks::CreateRequest>,
+    ) -> Result<Response<model::Network>, Status> {
+        let request = request.into_inner();
+        self.heard(format!(
+            "network.create {:?} {:?}",
+            request.range, request.extern_
+        ));
+        let mut made = network("n-new");
+        made.range = request.range;
+        // As control answers a connected network before any host has said anything of it.
+        made.extern_ = request.extern_.map(|connected| model::ExternSeen {
+            kind: connected.kind.map(|model::extern_::Kind::Evpn(evpn)| {
+                model::extern_seen::Kind::Evpn(model::EvpnSeen {
+                    vni: evpn.vni,
+                    import: evpn.import,
+                    export: evpn.export,
+                    routes: Some(model::Routes::default()),
+                    sessions: Some(model::Sessions::default()),
+                    said: None,
+                })
+            }),
+        });
+        Ok(Response::new(made))
+    }
+
+    async fn get(
+        &self,
+        request: Request<networks::GetRequest>,
+    ) -> Result<Response<model::Network>, Status> {
+        Ok(Response::new(network(&request.into_inner().network)))
+    }
+
+    async fn list(
+        &self,
+        _: Request<networks::ListRequest>,
+    ) -> Result<Response<networks::ListAnswer>, Status> {
+        Ok(Response::new(networks::ListAnswer {
+            networks: vec![network("n-1"), network("n-c"), network("n-u")],
+        }))
+    }
+
+    async fn update(
+        &self,
+        request: Request<networks::UpdateRequest>,
+    ) -> Result<Response<model::Network>, Status> {
+        let request = request.into_inner();
+        self.heard(format!(
+            "network.update {} {:?}",
+            request.network, request.extern_
+        ));
+        let mut found = network(&request.network);
+        let Some(model::ExternChange {
+            kind: Some(model::extern_change::Kind::Evpn(change)),
+        }) = request.extern_
+        else {
+            return Ok(Response::new(found));
+        };
+        let Some(model::ExternSeen {
+            kind: Some(model::extern_seen::Kind::Evpn(evpn)),
+        }) = found.extern_.as_mut()
+        else {
+            return Err(virtax_program::failure(
+                Code::FailedPrecondition,
+                "the network is not connected to anything outside the cluster",
+                "virtax.machine.NotConnected",
+                &model::NotConnected {
+                    network: request.network,
+                },
+            ));
+        };
+        if let Some(import) = change.import {
+            evpn.import = import.targets;
+        }
+        if let Some(export) = change.export {
+            evpn.export = export.targets;
+        }
+        Ok(Response::new(found))
+    }
+
+    async fn remove(
+        &self,
+        request: Request<networks::RemoveRequest>,
+    ) -> Result<Response<networks::RemoveAnswer>, Status> {
+        Ok(Response::new(networks::RemoveAnswer {
+            removed: request.into_inner().network,
+        }))
+    }
+}
+
 pub async fn serve(at: &str) -> Fake {
     let address: SocketAddr = format!("{at}:7400").parse().expect("an address");
     let listener = TcpListener::bind(address).await.expect("a free address");
@@ -676,6 +827,7 @@ pub async fn serve(at: &str) -> Fake {
             .add_service(ClusterServer::new(answers.clone()))
             .add_service(DiskServer::new(answers.clone()))
             .add_service(PointServer::new(answers.clone()))
+            .add_service(NetworkServer::new(answers.clone()))
             .add_service(RegistryCredentialServer::new(answers.clone()))
             .add_service(AccessServer::new(answers))
             .serve_with_incoming(TcpListenerStream::new(listener)),

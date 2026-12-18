@@ -106,9 +106,40 @@ enum Command {
         not_whole: bool,
     },
     /// Read the node's configuration as a start does, and say "ok" or why it cannot be used, with none of its values
-    CheckConfig,
+    CheckConfig {
+        /// Other control nodes' configurations, each read as a start reads it: their reserved lists must be this one's
+        others: Vec<std::path::PathBuf>,
+    },
     /// Print the rules this build applies, as JSON: {"from": OLDEST, "to": NEWEST}; needs no configuration
     Applies,
+}
+
+/// Why `check-config` refuses: a configuration that cannot be used, or two
+/// control nodes whose reserved lists differ.
+#[derive(Debug, thiserror::Error)]
+enum Unchecked {
+    #[error(transparent)]
+    Unusable(#[from] virtax_cluster::configuration::Unreadable),
+    #[error(
+        "control node {one} and control node {other} are given different reserved lists: every control node is given the same one"
+    )]
+    ReservedDiffers { one: String, other: String },
+}
+
+/// Reads the configuration at `config` and each of `others` as a start
+/// does, and compares their reserved lists with this one's.
+fn checked(config: &std::path::Path, others: &[std::path::PathBuf]) -> Result<(), Unchecked> {
+    let own = Configuration::load(config)?;
+    for other in others {
+        let other = Configuration::load(other)?;
+        if !own.common.reserved.same_as(&other.common.reserved) {
+            return Err(Unchecked::ReservedDiffers {
+                one: own.own.name.to_string(),
+                other: other.own.name.to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Prints the rules this build applies, as JSON, for the release to say
@@ -145,10 +176,8 @@ async fn main() -> ExitCode {
                 Command::Layers { disk, not_whole } => {
                     operator::layers(&config, disk, not_whole).await
                 }
-                Command::CheckConfig => {
-                    return virtax_program::checked::config_checked(
-                        Configuration::load(&config).map(drop),
-                    );
+                Command::CheckConfig { others } => {
+                    return virtax_program::checked::config_checked(checked(&config, &others));
                 }
                 Command::Applies => return applies(),
             }

@@ -116,7 +116,7 @@ async fn a_wait_for_what_the_storage_server_says_makes_no_view_of_the_cluster() 
     viewed.views.store(0, Ordering::SeqCst);
     let changes = tokio::spawn(changing(local.clone(), here.clone()));
     shared
-        .drop_volumes(&MachineId::from("m"), std::slice::from_ref(&volume))
+        .drop_volumes(&MachineId::from("m"), std::slice::from_ref(&volume), false)
         .await
         .expect("the volume is let go");
     changes.await.unwrap();
@@ -193,4 +193,20 @@ fn a_capture_gone_through_is_never_said_again_when_the_machine_leaves_before_the
         ),
         "b, not tried, is said, and a, which went through, no longer"
     );
+}
+
+/// A worker that started again finds a vmm still running its machine: what it
+/// told of the machine's `waiting` before went with it, and the cluster keeps
+/// the last word. It tells the machine's reasons once, none here, so that a
+/// wait over during the restart is not shown for ever.
+#[tokio::test]
+async fn a_worker_started_again_tells_once_what_holds_a_machine_it_finds_running() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = MachineId::from("mch-found-after-a-start");
+    let (mut worker, _, socket) = super::slowed::served(directory.path(), &id.0).await;
+    crate::waiting::says(&id, crate::waiting::Source::Worker, "the disk is not ready");
+    crate::waiting::forget(&id);
+    let before = crate::waiting::told(&id).len();
+    worker.take_in(socket).await;
+    assert_eq!(crate::waiting::told(&id)[before..], [None]);
 }

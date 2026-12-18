@@ -118,11 +118,11 @@ const BAR: u64 = 0x8000;
 pub const EJECT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct Maker {
+    joins: Arc<Joins>,
     routes: Arc<Routes>,
     windows: Arc<Windows>,
     guest: vm_memory::GuestMemoryMmap,
     root: Arc<Mutex<pci::Root>>,
-    gate: Arc<Gate>,
     cpus: u8,
 }
 
@@ -134,60 +134,171 @@ pub enum Unplugging {
     Failed(#[from] std::io::Error),
 }
 
+/// The first wait between two tries to join again a device whose link broke,
+/// doubled after each try that fails up to [`MEND_MOST`].
+const MEND_FIRST: std::time::Duration = std::time::Duration::from_millis(50);
+const MEND_MOST: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the machine's processors are held: a block whose link broke is
+/// not joined again meanwhile, by the mend or by anything else, but at the
+/// resume. A pause takes it at once, never waiting on a join in flight,
+/// which an attach to a wedged storage server can make as long as it likes:
+/// what that join opens, back while the machine is held, is let go again
+/// and never started. A join back once the gate is open again is kept,
+/// whatever holds came and went while it was out: its attach landed on this
+/// worker's own storage server, which a move's receiving vmm never uses.
+#[derive(Default)]
+pub struct Joins(Mutex<bool>);
+
+impl Joins {
+    fn hold(&self) {
+        *lock(&self.0) = true;
+    }
+
+    fn let_go(&self) {
+        *lock(&self.0) = false;
+    }
+
+    fn held(&self) -> bool {
+        *lock(&self.0)
+    }
+
+    /// Runs `keep` and answers true, unless the machine is held: then nothing
+    /// runs.
+    fn keep_if_open(&self, keep: &mut dyn FnMut()) -> bool {
+        let held = lock(&self.0);
+        if *held {
+            return false;
+        }
+        keep();
+        true
+    }
+}
+
+/// What a device whose link broke does: one mend at a time, however many of
+/// its link's threads say it broke. The mend runs on the thread of the old
+/// link that saw it break, its hang-up watch or its listener for the storage
+/// server's requests, which has nothing else to do: the other finds a mend
+/// under way and ends.
+fn mending(
+    root: std::sync::Weak<Mutex<pci::Root>>,
+    joins: Arc<Joins>,
+    label: Label,
+    rejoin: Option<virtio::Rejoin>,
+) -> impl Fn() + Send + Sync + 'static {
+    let mending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    move || {
+        if mending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        mend(&root, &joins, &label, rejoin.as_ref());
+        mending.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Joins the device `label` again after its link broke, until it goes on, is
+/// no longer in the machine, or the machine is held: then it is lost, and
+/// the resume joins it. Its backend is joined off the PCI root's lock, which
+/// the machine's processors take on every PCI access, and only the start of
+/// its queues on the new link is done under it. Meanwhile the machine's
+/// requests to the device wait in its queues, unanswered; once it goes on,
+/// each queue starts from the last request the machine was answered.
+fn mend(
+    root: &std::sync::Weak<Mutex<pci::Root>>,
+    joins: &Joins,
+    label: &Label,
+    rejoin: Option<&virtio::Rejoin>,
+) {
+    let began = std::time::Instant::now();
+    let mut wait = MEND_FIRST;
+    for tries in 1u64.. {
+        if tries > 1 {
+            let Some(root) = root.upgrade() else {
+                return;
+            };
+            let root = lock(&root);
+            match root.slot_of(label.kind, &label.name) {
+                Some(slot) if root.lost_at(slot) => {}
+                _ => return,
+            }
+        }
+        let joined = match joins.held() {
+            true => Err(virtio::Unjoined::Held),
+            false => {
+                let keep = |keep: &mut dyn FnMut()| joins.keep_if_open(keep);
+                rejoin.map_or(Ok(()), |rejoin| rejoin(&keep))
+            }
+        };
+        let Some(root) = root.upgrade() else {
+            return;
+        };
+        let mut root = lock(&root);
+        let Some(slot) = root.slot_of(label.kind, &label.name) else {
+            return;
+        };
+        let lost = match joined {
+            Ok(()) => root.repair(slot),
+            Err(virtio::Unjoined::Gone) => return,
+            Err(virtio::Unjoined::Held) => {
+                // Lost before the gate is looked at again, under the root's
+                // lock: a resume that let the gate go before this found the
+                // device not lost and left it, so it is tried again here; one
+                // after this finds it lost and joins it itself.
+                root.lose(slot);
+                if joins.held() {
+                    tracing::info!(device = %label.name, "a device whose link broke while the machine is held is joined again at its resume");
+                    return;
+                }
+                true
+            }
+            Err(virtio::Unjoined::Failed(error)) => {
+                if tries == 1 {
+                    tracing::warn!(device = %label.name, error = format!("{error:#}"), "a device whose link broke cannot be joined again yet: it is lost, and tried again until it can be had, its requests waiting meanwhile");
+                }
+                root.lose(slot);
+                root.lost_at(slot)
+            }
+        };
+        drop(root);
+        if !lost {
+            if tries > 1 {
+                tracing::info!(device = %label.name, tries, took_ms = began.elapsed().as_millis(), "a device whose link broke is joined again");
+            }
+            return;
+        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(MEND_MOST);
+    }
+}
+
 impl Maker {
     fn queues(&self) -> u16 {
         u16::from(self.cpus)
     }
 
-    fn watch(&self, label: Label) -> Changes {
-        let root = Arc::downgrade(&self.root);
-        let gate = Arc::downgrade(&self.gate);
-        let change = {
-            let root = root.clone();
+    fn place(&self, slot: usize, label: Label, mut device: Box<dyn Backend>) -> anyhow::Result<()> {
+        let on = |act: fn(&mut pci::Root, usize)| {
+            let root = Arc::downgrade(&self.root);
             let label = label.clone();
             move || {
                 if let Some(root) = root.upgrade() {
                     let mut root = lock(&root);
                     if let Some(slot) = root.slot_of(label.kind, &label.name) {
-                        root.config_changed(slot);
+                        act(&mut root, slot);
                     }
                 }
             }
         };
-        Changes::with_broken(change, move || {
-            // The old listener reports a hangup only once. The storage
-            // service may still be restarting on the first attempt. Wait
-            // on that listener thread without holding the PCI lock or
-            // keeping the VM alive. Resume handles a paused VM's lost disks.
-            let repair = |retry| {
-                let Some(root) = root.upgrade() else {
-                    return false;
-                };
-                let mut root = lock(&root);
-                if retry
-                    && gate
-                        .upgrade()
-                        .is_none_or(|gate| gate.wanted() != Wanted::Run)
-                {
-                    return false;
-                }
-                root.slot_of(label.kind, &label.name)
-                    .is_some_and(|slot| root.repair(slot, retry))
-            };
-            if !repair(false) {
-                return;
-            }
-            for delay in [100, 200, 400, 800, 1600, 3200, 6400, 12800] {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-                if !repair(true) {
-                    return;
-                }
-            }
-        })
-    }
-
-    fn place(&self, slot: usize, label: Label, mut device: Box<dyn Backend>) -> anyhow::Result<()> {
-        device.watch(self.watch(label.clone()));
+        let rejoin = device.rejoiner();
+        device.watch(Changes::with_broken(
+            on(pci::Root::config_changed),
+            mending(
+                Arc::downgrade(&self.root),
+                self.joins.clone(),
+                label.clone(),
+                rejoin,
+            ),
+        ));
         let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
         let transport = Transport::new(
             label,
@@ -206,9 +317,10 @@ impl Maker {
     }
 
     fn add(&self, label: Label, device: Box<dyn Backend>) -> anyhow::Result<usize> {
-        let slot = lock(&self.root)
-            .free()
-            .context("the machine has no free PCI slot")?;
+        let slot = {
+            let root = lock(&self.root);
+            root.free().with_context(|| root.no_free_slot())?
+        };
         self.place(slot, label, device)?;
         Ok(slot)
     }
@@ -302,9 +414,10 @@ fn replace_stale(
     let ejected = hotplug.eject(slot, EJECT_PATIENCE)?;
     tracing::info!(net = %net.name, ?ejected, "the net the machine was saved with is gone");
     let (label, device) = maker.net(net, tap)?;
-    let new = lock(&maker.root)
-        .free_but(slot)
-        .context("the machine has no free PCI slot")?;
+    let new = {
+        let root = lock(&maker.root);
+        root.free_but(slot).with_context(|| root.no_free_slot())?
+    };
     maker.place(new, label, device)?;
     hotplug.plugged(new)?;
     tracing::info!(net = %net.name, address = %net.address, slot = new, "the net is plugged in again under its new address");
@@ -649,13 +762,12 @@ impl Built {
             Some(identity) => pci::Root::with_host_bridge(&identity),
             None => pci::Root::new(),
         }));
-        let gate = Arc::new(Gate::new(Wanted::Pause, present.clone()));
         let maker = Arc::new(Maker {
+            joins: Arc::default(),
             routes: routes.clone(),
             windows,
             guest: guest.clone(),
             root: root.clone(),
-            gate: gate.clone(),
             cpus: queues,
         });
         let add = |label: Label, device: Box<dyn Backend>| -> anyhow::Result<()> {
@@ -748,6 +860,7 @@ impl Built {
             vm.clone(),
             arch::EVENT_INTERRUPT,
         ));
+        let gate = Arc::new(Gate::new(Wanted::Pause, present.clone()));
         let presence = Arc::new(Presence::new(gate.clone(), hotplug.clone(), telling));
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
         let mut ports = Bus::default();
@@ -839,7 +952,7 @@ impl Built {
         )?;
         {
             let mut root = lock(&self.root);
-            root.restore(&state.devices)?;
+            root.restore_owing(&state.devices, &state.owed)?;
             root.set_address(legacy.pci_address);
         }
         lock(&self.clock).set_index(u8::try_from(legacy.clock_index)?);
@@ -938,6 +1051,9 @@ impl Built {
         let kernel = matches!(fittings.boot, crate::fitting::Boot::Kernel { .. });
         if how == How::Restored && kernel && comeback::resumed(&guest)? {
             arch::tell_module(&vm).context("cannot tell the machine it was moved")?;
+        }
+        if matches!(wanted, Wanted::Pause) {
+            maker.joins.hold();
         }
         gate.set(wanted);
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
@@ -1250,6 +1366,7 @@ impl Vm {
 
     pub fn pause(&self) {
         let started = std::time::Instant::now();
+        self.maker.joins.hold();
         self.processors.pause();
         self.paused_us.store(
             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
@@ -1267,6 +1384,7 @@ impl Vm {
     /// link went down meanwhile is joined again; the names of those that
     /// cannot be had back, and the machine stays paused.
     pub fn resume(&self) -> Result<(), Vec<String>> {
+        self.maker.joins.let_go();
         let lost = {
             let mut root = lock(&self.root);
             root.thaw();
@@ -1274,6 +1392,7 @@ impl Vm {
             root.lost()
         };
         if !lost.is_empty() {
+            self.maker.joins.hold();
             return Err(lost);
         }
         if self.kernel
@@ -1315,9 +1434,9 @@ impl Vm {
             String::from("pause"),
             u128::from(self.paused_us.load(std::sync::atomic::Ordering::Relaxed)),
         )];
-        let (devices, pci_address) = {
+        let (devices, pci_address, owed) = {
             let mut root = lock(&self.root);
-            (root.save_timed(&mut steps)?, root.address())
+            (root.save_timed(&mut steps)?, root.address(), root.owed())
         };
         let present = self.processors.present();
         let started = std::time::Instant::now();
@@ -1365,6 +1484,7 @@ impl Vm {
             }),
             devices,
             assets: String::new(),
+            owed,
         };
         Ok((state, steps))
     }
@@ -1416,5 +1536,30 @@ mod reached {
     }
 }
 
+/// A KVM VM ready for PCI interrupts. ARM must initialize its vCPU
+/// before creating the GIC and ITS, as in the normal boot path.
+#[cfg(test)]
+fn vm_with_irqchip() -> Arc<VmFd> {
+    let kvm = Kvm::new().expect("KVM");
+    let vm = kvm.create_vm().expect("a VM");
+    #[cfg(target_arch = "x86_64")]
+    vm.create_irq_chip().expect("an interrupt chip");
+    #[cfg(target_arch = "aarch64")]
+    let _interrupts = {
+        let cpus = [vm.create_vcpu(0).expect("a vCPU")];
+        arch::initialize(&vm, &cpus).expect("initialize the vCPU before the GIC");
+        let boot = crate::fitting::Boot::Kernel {
+            kernel: std::path::PathBuf::from("/unused/Image").into(),
+            command_line: String::new(),
+            initramfs: None,
+        };
+        arch::Host::new(&vm, 1, &boot, "device-test", 1).expect("GICv3 and ITS")
+    };
+    Arc::new(vm)
+}
+
 #[cfg(test)]
 mod untouched_tests;
+
+#[cfg(test)]
+mod mend_tests;

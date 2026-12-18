@@ -228,7 +228,8 @@ impl Hosts {
     /// A new host for the name in DNS, sending its connections to `to`, or nowhere when `to` is none: it then
     /// answers as for a machine that does not answer until it is pointed at one (under the cluster's second rules).
     /// It shows the configuration's default issuer's certificate unless told otherwise; it answers at once, and
-    /// [`HostHandle::ready`] answers once it takes connections.
+    /// [`HostHandle::ready`] answers once it takes connections. A host is never pointed at a machine whose first net is
+    /// on a connected network: it is then refused with [`Conflict::NetConnected`](crate::Conflict::NetConnected).
     pub fn create(
         &self,
         hostname: impl Into<String>,
@@ -312,7 +313,9 @@ impl HostHandle {
     ///
     /// # Errors
     ///
-    /// [`Missing::NoSuchHost`](crate::Missing::NoSuchHost) when there is none of this id.
+    /// [`Missing::NoSuchHost`](crate::Missing::NoSuchHost) when there is none of this id, and
+    /// [`Conflict::NetConnected`](crate::Conflict::NetConnected) when the machine's first net is on a connected network: a host is never pointed
+    /// at such a machine.
     pub async fn point(&self, to: impl Into<Option<HostTarget>>) -> Result<Host, Error> {
         let request = api::PointRequest {
             host: self.id.clone().into(),

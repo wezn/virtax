@@ -67,7 +67,7 @@ impl Gate {
         self.changed.notify_all();
     }
 
-    pub(super) fn wanted(&self) -> Wanted {
+    fn wanted(&self) -> Wanted {
         lock(&self.state).wanted
     }
 

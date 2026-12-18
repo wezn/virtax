@@ -1973,6 +1973,9 @@ name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "is_executable"
@@ -5112,6 +5115,7 @@ dependencies = [
  "virtax-client",
  "virtax-cluster-proto",
  "virtax-control-api",
+ "virtax-fabric-names",
  "virtax-machine",
  "virtax-program",
 ]
@@ -5176,6 +5180,8 @@ dependencies = [
  "url",
  "virtax-cluster",
  "virtax-cluster-proto",
+ "virtax-fabric-endpoint",
+ "virtax-fabric-names",
  "virtax-machine",
  "virtax-program",
 ]
@@ -5285,6 +5291,80 @@ dependencies = [
  "tonic-prost-build",
  "virtax-cluster-proto",
  "virtax-machine",
+]
+
+[[package]]
+name = "virtax-fabric"
+version = "0.0.0"
+dependencies = [
+ "aya",
+ "aya-obj",
+ "bytes",
+ "getrandom 0.4.3",
+ "ipnet",
+ "libc",
+ "netlink-packet-core",
+ "netlink-packet-route",
+ "netlink-sys",
+ "nix 0.32.0",
+ "prost",
+ "protox",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "toml",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tracing",
+ "virtax-fabric-endpoint",
+ "virtax-fabric-maps",
+ "virtax-fabric-names",
+ "virtax-machine",
+ "virtax-network-maps",
+ "virtax-program",
+]
+
+[[package]]
+name = "virtax-fabric-endpoint"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "virtax-fabric-maps"
+version = "0.0.0"
+dependencies = [
+ "aya",
+]
+
+[[package]]
+name = "virtax-fabric-names"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "virtax-fabric-try"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "tokio",
+ "tracing-subscriber",
+ "virtax-fabric",
+ "virtax-fabric-maps",
+ "virtax-network",
+ "virtax-network-maps",
+ "virtax-program",
 ]
 
 [[package]]
@@ -5445,6 +5525,7 @@ dependencies = [
  "tracing",
  "virtax-cluster",
  "virtax-control-api",
+ "virtax-fabric-endpoint",
  "virtax-license",
  "virtax-program",
  "x509-parser",
@@ -5484,6 +5565,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "virtax-fabric-maps",
  "virtax-network-maps",
 ]
 
@@ -5622,6 +5704,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "crc32c",
+ "getrandom 0.4.3",
  "libc",
  "nix 0.32.0",
  "opentelemetry",
@@ -5732,6 +5815,7 @@ dependencies = [
  "clap",
  "getrandom 0.4.3",
  "hickory-proto",
+ "hyper-util",
  "libc",
  "nix 0.32.0",
  "opentelemetry",
@@ -5756,6 +5840,8 @@ dependencies = [
  "virtax-cluster",
  "virtax-cluster-proto",
  "virtax-control-api",
+ "virtax-fabric",
+ "virtax-fabric-maps",
  "virtax-host-module",
  "virtax-images",
  "virtax-init-proto",

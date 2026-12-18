@@ -266,3 +266,80 @@ async fn what_the_storage_server_writes_a_volume_to_stays_known_across_a_release
         "but what it writes the volume to is still known"
     );
 }
+
+/// What the link makes of a Dropped told for `dsk_behind`, which the storage
+/// server said it does not serve, after `ordered`: whether the volume is
+/// heard dropped, whether the cluster is told so, and the orders failed.
+async fn told_dropped_after(ordered: Order) -> (bool, bool, Vec<(Order, String)>) {
+    let directory = tempfile::tempdir().unwrap();
+    let heard = Arc::new(Hearing::default());
+    let cluster = Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || State::new(64 << 20, Vec::new()),
+    )
+    .unwrap();
+    let told =
+        |told: wire::told::Told| wire::talk_answer::Said::Told(wire::Told { told: Some(told) });
+    heard.ordered(&ordered);
+    hear(
+        &cluster,
+        &heard,
+        told(wire::told::Told::Behind(wire::TellBehind {
+            volume: "dsk_behind".into(),
+            live: "dsk_behind.1".into(),
+        })),
+    )
+    .await;
+    hear(
+        &cluster,
+        &heard,
+        told(wire::told::Told::Dropped(wire::TellDropped {
+            volume: "dsk_behind".into(),
+        })),
+    )
+    .await;
+    let volume = VolumeName::from("dsk_behind");
+    assert!(
+        heard.unanswered(&|_| true).is_empty(),
+        "the Drop is answered either way"
+    );
+    (
+        heard.read(|heard| heard.dropped.contains(&volume) && !heard.behind.contains_key(&volume)),
+        cluster
+            .registered()
+            .iter()
+            .any(|change| matches!(change, Change::Dropped { .. })),
+        heard.read(|heard| heard.failed.clone()),
+    )
+}
+
+/// A Dropped told for a disk the storage server does not serve, after a Drop
+/// not for a removal (as a server of a build before answers one), never lets
+/// the disk go: the worker knows the machine is not removed. The Drop fails,
+/// the disk stays held, and the cluster hears nothing of a drop.
+#[tokio::test]
+async fn a_dropped_told_for_a_disk_not_served_whose_machine_is_not_removed_keeps_it_held() {
+    let stop = Order::Drop {
+        volume: VolumeName::from("dsk_behind"),
+        removed: false,
+    };
+    let (dropped, told_cluster, failed) = told_dropped_after(stop.clone()).await;
+    assert!(!dropped, "the disk is still not served, and not dropped");
+    assert!(!told_cluster, "the cluster is not told it is dropped");
+    assert_eq!(failed, vec![(stop, DROPPED_NOT_SERVED.to_owned())]);
+}
+
+/// The same Dropped after a Drop for a removal of the disk's machine lets it
+/// go, as any drop does.
+#[tokio::test]
+async fn a_dropped_told_for_a_disk_not_served_whose_machine_is_removed_lets_it_go() {
+    let (dropped, told_cluster, failed) = told_dropped_after(Order::Drop {
+        volume: VolumeName::from("dsk_behind"),
+        removed: true,
+    })
+    .await;
+    assert!(dropped);
+    assert!(told_cluster);
+    assert!(failed.is_empty(), "{failed:?}");
+}

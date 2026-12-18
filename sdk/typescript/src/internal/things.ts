@@ -2,7 +2,7 @@ import type { Cancel, Bytes, Described, DiskId, Matching, Ref, SecretName } from
 import type { Disk, Disks } from "../disk.js";
 import type { Waiting } from "../machine.js";
 import type { EfiImage, EfiResume, Images, OciImage, OciResume } from "../image.js";
-import type { Network, Networks } from "../network.js";
+import type { Extern, ExternChange, ExternSeen, Network, Networks } from "../network.js";
 import type { EfiPoint, OciPoint } from "../point.js";
 import type { RegistryCredential } from "../registry.js";
 import type { Secret, SecretRef, SecretStore, Secrets } from "../secret.js";
@@ -17,7 +17,44 @@ import type { Wire } from "./wire.js";
 type W = Record<string, any>;
 
 export function networkOut(wire: W): Network {
-  return { ...described(wire), id: outward("network", wire["id"]), ...(present(wire, "range") && wire["range"] ? { range: wire["range"] } : {}) };
+  const connected = externOut(wire["extern"]);
+  return {
+    ...described(wire),
+    id: outward("network", wire["id"]),
+    ...(present(wire, "range") && wire["range"] ? { range: wire["range"] } : {}),
+    ...(connected ? { extern: connected } : {}),
+  };
+}
+
+function externOut(wire: W | null | undefined): ExternSeen | undefined {
+  if (wire === null || wire === undefined) return undefined;
+  const evpn: W | undefined = wire["kind"] === "evpn" ? wire["evpn"] : undefined;
+  if (!evpn) return { kind: "unknown" };
+  return {
+    kind: "evpn",
+    evpn: {
+      vni: evpn["vni"] ?? 0,
+      import: evpn["import"] ?? [],
+      export: evpn["export"] ?? [],
+      routes: { learned: Number(evpn["routes"]?.["learned"] ?? 0), announced: Number(evpn["routes"]?.["announced"] ?? 0) },
+      sessions: { up: evpn["sessions"]?.["up"] ?? 0, of: evpn["sessions"]?.["of"] ?? 0 },
+      ...(present(evpn, "said") ? { said: time(evpn["said"]) } : {}),
+    },
+  };
+}
+
+function externIn(to: Extern): W {
+  return { evpn: { vni: to.evpn.vni, import: [...to.evpn.import], export: [...to.evpn.export] } };
+}
+
+function externChangeIn(change: ExternChange): W {
+  const targets = (list: readonly string[] | undefined) => (list === undefined ? {} : { targets: [...list] });
+  return {
+    evpn: {
+      ...(change.evpn.import !== undefined ? { import: targets(change.evpn.import) } : {}),
+      ...(change.evpn.export !== undefined ? { export: targets(change.evpn.export) } : {}),
+    },
+  };
 }
 
 export class Networks$ implements Networks {
@@ -26,8 +63,14 @@ export class Networks$ implements Networks {
     private readonly machines: Machines$,
   ) {}
 
-  async create(options: { range?: string } & Described = {}): Promise<Network> {
-    return networkOut(await this.wire.unary("Network", "Create", { ...describing(options), ...(options.range !== undefined ? { range: options.range } : {}) }));
+  async create(options: { range?: string; extern?: Extern } & Described = {}): Promise<Network> {
+    return networkOut(
+      await this.wire.unary("Network", "Create", {
+        ...describing(options),
+        ...(options.range !== undefined ? { range: options.range } : {}),
+        ...(options.extern !== undefined ? { extern: externIn(options.extern) } : {}),
+      }),
+    );
   }
 
   async get(network: Ref<Network>): Promise<Network> {
@@ -38,8 +81,14 @@ export class Networks$ implements Networks {
     return ((await this.wire.unary("Network", "List", matching(options)))["networks"] ?? []).map(networkOut);
   }
 
-  update = async (network: Ref<Network>, as: Described): Promise<Network> =>
-    networkOut(await this.wire.unary("Network", "Update", { network: inward("network", ref(network)), ...describing(as) }));
+  update = async (network: Ref<Network>, as: Described & { extern?: ExternChange }): Promise<Network> =>
+    networkOut(
+      await this.wire.unary("Network", "Update", {
+        network: inward("network", ref(network)),
+        ...describing(as),
+        ...(as.extern !== undefined ? { extern: externChangeIn(as.extern) } : {}),
+      }),
+    );
 
   async members(network: Ref<Network>): Promise<{ machine: `mch_${string}`; net: string; ip: string; mac: string }[]> {
     const id = ref(network);

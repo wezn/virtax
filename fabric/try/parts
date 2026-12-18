@@ -1,0 +1,55 @@
+# The parts fabric/try/stand-in and fabric/try/lab share, sourced by both (bash, as root).
+
+ns() { ip netns exec "$@"; }
+
+failed=0
+case_() { # case_ NAME SECONDS COMMAND...: COMMAND must succeed within SECONDS
+    local name=$1 seconds=$2
+    shift 2
+    local until=$((SECONDS + seconds))
+    until "$@" >/dev/null 2>&1; do
+        if [ "$SECONDS" -ge "$until" ]; then
+            echo "FAIL $name"
+            failed=1
+            return 1
+        fi
+        sleep 1
+    done
+    echo "ok   $name"
+}
+
+# frr_up NAME CONF LOGS: FRR's daemons in the namespace NAME, under the pathspace NAME (/etc/frr/NAME and
+# /run/frr/NAME, which must not exist yet), logging into the directory LOGS (which frr may write), given the
+# configuration in the file CONF.
+frr_up() {
+    local name=$1 conf=$2 logs=$3 daemon
+    mkdir "/etc/frr/$name" "/run/frr/$name"
+    touch "/etc/frr/$name/vtysh.conf"
+    chown -R frr:frr "/etc/frr/$name" "/run/frr/$name"
+    for daemon in mgmtd zebra bgpd bfdd; do
+        [ -x "/usr/lib/frr/$daemon" ] || continue
+        ns "$name" "/usr/lib/frr/$daemon" -d -N "$name" -F traditional -u frr -g frr \
+            --log "file:$logs/$name-$daemon.log" </dev/null >/dev/null 2>&1
+    done
+    sleep 1
+    vtysh -N "$name" -f "$conf" >/dev/null 2>&1
+}
+
+# frr_down NAME: FRR's daemons of the pathspace NAME stopped, and its directories gone.
+frr_down() {
+    local name=$1 pid
+    for pid in "/run/frr/$name"/*.pid; do [ -f "$pid" ] && kill -9 "$(cat "$pid")" 2>/dev/null; done
+    rm -rf "/run/frr/$name" "/etc/frr/$name"
+}
+
+# taken NAME...: whether any of these names is in use already, as a namespace or an FRR pathspace.
+taken() {
+    local name
+    for name in "$@"; do
+        if ip netns list | grep -q "^$name\b" || [ -e "/etc/frr/$name" ] || [ -e "/run/frr/$name" ]; then
+            echo "$name"
+            return 0
+        fi
+    done
+    return 1
+}

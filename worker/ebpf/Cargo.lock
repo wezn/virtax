@@ -238,6 +238,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "virtax-fabric-maps"
+version = "0.0.0"
+
+[[package]]
 name = "virtax-network-maps"
 version = "0.0.0"
 
@@ -246,6 +250,7 @@ name = "virtax-worker-ebpf"
 version = "0.0.0"
 dependencies = [
  "aya-ebpf",
+ "virtax-fabric-maps",
  "virtax-network-maps",
 ]
 

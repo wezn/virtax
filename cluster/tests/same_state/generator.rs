@@ -94,6 +94,9 @@ struct Log {
     raise_at: Option<usize>,
     /// The place in `changes` of that raise, once made.
     raised: Option<usize>,
+    /// How many networks connected to a fabric were asked for, from the
+    /// seventh rules: c0, c1 and on.
+    connected: u64,
     /// Every node the log has asked to join, as first asked, in that order:
     /// those a raise joins again and whose build it says again.
     joined: Vec<proto::JoinNode>,
@@ -550,6 +553,11 @@ impl Log {
     /// One thing done to what the log has made so far, as the dice say.
     fn step(&mut self) {
         self.now += 1 + self.dice.roll(90) as i64;
+        let fabric = self.rules >= 7 || (self.rules == 6 && self.raise_at.is_some());
+        if fabric && self.dice.roll(5) == 0 {
+            self.fabric();
+            return;
+        }
         if self.dice.roll(8) < 3 {
             self.other();
             return;
@@ -874,6 +882,24 @@ pub fn generated_raising(seed: u64, steps: usize) -> (Vec<Change>, usize) {
     )
 }
 
+/// The log of `seed` at the sixth rules, with what a build of the seventh
+/// may put in it before they are agreed (networks said to be connected,
+/// endpoints said), raised to the seventh by its middle step, every node
+/// first saying its build applies them, and going on with the fabric's
+/// steps: the raise in the middle of a log. Also where the change at the
+/// raise is.
+#[allow(
+    dead_code,
+    reason = "only the tests of the raise to the seventh use it"
+)]
+pub fn generated_raising_to_seventh(seed: u64, steps: usize) -> (Vec<Change>, usize) {
+    let (changes, _, raised) = logged(seed, steps, 6, false, 1, Some(steps / 2));
+    (
+        changes,
+        raised.expect("the log raises the rules to the seventh"),
+    )
+}
+
 fn logged(
     seed: u64,
     steps: usize,
@@ -901,6 +927,7 @@ fn logged(
         raise_at,
         raised: None,
         joined: Vec::new(),
+        connected: 0,
     };
     for (at, worker) in WORKERS.iter().enumerate() {
         log.join(worker);
@@ -939,6 +966,8 @@ fn logged(
         }));
     }
     log.push(C::CreateNetwork(proto::CreateNetwork {
+        extern_: None,
+        own: None,
         id: String::from("n1"),
         made: None,
         described: None,
@@ -950,14 +979,17 @@ fn logged(
     log.gateway_on_held_addresses();
     for at in 0..steps {
         if log.raise_at == Some(at) {
-            log.raised_to_fifth();
+            log.raised();
         }
         log.step();
     }
     if log.raise_at == Some(steps) {
-        log.raised_to_fifth();
+        log.raised();
     }
     log.coverage();
+    if log.rules >= 7 {
+        log.covered_two_scopes();
+    }
     (log.changes, log.extras, log.raised)
 }
 
@@ -1142,12 +1174,174 @@ impl Log {
         }
     }
 
+    /// What the seventh rules are for, as the dice say: networks connected
+    /// to a fabric with ranges right and wrong, their targets changed, the
+    /// workers' endpoints with sessions up and down, nets of connected
+    /// networks plugged and unplugged, and machines started and woken, which
+    /// placement puts only where a session is up. Made only in a log at the
+    /// seventh rules or newer, so that no log below them changes.
+    fn fabric(&mut self) {
+        let vni = 10_042 + self.dice.roll(3) as u32;
+        let target = |dice: &Dice| format!("65000:{}", 10_000 + dice.roll(4));
+        match self.dice.roll(10) {
+            0 | 1 => {
+                let id = self.connected;
+                self.connected += 1;
+                let range = match self.dice.roll(16) {
+                    0 => None,
+                    1 => Some(String::from("10.64.1.0/24")),
+                    2 => Some(String::from("172.16.0.0/22")),
+                    _ => Some(format!(
+                        "172.{}.{}.0/24",
+                        16 + self.dice.roll(4),
+                        self.dice.roll(6)
+                    )),
+                };
+                let (import, export) = match self.dice.roll(20) {
+                    0 => (Vec::new(), vec![target(&self.dice)]),
+                    1 => (vec![String::from("70000:70000")], vec![target(&self.dice)]),
+                    _ => (vec![target(&self.dice)], vec![target(&self.dice)]),
+                };
+                let described = self.described();
+                self.push(C::CreateNetwork(proto::CreateNetwork {
+                    id: format!("c{id}"),
+                    made: self.time(),
+                    described,
+                    range,
+                    extern_: Some(model::Extern {
+                        kind: Some(model::extern_::Kind::Evpn(model::Evpn {
+                            vni: if self.dice.roll(30) == 0 { 0 } else { vni },
+                            import,
+                            export,
+                        })),
+                    }),
+                    own: Some(String::from("10.64.0.0/10")),
+                }));
+            }
+            2 => {
+                let network = match self.dice.roll(4) {
+                    0 => format!("n{}", self.some(NETWORKS)),
+                    _ => format!("c{}", self.dice.roll(self.connected.max(1))),
+                };
+                let import = self.dice.chance().then(|| model::Targets {
+                    targets: (0..self.dice.roll(3)).map(|_| target(&self.dice)).collect(),
+                });
+                let export = self.dice.chance().then(|| model::Targets {
+                    targets: vec![target(&self.dice)],
+                });
+                self.push(C::UpdateNetwork(proto::UpdateNetwork {
+                    network,
+                    described: None,
+                    extern_: Some(model::ExternChange {
+                        kind: Some(model::extern_change::Kind::Evpn(model::EvpnChange {
+                            import,
+                            export,
+                        })),
+                    }),
+                }));
+            }
+            3 | 4 => {
+                let node = match self.dice.roll(12) {
+                    0 => String::from("nobody"),
+                    _ => String::from(self.worker()),
+                };
+                let endpoint = (self.dice.roll(6) != 0).then(|| proto::EndpointSeen {
+                    r#as: 4_200_001_000 + self.dice.roll(3) as u32,
+                    endpoint: format!("192.0.2.{}", 1 + self.dice.roll(3)),
+                    links: (0..1 + self.dice.roll(2))
+                        .map(|link| proto::LinkSeen {
+                            link: format!("ens6f{link}np{link}"),
+                            up: self.dice.roll(3) != 0,
+                        })
+                        .collect(),
+                });
+                self.push(C::EndpointSaid(proto::EndpointSaid { node, endpoint }));
+            }
+            5 | 6 => {
+                let machine = match self.running.len() as u64 {
+                    0 => self.some_machine(),
+                    count => self.running[self.dice.roll(count) as usize].0.clone(),
+                };
+                let network = match self.dice.roll(5) {
+                    0 => format!("n{}", self.some(NETWORKS)),
+                    _ => format!("c{}", self.dice.roll(self.connected.max(1))),
+                };
+                let address = match self.dice.roll(6) {
+                    0 | 1 if network.starts_with('n') => {
+                        format!("172.16.{}.{}", self.dice.roll(2), 2 + self.dice.roll(4))
+                    }
+                    0 => format!("172.16.{}.{}", self.dice.roll(2), 2 + self.dice.roll(4)),
+                    _ => String::new(),
+                };
+                self.push(C::PlugDevice(proto::PlugDevice {
+                    machine,
+                    device: Some(proto::NewDevice {
+                        kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                            name: format!("eth{}", 1 + self.dice.roll(3)),
+                            network,
+                            address,
+                            pick_from: String::from("10.64.0.0/10"),
+                            ..Default::default()
+                        })),
+                    }),
+                }));
+            }
+            7 => {
+                let machine = self.some_machine();
+                self.push(C::UnplugDevice(proto::UnplugDevice {
+                    machine,
+                    name: format!("eth{}", self.dice.roll(4)),
+                }));
+            }
+            8 => {
+                let machine = self.some_machine();
+                let on = match self.dice.chance() {
+                    true => String::new(),
+                    false => String::from(self.worker()),
+                };
+                self.push(C::StartMachine(proto::StartMachine { machine, on }));
+            }
+            _ => {
+                let machine = self.some_machine();
+                let on = String::from(self.worker());
+                self.push(C::WakeMachine(proto::WakeMachine { machine, on }));
+            }
+        }
+    }
+
+    /// What a build of the seventh rules may put in a network's making
+    /// below them, by the network's number and no dice, so that the log is
+    /// otherwise the one it always was: what it is connected to and the
+    /// addresses it is judged against, the latter alone, or neither. A build
+    /// below the seventh drops both; the fixtures, written by the build
+    /// before, hold this build to that.
+    fn said_of_a_fabric_below_seventh(&self, id: u64) -> (Option<model::Extern>, Option<String>) {
+        if self.rules >= 7 {
+            return (None, None);
+        }
+        let evpn = || model::Extern {
+            kind: Some(model::extern_::Kind::Evpn(model::Evpn {
+                vni: 10_042,
+                import: vec![String::from("65000:10042")],
+                export: vec![String::from("65000:10042")],
+            })),
+        };
+        match id % 3 {
+            1 => (Some(evpn()), Some(String::from("10.64.0.0/10"))),
+            2 => (None, Some(String::from("10.64.0.0/10"))),
+            _ => (None, None),
+        }
+    }
+
     fn networks(&mut self) {
         match self.dice.roll(4) {
             0 | 1 => {
                 let id = self.another(NETWORKS);
                 let described = self.described();
+                let (extern_, own) = self.said_of_a_fabric_below_seventh(id);
                 self.push(C::CreateNetwork(proto::CreateNetwork {
+                    extern_,
+                    own,
                     id: format!("n{id}"),
                     made: self.time(),
                     described,
@@ -1157,7 +1351,16 @@ impl Log {
             2 => {
                 let network = self.some(NETWORKS);
                 let described = self.described();
+                let extern_ = (self.rules < 7 && network % 2 == 1).then(|| model::ExternChange {
+                    kind: Some(model::extern_change::Kind::Evpn(model::EvpnChange {
+                        import: Some(model::Targets {
+                            targets: vec![String::from("65000:1")],
+                        }),
+                        export: None,
+                    })),
+                });
                 self.push(C::UpdateNetwork(proto::UpdateNetwork {
+                    extern_,
                     network: format!("n{network}"),
                     described,
                 }));
@@ -2186,6 +2389,96 @@ impl Log {
     /// said it or is down holds a raise back; and the rules are raised to
     /// them. From here on the log is one made for the fifth rules. Rolls no
     /// dice.
+    /// The raise of a raising log: from the sixth rules to the seventh,
+    /// otherwise from the fourth to the fifth.
+    fn raised(&mut self) {
+        match self.rules {
+            6 => self.raised_to_seventh(),
+            _ => self.raised_to_fifth(),
+        }
+    }
+
+    /// At the seventh rules: one address held by a net of a network of the
+    /// cluster's own and by a net of a connected network, on one machine
+    /// that runs on a worker whose endpoint has a session up.
+    fn covered_two_scopes(&mut self) {
+        self.running();
+        let (machine, _, on) = self.running.last().cloned().expect("a machine running");
+        self.push(C::EndpointSaid(proto::EndpointSaid {
+            node: on,
+            endpoint: Some(proto::EndpointSeen {
+                r#as: 4_200_001_099,
+                endpoint: String::from("192.0.2.99"),
+                links: vec![proto::LinkSeen {
+                    link: String::from("ens6f0np0"),
+                    up: true,
+                }],
+            }),
+        }));
+        self.push(C::CreateNetwork(proto::CreateNetwork {
+            id: String::from("c-two"),
+            made: self.time(),
+            described: None,
+            range: Some(String::from("172.31.0.0/24")),
+            extern_: Some(model::Extern {
+                kind: Some(model::extern_::Kind::Evpn(model::Evpn {
+                    vni: 10_099,
+                    import: vec![String::from("65000:10099")],
+                    export: vec![String::from("65000:10099")],
+                })),
+            }),
+            own: Some(String::from("10.64.0.0/10")),
+        }));
+        self.push(C::CreateNetwork(proto::CreateNetwork {
+            id: String::from("n-two"),
+            made: self.time(),
+            ..Default::default()
+        }));
+        for (name, network) in [("two-c", "c-two"), ("two-n", "n-two")] {
+            self.push(C::PlugDevice(proto::PlugDevice {
+                machine: machine.clone(),
+                device: Some(proto::NewDevice {
+                    kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                        name: String::from(name),
+                        network: String::from(network),
+                        address: String::from("172.31.0.9"),
+                        pick_from: String::from("10.64.0.0/10"),
+                        ..Default::default()
+                    })),
+                }),
+            }));
+        }
+    }
+
+    fn raised_to_seventh(&mut self) {
+        self.rules = 7;
+        let mut named: Vec<String> = Vec::new();
+        for change in &self.changes {
+            let node = match &change.change {
+                Some(C::Join(join)) => &join.name,
+                Some(C::Built(built)) => &built.node,
+                _ => continue,
+            };
+            if !named.contains(node) {
+                named.push(node.clone());
+            }
+        }
+        for node in named {
+            self.push(C::Health(proto::FoundHealth {
+                node: node.clone(),
+                found: proto::Found::Alive as i32,
+            }));
+            self.push(C::Built(proto::Built {
+                node,
+                build: String::from("build7"),
+                applies: Some(proto::Applies { from: 1, to: 7 }),
+                size: None,
+            }));
+        }
+        self.raised = Some(self.changes.len());
+        self.push(C::RaiseRules(proto::RaiseRules { to: 7 }));
+    }
+
     fn raised_to_fifth(&mut self) {
         self.rules = FIFTH;
         for join in self.joined.clone() {
@@ -2508,6 +2801,10 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
     reason = "read by same_state alone of the generator's users"
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
+    (
+        "EndpointSaid",
+        "of the seventh rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; seventh_rules.rs mixes it into logs at 6 and apply's fabric_tests apply it at 7",
+    ),
     (
         "Identify",
         "made only in a log at the sixth rules (covered_sixth), and the fixtures are logs at rules 5 the build before applied; agreeing.rs sends it to a learner at 6, sixth_rules.rs applies it at 5 against the fifth rules",

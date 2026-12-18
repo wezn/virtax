@@ -10,6 +10,8 @@ export type Control = { kind: "control"; name: NodeName; at: NodeAddress };
 export type Ingress = { kind: "ingress"; name: NodeName; at: NodeAddress };
 export type Worker = { kind: "worker"; name: NodeName; at: NodeAddress };
 
+export type EndpointSeen = { as: number; endpoint: string; links: { link: string; up: boolean }[] };
+
 export type Learner = Ingress | Worker;
 export type Node = Control | Learner;
 
@@ -33,6 +35,7 @@ export type Size = {
   diskCached?: Bytes;
   memoryPutAway?: Bytes;
   putAwayRoom?: Bytes;
+  endpoint?: EndpointSeen;
 };
 
 export type PoolVolumeSeen = {

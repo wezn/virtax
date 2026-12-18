@@ -32,7 +32,7 @@ manifest = {
     "guest_source": source,
     "guest_files": files,
     "guest_change": change,
-    "knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports"],
+    "knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports", "own.evpn", "common.reserved"],
     "applies": json.loads(os.environ["VIRTAX_APPLIES"]),
 }
 with open(path, "w") as f:

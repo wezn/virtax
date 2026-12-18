@@ -7,6 +7,18 @@ use std::time::Duration;
 
 use crate::{Error, TapName};
 
+/// The name of the card `index`, while there is one.
+pub(crate) fn name(index: u32) -> Option<String> {
+    let mut buffer = [0u8; libc::IF_NAMESIZE];
+    // SAFETY: the buffer is IF_NAMESIZE bytes, as if_indextoname writes at most.
+    let named = unsafe { libc::if_indextoname(index, buffer.as_mut_ptr().cast()) };
+    if named.is_null() {
+        return None;
+    }
+    let end = buffer.iter().position(|byte| *byte == 0)?;
+    String::from_utf8(buffer[..end].to_vec()).ok()
+}
+
 pub(crate) fn index(name: &str) -> Option<u32> {
     let name = CString::new(name).ok()?;
     // SAFETY: name is a NUL-terminated string that lives across the call.

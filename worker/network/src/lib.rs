@@ -1,8 +1,10 @@
+mod boundary;
 mod edge;
 mod entries;
 mod error;
 mod here;
 mod model;
+mod naming;
 mod netlink;
 mod network;
 mod outside;
@@ -16,11 +18,17 @@ pub use edge::edge_programs;
 pub use entries::egress_entries;
 pub use error::Error;
 pub use model::{
-    Action, Block, CardName, Connections, Edge, Egress, Flow, HostKind, HostRoute, NetRoute,
-    NetworkId, Outside, OutsideFlow, Place, Ports, Position, Protocol, PublicFlow, PublicRoute,
-    ReplyRoute, Routes, Rule, Settings, TapName, Target, Transport,
+    Action, Block, CardName, ConnectedRoute, Connections, Edge, Egress, Endpoint, Flow, HostKind,
+    HostRoute, NetRoute, NetworkId, Outside, OutsideFlow, Place, Ports, Position, Protocol,
+    PublicFlow, PublicRoute, ReplyRoute, Routes, Rule, Scope, Settings, TapName, Target, Transport,
+    Vni,
 };
-pub use network::{Carried, Counted, DEVICE, Network, TUNNEL};
+pub use naming::{
+    all_ready as names_devices_ready, device as names_device, ready as names_device_ready,
+};
+pub use network::{
+    Carried, Counted, DEVICE, FABRIC_TUNNEL, Marks, Network, TUNNEL, connections_of,
+};
 pub use programs::programs;
 pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY};
 

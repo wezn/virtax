@@ -59,6 +59,28 @@ result "a machine gone fails, and a new one that says not when it was made fails
 out=$(round 'machines "$(one mch_a a stopped 2026-01-01T00:00:00Z)" "$(one mch_b b stopped 2026-01-01T00:00:00Z)" "$(one mch_new demo running "$later")"')
 code=$?
 result "a machine changed fails, though another is only new" '[ "$code" = 1 ] && grep -q "CHANGED machine mch_a" <<<"$out" && grep -q "NEW machine mch_new" <<<"$out"'
+networks() { printf '{"networks": [%s]}\n' "$(IFS=,; echo "$*")" >"$here/answers/network.json"; }
+connected() { # a connected network as vx lists it: ID, its import target, and what the hosts have seen (said, learned, up)
+    printf '{"id": "%s", "name": "lab", "range": "10.80.1.0/24", "extern": {"evpn": {"vni": 5001, "import": ["%s"], "export": ["65100:5001"], "routes": {"learned": "%s", "announced": "1"}, "sessions": {"up": %s, "of": 2}, "said": "%s"}}}' "$1" "$2" "$3" "$4" "$5"
+}
+seen_round() { # the lists before with BEFORE as the networks, then AFTER as them: their words and exit
+    rm -rf "$here/lists"
+    machines "$(one mch_a a running 2026-01-01T00:00:00Z)"
+    networks "$1"
+    state_lists s1 "$here/lists/before" >/dev/null 2>&1 || { echo "the lists before failed"; return 9; }
+    networks "$2"
+    state_lists s1 "$here/lists/after" "$here/lists/before" 2>&1
+}
+out=$(seen_round "$(connected net_a 65100:5001 3 2 2026-12-17T10:00:00Z)" "$(connected net_a 65100:5001 7 1 2026-12-17T10:00:10Z)")
+code=$?
+result "a connected network whose routes, sessions and time said moved, and nothing else, passes: they are no part of the state" \
+    '[ "$code" = 0 ] && grep -q "the same after the roll but for what the hosts have seen of connected networks" <<<"$out" && ! grep -q CHANGED <<<"$out"'
+out=$(seen_round "$(connected net_a 65100:5001 3 2 2026-12-17T10:00:00Z)" "$(connected net_a 65100:9999 3 2 2026-12-17T10:00:00Z)")
+code=$?
+result "a connected network whose import target changed fails" '[ "$code" = 1 ] && grep -q "CHANGED network net_a" <<<"$out"'
+out=$(seen_round "$(connected net_a 65100:5001 3 2 2026-12-17T10:00:00Z)" "$(connected net_a 65100:9999 7 1 2026-12-17T10:00:10Z)")
+code=$?
+result "and fails the same with its seen figures moved too" '[ "$code" = 1 ] && grep -q "CHANGED network net_a" <<<"$out"'
 out=$(held_down "")
 result "a roll of control alone says no other node was taken down" '[ "$out" = "no other node was taken down: this roll was of control alone" ]'
 out=$(held_down 1 worker-0 worker-1)

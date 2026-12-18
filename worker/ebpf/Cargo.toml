@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 aya-ebpf = "0.3"
 virtax-network-maps = { path = "../network/maps" }
+virtax-fabric-maps = { path = "../../fabric/maps" }
 
 [[bin]]
 name = "virtax-worker-ebpf"

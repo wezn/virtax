@@ -45,6 +45,8 @@ fn cluster() -> State {
     done(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: String::from("n-open"),
             made: None,
             described: None,
@@ -205,6 +207,8 @@ fn a_range_refused_names_the_first_address_in_the_order_the_machines_were_made()
     let Outcome::Refused(refusal) = apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: String::from("n-new"),
             made: None,
             described: None,
@@ -458,6 +462,8 @@ fn a_change_that_writes_a_machine_in_place_answers_the_machine_as_it_wrote_it() 
     done(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: String::from("n-open"),
             made: None,
             described: None,

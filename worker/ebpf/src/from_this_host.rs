@@ -1,5 +1,5 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Config, protocol, wrapped};
+use virtax_network_maps::{Config, protocol, scope, wrapped};
 
 use crate::decision::{Decision, Reason};
 use crate::packet::{End, Frame, IPV4, same};
@@ -35,5 +35,12 @@ fn decide(ctx: &TcContext, config: &Config) -> Decision {
             _ => {}
         }
     }
-    deliver::to_net(frame, config, &net, destination, wrapped::NORMAL)
+    deliver::to_net(
+        frame,
+        config,
+        &net,
+        scope::CLUSTER,
+        destination,
+        wrapped::NORMAL,
+    )
 }

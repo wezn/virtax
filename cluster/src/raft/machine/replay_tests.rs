@@ -42,6 +42,8 @@ fn entry(index: u64) -> EntryOf<Types> {
             applies: Some(crate::APPLIES),
         }),
         1 => Kind::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: format!("n{index}"),
             made: None,
             described: None,

@@ -91,6 +91,8 @@ async fn listening(at: SocketAddr) {
 fn network(id: &str) -> Change {
     Change {
         change: Some(change::Change::CreateNetwork(CreateNetwork {
+            extern_: None,
+            own: None,
             id: id.to_owned(),
             made: None,
             described: None,
@@ -836,6 +838,8 @@ fn captured_and_taken() -> Vec<Change> {
     };
     [
         change::Change::CreateNetwork(CreateNetwork {
+            extern_: None,
+            own: None,
             id: String::from("net-1"),
             made: None,
             described: None,

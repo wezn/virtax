@@ -9,7 +9,7 @@ use prost::Message;
 use tonic::{Code, Status};
 use virtax::{
     Bytes, Class, Conflict, Error, Exhausted, Forbidden, Invalid, Limited, Missing, Phase,
-    RulePart, Transport, Unavailable, Unready,
+    RulePart, TargetList, Transport, Unavailable, Unready,
 };
 use virtax_client::api;
 use virtax_cluster_proto as cluster;
@@ -107,6 +107,26 @@ fn table() -> Vec<Sent> {
                     e,
                     Error::Invalid(Invalid::OverLimit {
                         what: Limited::From,
+                        ..
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "a name, a label or a tag is longer than it may be, or there are too many of something",
+            name: "virtax.machine.OverLimit",
+            detail: model::OverLimit {
+                what: model::over_limit::What::Targets.into(),
+            }
+            .encode_to_vec(),
+            shown: &["what targets"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::OverLimit {
+                        what: Limited::Targets,
                         ..
                     })
                 )
@@ -656,10 +676,134 @@ fn table() -> Vec<Sent> {
             code: Code::ResourceExhausted,
             sentence: "no worker has room for the machine",
             name: "virtax.machine.NoRoom",
-            detail: model::NoRoom {}.encode_to_vec(),
+            detail: model::NoRoom { why: None }.encode_to_vec(),
             shown: &[],
             class: Class::Exhausted,
-            is: |e| matches!(e, Error::Exhausted(Exhausted::NoRoom)),
+            is: |e| matches!(e, Error::Exhausted(Exhausted::NoRoom { why: None })),
+        },
+        Sent {
+            code: Code::ResourceExhausted,
+            sentence: "no worker has room for the machine",
+            name: "virtax.machine.NoRoom",
+            detail: model::NoRoom {
+                why: Some("every worker lacks memory".into()),
+            }
+            .encode_to_vec(),
+            shown: &["why every worker lacks memory"],
+            class: Class::Exhausted,
+            is: |e| matches!(e, Error::Exhausted(Exhausted::NoRoom { why: Some(why) }) if why == "every worker lacks memory"),
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "this is not a number a fabric knows a routed network by",
+            name: "virtax.machine.NotAVni",
+            detail: model::NotAVni { vni: 16_777_216 }.encode_to_vec(),
+            shown: &["vni 16777216"],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::NotAVni { vni: 16_777_216 })),
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "this is not a route target",
+            name: "virtax.machine.NotATarget",
+            detail: model::NotATarget {
+                target: "65000-1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["target 65000-1"],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::NotATarget { target }) if target == "65000-1"),
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "a connected network imports at least one route target and exports at least one",
+            name: "virtax.machine.NoTargets",
+            detail: model::NoTargets {
+                missing: model::no_targets::Missing::Export.into(),
+            }
+            .encode_to_vec(),
+            shown: &["missing export"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::NoTargets {
+                        missing: TargetList::Export
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "a connected network needs a range of its own",
+            name: "virtax.machine.NoRangeGiven",
+            detail: model::NoRangeGiven {}.encode_to_vec(),
+            shown: &[],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::NoRangeGiven)),
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "the range of a connected network shares addresses with the addresses the cluster gives its own machines",
+            name: "virtax.machine.InOwnAddresses",
+            detail: model::InOwnAddresses {
+                range: "10.64.1.0/24".into(),
+                addresses: "10.64.0.0/10".into(),
+            }
+            .encode_to_vec(),
+            shown: &["range 10.64.1.0/24", "addresses 10.64.0.0/10"],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::InOwnAddresses { range, .. }) if range == "10.64.1.0/24"),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the network is not connected to anything outside the cluster",
+            name: "virtax.machine.NotConnected",
+            detail: model::NotConnected {
+                network: "net_1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["network net_1"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::NotConnected { network }) if network.as_str() == "net_1"),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the net is on a connected network, which the outside reaches through the fabric it is connected to",
+            name: "virtax.machine.NetConnected",
+            detail: model::NetConnected {
+                machine: "mch_1".into(),
+                net: "fabric".into(),
+            }
+            .encode_to_vec(),
+            shown: &["machine mch_1", "net fabric"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::NetConnected { net, .. }) if net == "fabric"),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the worker the machine is on has no endpoint in the fabric with a session up",
+            name: "virtax.machine.NoEndpointThere",
+            detail: model::NoEndpointThere {
+                node: "worker-1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["node worker-1"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::NoEndpointThere { node }) if node.as_str() == "worker-1"),
+        },
+        Sent {
+            code: Code::PermissionDenied,
+            sentence: "the routed network or one of the route targets is reserved in the cluster's configuration, and no network may name it",
+            name: "virtax.machine.ReservedInTheFabric",
+            detail: model::ReservedInTheFabric {
+                vni: Some(4000),
+                targets: vec!["65000:4000".into()],
+            }
+            .encode_to_vec(),
+            shown: &["vni 4000", "targets 65000:4000"],
+            class: Class::Forbidden,
+            is: |e| matches!(e, Error::Forbidden(Forbidden::ReservedInTheFabric { vni: Some(4000), targets }) if targets == &["65000:4000"]),
         },
         Sent {
             code: Code::ResourceExhausted,

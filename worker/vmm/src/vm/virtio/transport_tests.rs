@@ -127,24 +127,7 @@ fn transport_of(
     failing: &Arc<AtomicBool>,
     memory: GuestMemoryMmap,
 ) -> Transport {
-    let kvm = kvm_ioctls::Kvm::new().expect("KVM");
-    let vm = kvm.create_vm().expect("a VM");
-    #[cfg(target_arch = "x86_64")]
-    vm.create_irq_chip().expect("an interrupt chip");
-    #[cfg(target_arch = "aarch64")]
-    let _interrupts = {
-        use crate::vm::arch;
-
-        let cpus = [vm.create_vcpu(0).expect("a vCPU")];
-        arch::initialize(&vm, &cpus).expect("initialize the vCPU before the GIC");
-        let boot = crate::fitting::Boot::Kernel {
-            kernel: std::path::PathBuf::from("/unused/Image").into(),
-            command_line: String::new(),
-            initramfs: None,
-        };
-        arch::Host::new(&vm, 1, &boot, "transport-test", 1).expect("GICv3 and ITS")
-    };
-    let routes = Arc::new(Routes::new(Arc::new(vm)).expect("routes"));
+    let routes = Arc::new(Routes::new(crate::vm::vm_with_irqchip()).expect("routes"));
     Transport::new(
         label,
         Box::new(Taking {

@@ -29,12 +29,8 @@ pub async fn tell(api: Api, stop: CancellationToken) {
             .table::<ControlApplies>()
             .get(&own)
             .map(|row| *row.applies());
-        let told = virtax_cluster::rules::all_run(&state, virtax_cluster::BUILD)
-            .then_some(virtax_cluster::APPLIES);
-        if recorded.as_deref() == Some(virtax_cluster::BUILD)
-            && (told.is_none() || applies == told)
-            && size.is_none()
-        {
+        let told = Some(virtax_cluster::APPLIES);
+        if recorded.as_deref() == Some(virtax_cluster::BUILD) && applies == told && size.is_none() {
             continue;
         }
         let change = Change::Built(Built {

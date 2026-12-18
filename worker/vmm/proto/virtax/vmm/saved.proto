@@ -15,6 +15,9 @@ message State {
   uint32 possible = 10;
   uint64 growth = 11;
   string assets = 12;
+  // The slots whose device was taken away before the machine let go of it,
+  // and whose eject it still owes: none from a build before.
+  repeated uint32 owed = 13;
 }
 
 enum Architecture {

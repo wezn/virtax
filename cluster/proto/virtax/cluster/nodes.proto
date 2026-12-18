@@ -21,6 +21,23 @@ service Nodes {
   // by a control node that does not lead, to say it in its version answer.
   rpc RaiseDue(RaiseDueRequest) returns (RaiseDueAnswer);
   rpc UsageReports(UsageReportsRequest) returns (UsageReportsAnswer);
+  // What the workers last said of each connected network, as the leader
+  // heard it since it began to lead: asked by a control node that does not
+  // lead, to answer with. Never agreed.
+  rpc Seen(SeenRequest) returns (SeenAnswer);
+}
+
+message SeenRequest {}
+
+message SeenAnswer {
+  repeated NetworkFigures networks = 1;
+}
+
+message NetworkFigures {
+  string network = 1;
+  uint64 learned = 2;
+  uint64 announced = 3;
+  optional uint64 said_ns = 4;
 }
 
 message RaiseDueRequest {}
@@ -106,6 +123,18 @@ message Usage {
   optional uint64 disk_used = 15;
   optional uint64 disk_unpushed = 16;
   optional uint64 disk_cached = 17;
+  // The endpoint of the worker's host in a fabric and its sessions, as its
+  // speaker says now; none on a worker without one.
+  optional EndpointSeen endpoint = 18;
+  // For each connected network, what this worker's host has learned and
+  // announced for it, as its speaker says now.
+  repeated NetworkSeen networks = 19;
+}
+
+message NetworkSeen {
+  string network = 1;
+  uint64 learned = 2;
+  uint64 announced = 3;
 }
 
 message UsageRequest {

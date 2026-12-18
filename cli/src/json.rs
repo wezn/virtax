@@ -50,6 +50,46 @@ mod tests {
     }
 
     #[test]
+    fn a_connected_network_is_keyed_by_its_kind_as_the_sdk_writes_it() {
+        use virtax_machine::proto as model;
+        let network = model::Network {
+            id: "net_c".into(),
+            range: Some("10.200.0.0/24".into()),
+            extern_: Some(model::ExternSeen {
+                kind: Some(model::extern_seen::Kind::Evpn(model::EvpnSeen {
+                    vni: 10042,
+                    import: vec!["65000:10042".into()],
+                    export: vec!["65000:10042".into()],
+                    routes: Some(model::Routes {
+                        learned: 12,
+                        announced: 3,
+                    }),
+                    sessions: Some(model::Sessions { up: 3, of: 4 }),
+                    said: Some(prost_types::Timestamp {
+                        seconds: 1_800_000_000,
+                        nanos: 0,
+                    }),
+                })),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            of(&network, "virtax.machine.Network").value()["extern"],
+            serde_json::json!({
+                "kind": "evpn",
+                "evpn": {
+                    "vni": 10042,
+                    "import": ["65000:10042"],
+                    "export": ["65000:10042"],
+                    "routes": { "learned": 12, "announced": 3 },
+                    "sessions": { "up": 3, "of": 4 },
+                    "said": "2027-01-15T08:00:00Z"
+                }
+            })
+        );
+    }
+
+    #[test]
     fn a_time_is_rfc_3339() {
         let at = Stamp {
             seconds: 1_796_000_592,

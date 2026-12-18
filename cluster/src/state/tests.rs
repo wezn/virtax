@@ -751,6 +751,7 @@ fn the_package_s_generation_is_found_however_it_is_spelled() {
 /// generation of the package, is not scanned.
 const COMPILING_NO_CLUSTER_PROTOS: &[(&str, &str)] = &[
     ("control/bin/build.rs", "the workers' reach protocol"),
+    ("fabric/build.rs", "the fabric speaker's protocol"),
     (
         "guest/init/proto/build.rs",
         "init's and the guest's protocols",

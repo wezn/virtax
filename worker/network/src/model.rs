@@ -21,9 +21,23 @@ pub struct Settings {
     /// worker: a worker sends answers out under no other public address, and
     /// an ingress node asks it to only for public ports in them.
     pub answered_from: Vec<Block>,
+    /// This host's endpoint in a fabric, when it is one: what makes the
+    /// worker send what machines of connected networks send beyond their
+    /// network into the fabric, and take what the fabric sends.
+    pub endpoint: Option<Endpoint>,
     /// Each block of this node's ranges for ports, with the largest TCP
     /// segment a caller may offer a machine through its public ports.
     pub largest_segments: Vec<(Block, u16)>,
+}
+
+/// This host as one of a fabric's tunnel endpoints: the address the fabric
+/// carries for it, the hardware address written as the sender inside what it
+/// wraps for the fabric, and the cards cabled to the fabric's switches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub address: Ipv4Addr,
+    pub router: [u8; 6],
+    pub links: Vec<CardName>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +133,40 @@ impl fmt::Display for NetworkId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Position(pub u64);
 
+/// The number a fabric knows one of its routed networks by: 1 to 16777215.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Vni(u32);
+
+impl Vni {
+    pub fn new(number: u32) -> Result<Self, Error> {
+        match number {
+            1..=virtax_network_maps::scope::MOST => Ok(Self(number)),
+            _ => Err(Error::NotAVni(number)),
+        }
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for Vni {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// The addresses a net has its address in: the cluster's own, or those of
+/// the routed network its network is connected to. Two nets of two scopes
+/// may have one address, and nothing of the one reaches the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum Scope {
+    #[default]
+    Cluster,
+    Evpn(Vni),
+}
+
+/// Every route the packet programs keep, as the cluster's state has them.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Routes {
     pub nets: Vec<NetRoute>,
@@ -129,10 +177,46 @@ pub struct Routes {
     pub nodes: Vec<Ipv4Addr>,
     pub replies: Vec<ReplyRoute>,
     pub public: Vec<PublicRoute>,
+    /// Every connected network of the cluster, whether or not a net of it
+    /// is here.
+    pub connected: Vec<ConnectedRoute>,
+}
+
+impl Routes {
+    /// Whether `other` is these routes but for the positions of the state
+    /// each net was read at: every agreed change of the state moves them all,
+    /// and nothing of the routes changed with it.
+    #[must_use]
+    pub fn same_but_positions(&self, other: &Self) -> bool {
+        self.nets.len() == other.nets.len()
+            && self.nets.iter().zip(&other.nets).all(|(one, two)| {
+                NetRoute {
+                    at: two.at,
+                    ..one.clone()
+                } == *two
+            })
+            && self.hosts == other.hosts
+            && self.services == other.services
+            && self.nodes == other.nodes
+            && self.replies == other.replies
+            && self.public == other.public
+            && self.connected == other.connected
+    }
+}
+
+/// A network connected to a routed network of a fabric: what of the fabric
+/// arrives under that number is taken, and what a net of the network sends
+/// within its range is never sought in the fabric.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedRoute {
+    pub vni: Vni,
+    pub network: NetworkId,
+    pub range: Block,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetRoute {
+    pub scope: Scope,
     pub address: Ipv4Addr,
     pub network: NetworkId,
     pub place: Place,

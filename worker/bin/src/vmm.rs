@@ -115,6 +115,12 @@ pub trait Processes: Send + Sync + 'static {
 
     fn remove_tap(&self, tap: &str);
 
+    /// Whether the tap `tap` is on this host: what tells a worker without
+    /// packet programs of its own that a net is here.
+    fn has_tap(&self, tap: &str) -> bool {
+        Path::new("/sys/class/net").join(tap).exists()
+    }
+
     /// Where the vmms keep the assets they made, gained or were given.
     fn assets(&self) -> PathBuf {
         PathBuf::from(virtax_vmm::assets::CACHE)

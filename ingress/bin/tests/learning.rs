@@ -68,6 +68,8 @@ async fn ingress(common: &Common, at: Ipv4Addr, keep: &Path) -> Up {
 async fn propose(cluster: &Cluster, id: &str) -> Position {
     let change = Change {
         change: Some(change::Change::CreateNetwork(CreateNetwork {
+            extern_: None,
+            own: None,
             id: id.to_owned(),
             made: None,
             described: None,

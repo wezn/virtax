@@ -32,6 +32,7 @@ fn shape_of_everything() -> model::Shape {
             },
             model::Device {
                 kind: Some(model::device::Kind::Net(model::NetDevice {
+                    scope: None,
                     name: "main".into(),
                     network: "net_1".into(),
                     address: Some("10.0.0.2".into()),
@@ -63,6 +64,7 @@ fn shape_of_everything() -> model::Shape {
             },
             model::Device {
                 kind: Some(model::device::Kind::Net(model::NetDevice {
+                    scope: None,
                     name: "out".into(),
                     network: "net_2".into(),
                     address: None,
@@ -251,6 +253,7 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
     }
 
     let network = model::Network {
+        extern_: None,
         id: "net_1".into(),
         name: "n".into(),
         labels: Default::default(),

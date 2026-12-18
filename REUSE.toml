@@ -27,6 +27,7 @@ path = [
   "cluster/proto/**",
   "guest/init/proto/**",
   "machine/**",
+  "fabric/names/**",
   "program/**",
   "guest/program/**",
   "monitoring/**",
@@ -63,6 +64,7 @@ path = [
   "worker/kernel/c/abi.h",
   "worker/kernel/zig/abi.zig",
   "worker/network/maps/**",
+  "fabric/maps/**",
 ]
 SPDX-FileCopyrightText = "2026 Azin Tech Operating Company B.V."
 SPDX-License-Identifier = "GPL-2.0-only OR MIT"

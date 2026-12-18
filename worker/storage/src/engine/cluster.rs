@@ -198,6 +198,12 @@ pub enum Told {
         seen: Option<SeenFile>,
     },
     Dropped(VolumeName),
+    /// The volume is not served here: its live layer, open on this worker,
+    /// is not in the local store, which is new to the server.
+    Behind {
+        volume: VolumeName,
+        live: LayerName,
+    },
     /// Every layer this worker keeps or is putting into the pool: the
     /// cluster frees the places of a memory or state layer it holds that is
     /// not among them.

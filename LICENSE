@@ -7,7 +7,8 @@ own LICENSE file. The full text of the core license follows this summary.
 
    What you build against: the SDKs (sdk/), the vx CLI (cli/), the API and its
    clients (control/api/, client/), the protocol and model crates with their
-   .proto files (cluster/protocol/, cluster/proto/, machine/), the shared
+   .proto files (cluster/protocol/, cluster/proto/, machine/), the names a
+   fabric gives what it carries (fabric/names/), the shared
    program helpers (program/, guest/program/), the dashboards (monitoring/)
    and README.md and CONTRIBUTING.md.
 
@@ -54,8 +55,8 @@ own LICENSE file. The full text of the core license follows this summary.
    release/config-*).
 
    The interface they share with the core (worker/kernel/c/abi.h,
-   worker/kernel/zig/abi.zig and worker/network/maps/) is under GPL-2.0-only OR
-   MIT, so that both sides may build on it.
+   worker/kernel/zig/abi.zig, worker/network/maps/ and fabric/maps/) is under
+   GPL-2.0-only OR MIT, so that both sides may build on it.
 
    Licenses: LICENSES/GPL-2.0-only.txt, LICENSES/MIT.txt
 

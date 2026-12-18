@@ -89,8 +89,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if !disks.is_empty() {
             self.resume_disks(&disks).await?;
         }
-        for (tap, address) in self.nets_of(id, wanted) {
-            if let Err(error) = self.point(id, address, &Toward::Tap(tap)) {
+        for (tap, address, scope) in self.nets_of(id, wanted) {
+            if let Err(error) = self.point(id, scope, address, &Toward::Tap(tap)) {
                 tracing::warn!(%id, %address, "the net's packets do not come here again: {error:#}");
             }
         }

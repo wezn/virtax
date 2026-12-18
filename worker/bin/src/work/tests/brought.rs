@@ -692,3 +692,56 @@ async fn a_volume_followed_for_no_machine_coming_here_is_no_longer_followed_and_
     );
     destination.end().await;
 }
+
+/// A coming machine's layer whose bring the storage server's restart cuts is
+/// ordered again at once, and the machine is expected once it is here.
+#[tokio::test]
+async fn a_layer_whose_bring_a_storage_restart_cuts_is_ordered_again_and_the_machine_is_expected() {
+    let destination = Destination::new().await;
+    destination.here.lock().unwrap().bringing_slowly = true;
+    let expecting = {
+        let mut client = destination.client.clone();
+        tokio::spawn(async move {
+            client
+                .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                    assets: false,
+                    attempt: String::new(),
+                    machine: "m".into(),
+                    from: "worker-0".into(),
+                    built: None,
+                }))
+                .await
+                .map(|_| ())
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while destination.here.lock().unwrap().bring_orders == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the bring is ordered");
+    restart_storage(&destination.here);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    destination.here.lock().unwrap().bringing_slowly = false;
+    let expected = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if destination.holds()
+                && destination.local.state().memory[&destination.layer]
+                    .here
+                    .contains(&NodeName::from("worker-1"))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        destination.here.lock().unwrap().bring_orders >= 2,
+        "the bring was ordered again"
+    );
+    expected.expect("the layer is here once brought again");
+    let _ = tokio::time::timeout(Duration::from_secs(20), expecting).await;
+    destination.end().await;
+}

@@ -1,0 +1,132 @@
+syntax = "proto3";
+
+package virtax.fabric;
+
+// The speaker of a host's endpoint in a fabric, as the worker on the same host
+// tells it what of each connected network is at this host.
+service Speaker {
+  rpc Know(KnowRequest) returns (KnowAnswer);
+  rpc Connect(ConnectRequest) returns (ConnectAnswer);
+  rpc Disconnect(DisconnectRequest) returns (DisconnectAnswer);
+  rpc Hold(HoldRequest) returns (HoldAnswer);
+  rpc Release(ReleaseRequest) returns (ReleaseAnswer);
+  rpc Seen(SeenRequest) returns (SpeakerSeen);
+}
+
+message Evpn {
+  uint32 vni = 1;
+  repeated string import = 2;
+  repeated string export = 3;
+}
+
+message Connected {
+  string network = 1;
+  Evpn evpn = 2;
+  string range = 3;
+  repeated string nets = 4;
+}
+
+message KnowRequest {
+  repeated Connected connected = 1;
+}
+
+message KnowAnswer {
+  uint32 connected = 1;
+}
+
+message ConnectRequest {
+  string network = 1;
+  Evpn evpn = 2;
+  string range = 3;
+  repeated string nets = 4;
+}
+
+message ConnectAnswer {
+  string connected = 1;
+}
+
+message DisconnectRequest {
+  string network = 1;
+}
+
+message DisconnectAnswer {
+  string disconnected = 1;
+}
+
+message HoldRequest {
+  string network = 1;
+  string address = 2;
+}
+
+message HoldAnswer {
+  string announced = 1;
+}
+
+message ReleaseRequest {
+  string network = 1;
+  string address = 2;
+}
+
+message ReleaseAnswer {
+  string withdrawn = 1;
+}
+
+message SeenRequest {}
+
+message LinkSeen {
+  string link = 1;
+  bool up = 2;
+}
+
+// How many blocks of several addresses a link's switch told where the way to a
+// single endpoint is expected: they are passed over, so an endpoint known only
+// by such a block has no way to it.
+message PassedOver {
+  string link = 1;
+  uint32 blocks = 2;
+}
+
+message EndpointSeen {
+  uint32 as = 1;
+  string endpoint = 2;
+  repeated LinkSeen links = 3;
+}
+
+message ConnectedSeen {
+  string network = 1;
+  uint32 learned = 2;
+  // What the speaker announces for the network to any session that is up: its
+  // range and its nets, from its record, whether a session is up or not.
+  uint32 announced = 3;
+}
+
+message SpeakerSeen {
+  EndpointSeen endpoint = 1;
+  repeated ConnectedSeen connected = 2;
+  repeated PassedOver passed_over = 3;
+  // For each link whose session is up, how long it has been up without a break.
+  repeated Held held = 4;
+}
+
+message Held {
+  string link = 1;
+  uint64 seconds = 2;
+}
+
+// The speaker was not told of this network.
+message NotTold {
+  string network = 1;
+}
+
+// What the speaker announces could not be recorded, so nothing of the request
+// changed (status Unavailable): asked again, it may be.
+message NotRecorded {
+  string why = 1;
+}
+
+// A net's address outside its network's range (status InvalidArgument).
+message OutsideRange {
+  string network = 1;
+  string address = 2;
+  string range = 3;
+}

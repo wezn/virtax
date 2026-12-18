@@ -172,6 +172,7 @@ struct Pool {
 
 fn storage_config(directory: &Path, node: &str) -> PathBuf {
     let path = directory.join(format!("{node}.toml"));
+    std::fs::create_dir_all(directory.join(node).join("local")).unwrap();
     std::fs::write(
         &path,
         format!(

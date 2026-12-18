@@ -135,6 +135,28 @@ impl Changes {
     }
 }
 
+/// Joins a backend whose link broke again, as far as can be done without
+/// the device: what it opens is kept in the backend, for the device to start
+/// on, only through `keep`, which keeps nothing once the machine is held:
+/// what was opened is then let go, and the join answers `Held`.
+pub type Rejoin = Arc<dyn Fn(&Keep<'_>) -> Result<(), Unjoined> + Send + Sync>;
+
+/// Runs what keeps a backend's join, unless the machine is held; whether it
+/// ran.
+pub type Keep<'a> = dyn Fn(&mut dyn FnMut()) -> bool + 'a;
+
+/// Why a backend whose link broke is not joined again.
+#[derive(Debug)]
+pub enum Unjoined {
+    /// The device is no longer in the machine: nothing is to be joined.
+    Gone,
+    /// The machine came to be held: what was joined is let go, and it is
+    /// joined at the resume.
+    Held,
+    /// The backend cannot be had yet.
+    Failed(anyhow::Error),
+}
+
 pub trait Backend: Send {
     fn id(&self) -> u16;
     fn class(&self) -> u32;
@@ -146,6 +168,12 @@ pub trait Backend: Send {
     fn quiesce(&mut self) -> anyhow::Result<Positions>;
     fn reset(&mut self);
     fn watch(&mut self, _changes: Changes) {}
+    /// What joins the backend again after its link broke, done off the PCI
+    /// root's lock however long it waits: `None` when joining it again
+    /// waits for nothing.
+    fn rejoiner(&self) -> Option<Rejoin> {
+        None
+    }
     /// Joins a device made before its backend could be had to that backend.
     fn join(&mut self) -> anyhow::Result<()> {
         Ok(())
@@ -982,6 +1010,12 @@ impl Function for Transport {
 
     fn repair(&mut self) {
         Transport::repair(self);
+    }
+
+    fn lose(&mut self) {
+        if self.running() {
+            self.lost = true;
+        }
     }
 
     fn announce(&self) {

@@ -97,8 +97,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             ),
         };
         let told = started.elapsed();
-        for (_, address) in &nets {
-            self.point(id, *address, &Toward::Worker(to.clone()))
+        for (_, address, scope) in &nets {
+            self.point(id, *scope, *address, &Toward::Worker(to.clone()))
                 .with_context(|| format!("its packets are not sent on to {to}"))?;
         }
         lock(&self.redirected).insert(id.clone());
@@ -131,8 +131,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .map(|expected| expected.nets.clone())
             .ok_or_else(|| anyhow!("no machine {id} is on its way here"))?;
         if let (Some(network), Some(connections)) = (&self.parts.network, &request.connections) {
-            let addresses: Vec<std::net::Ipv4Addr> =
-                nets.iter().map(|(_, address)| *address).collect();
+            let addresses: Vec<std::net::Ipv4Addr> = nets
+                .iter()
+                .filter(|(_, _, scope)| *scope == virtax_network::Scope::Cluster)
+                .map(|(_, address, _)| *address)
+                .collect();
             let carried = network
                 .lock()
                 .expect("the network is not poisoned")
@@ -144,8 +147,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .context("its connections are not carried here")?;
             self.carried(&id, carried);
         }
-        for (tap, address) in &nets {
-            self.point(&id, *address, &Toward::Tap(tap.clone()))
+        for (tap, address, scope) in &nets {
+            self.point(&id, *scope, *address, &Toward::Tap(tap.clone()))
                 .context("its packets do not come here")?;
         }
         let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -207,7 +210,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 left_behind_ms: u64::try_from(LEFT_BEHIND.as_millis()).unwrap_or(u64::MAX),
                 addresses: nets
                     .iter()
-                    .map(|(_, address)| address.to_string())
+                    .filter(|(_, _, scope)| *scope == virtax_network::Scope::Cluster)
+                    .map(|(_, address, _)| address.to_string())
                     .collect(),
             }),
         )
@@ -239,14 +243,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     pub(super) fn carried_here(&self, request: &crate::proto::CarryRequest) -> anyhow::Result<u64> {
         let started = Instant::now();
         let id = MachineId::from(request.machine.as_str());
+        let own = self
+            .nets_here(&id)
+            .ok_or_else(|| anyhow!("no machine {id} is on its way here or runs here"))?;
         let Some(network) = &self.parts.network else {
             return Ok(0);
         };
-        let addresses: Vec<std::net::Ipv4Addr> = request
-            .addresses
-            .iter()
-            .filter_map(|address| address.parse().ok())
-            .collect();
+        let addresses = carried_for(&id, &request.from, &request.addresses, &own);
         let connections = request.connections.clone().unwrap_or_default();
         let carried = network
             .lock()
@@ -261,6 +264,25 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         tracing::info!(%id, from = %request.from, flows = connections.public.len() + connections.outside.len(), took_us = took, "the connections of a machine moving here are carried");
         Ok(took)
+    }
+
+    /// The nets of machine `id` as this worker has it: as it expects it while
+    /// it is on its way here, else as the cluster has it placed here; none
+    /// when it is neither.
+    fn nets_here(
+        &self,
+        id: &MachineId,
+    ) -> Option<Vec<(String, std::net::Ipv4Addr, virtax_network::Scope)>> {
+        if let Some(expected) = lock(&self.expecting).get(id) {
+            return Some(expected.nets.clone());
+        }
+        let state = self.parts.cluster.state();
+        let node = self.node();
+        let wanted = state
+            .machines
+            .get(id)
+            .filter(|machine| machine.on.as_ref() == Some(&node))?;
+        Some(self.nets_of(id, wanted))
     }
 
     /// Keeps, with machine `id` on its way here, what carrying its
@@ -278,6 +300,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     pub(super) fn point(
         &self,
         id: &MachineId,
+        scope: virtax_network::Scope,
         address: std::net::Ipv4Addr,
         toward: &Toward,
     ) -> anyhow::Result<()> {
@@ -300,7 +323,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         network
             .lock()
             .expect("the network is not poisoned")
-            .moved(address, &place, at)?;
+            .moved(scope, address, &place, at)?;
         tracing::debug!(%id, %address, "the net is pointed elsewhere");
         Ok(())
     }
@@ -309,14 +332,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// the worker a machine moves to; none without a network.
     pub(super) fn connections_on(
         &self,
-        nets: &[(String, std::net::Ipv4Addr)],
+        nets: &[(String, std::net::Ipv4Addr, virtax_network::Scope)],
     ) -> anyhow::Result<Option<crate::proto::Connections>> {
         let Some(network) = &self.parts.network else {
             return Ok(None);
         };
         let mut network = network.lock().expect("the network is not poisoned");
         let mut all = virtax_network::Connections::default();
-        for (_, address) in nets {
+        for (_, address, _) in nets
+            .iter()
+            .filter(|(_, _, scope)| *scope == virtax_network::Scope::Cluster)
+        {
             let found = network
                 .connections(*address)
                 .context("its connections are not read from this worker's network")?;
@@ -325,6 +351,30 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         Ok(Some(crate::peers::connections_to_wire(&all)))
     }
+}
+
+/// The addresses of `sent` that are nets of the cluster's own among `own`,
+/// the machine's nets as this worker has it: an address another worker sends
+/// with a machine's connections is carried for nothing else.
+pub(super) fn carried_for(
+    id: &MachineId,
+    from: &str,
+    sent: &[String],
+    own: &[(String, std::net::Ipv4Addr, virtax_network::Scope)],
+) -> Vec<std::net::Ipv4Addr> {
+    sent.iter()
+        .filter_map(|address| {
+            let ours = address.parse().ok().filter(|address| {
+                own.iter().any(|(_, net, scope)| {
+                    net == address && *scope == virtax_network::Scope::Cluster
+                })
+            });
+            if ours.is_none() {
+                tracing::warn!(%id, from, address, "an address sent with the machine's connections is none of its nets of the cluster's own here: nothing is carried for it");
+            }
+            ours
+        })
+        .collect()
 }
 
 /// What the tests see of where each worker sends a machine's packets: the

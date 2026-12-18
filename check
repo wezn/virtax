@@ -8,7 +8,11 @@ cd "$(dirname "$0")"
 if [ -z "${VIRTAX_CHECK_STEPS:-}" ]; then
     log=$(mktemp)
     status=$(mktemp)
-    trap 'rm -f "$log" "$status"' EXIT
+    # The installer's root tests that this kernel cannot run (it makes no link of a kind they make) say so here, one
+    # line each, and are counted in the last line: a pass here is not one that ran them.
+    VIRTAX_CHECK_SKIPPED=$(mktemp)
+    export VIRTAX_CHECK_SKIPPED
+    trap 'rm -f "$log" "$status" "$VIRTAX_CHECK_SKIPPED"' EXIT
     if [ -t 1 ]; then export CARGO_TERM_COLOR=always; fi
     { VIRTAX_CHECK_STEPS=1 ./check 2>&1 && echo 0 >"$status" || echo $? >"$status"; } | tee "$log"
     code=$(cat "$status")
@@ -18,7 +22,9 @@ if [ -z "${VIRTAX_CHECK_STEPS:-}" ]; then
     fi
     suites=$(grep -c '^test result: ok\.' "$log" || true)
     tests=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "$log" | awk '{ n += $1 } END { print n + 0 }')
-    echo "check: PASSED: the whole ./check ran to its end: every step, $suites Rust test suites ($tests tests) among them"
+    skipped=$(grep -c '^SKIPPED ' "$VIRTAX_CHECK_SKIPPED" || true)
+    kinds=$(sed -n 's/.*makes no link of the kinds \([^;]*\);.*/\1/p' "$VIRTAX_CHECK_SKIPPED" | tr ',' '\n' | tr -d ' ' | sort -u | paste -sd, -)
+    echo "check: PASSED: the whole ./check ran to its end: every step, $suites Rust test suites ($tests tests) among them$([ "$skipped" = 0 ] || echo "; $skipped installer root tests SKIPPED for want of a link kind ($kinds): worker/kernel/try/in-stock-vm runs them")"
     exit 0
 fi
 
@@ -55,6 +61,9 @@ worker/try/rollout-control-record-test
 worker/try/rollout-gate-test
 worker/try/rollout-large-test
 worker/try/rollout-lists-test
+worker/try/rollout-speaker-test
+worker/try/rollout-rules-test
+worker/try/rollout-controls-test
 worker/try/behind-test
 worker/try/control-round-trip-test
 worker/try/nightly/architecture-test
@@ -74,6 +83,7 @@ release/published-files
 cargo build --workspace
 cargo clippy --workspace --all-targets
 cargo clippy --package virtax-cluster --features counted --all-targets
+cargo clippy --package virtax-install --features try --all-targets
 CC_aarch64_apple_darwin="$PWD/release/zig-macos-cc" AR_aarch64_apple_darwin="$PWD/release/zig-macos-ar" \
     cargo clippy --target aarch64-apple-darwin --package virtax-cli --package virtax-install
 cargo test --workspace
@@ -81,7 +91,15 @@ built=$(cargo test --package virtax-network --no-run --message-format=json)
 for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
     sudo -n "$tests" --ignored
 done
+# Every packet program of the worker and of the ingress loads in each stock kernel
+# virtax supports, 6.8 and 24.04's 6.17 and 7.0: a verifier that counts otherwise
+# refuses it here, not on a host.
+worker/kernel/try/in-stock-vm programs
 built=$(cargo test --package virtax-worker --bin virtax-worker --no-run --message-format=json)
+for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
+    sudo -n "$tests" --ignored as_root
+done
+built=$(cargo test --package virtax-fabric --lib --no-run --message-format=json)
 for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
     sudo -n "$tests" --ignored as_root
 done
@@ -97,6 +115,13 @@ test -n "$found"
 for tests in $found; do
     sudo -n "$tests" --ignored as_root
 done
+worker=$(cargo build --package virtax-worker --bin virtax-worker --message-format=json | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+test -n "$worker"
+built=$(cargo test --package virtax-install --bin virtax-install --no-run --message-format=json)
+for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
+    sudo -n env VIRTAX_WORKER="$worker" VIRTAX_CHECK_SKIPPED="${VIRTAX_CHECK_SKIPPED:-}" "$tests" --ignored as_root
+done
+[ ! -s "${VIRTAX_CHECK_SKIPPED:-/dev/null}" ] || cat "$VIRTAX_CHECK_SKIPPED"
 cargo test --release --package virtax-console
 for mib in 128 512 2048; do
     VIRTAX_BOUND_MIB=$mib cargo test --release --package virtax-storage --test engine -- --exact bound::a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at_every_instant

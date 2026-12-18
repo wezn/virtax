@@ -28,12 +28,6 @@ pub use follow::{Followed, Released, Tail};
 
 type Slot = Arc<Mutex<Option<Arc<Disk>>>>;
 
-enum Warm {
-    Ordered,
-    UntilResumed,
-    Attach,
-}
-
 const CHUNKS_EVERY: Duration = Duration::from_secs(10);
 /// What a warm read of a frozen layer from the pool before opening it, with
 /// the engine's leave to hold it until the layer is opened.
@@ -128,6 +122,14 @@ impl fmt::Display for InUse {
             InUse::Brought => "being brought from the pool",
         })
     }
+}
+
+/// What a Drop is for, which decides a volume this server does not serve:
+/// a removal of its machine lets it go, anything else leaves it refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropFor {
+    Stop,
+    Removal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,6 +433,116 @@ impl Engine {
         Ok(warm)
     }
 
+    /// Takes `identity` as the local store's: from then on a live layer
+    /// it refused, or one open here that is not in a new store, whatever the
+    /// pool has of it, is not served.
+    pub fn keep_identity(&self, identity: Arc<crate::identity::Identity>) {
+        let _ = self.shared.identity.set(identity);
+    }
+
+    /// A worker ordered the store named `id` known, with the volumes the
+    /// record has open on it: while the store is new, each that is not open
+    /// here and whose live layer is not in the store is not
+    /// served from then on. Answers whether `id` is this store's, which is
+    /// then no longer new.
+    pub fn known_store(&self, id: &str, volumes: &[VolumeName]) -> Result<bool, EngineError> {
+        let Some(identity) = self.shared.identity.get() else {
+            return Ok(false);
+        };
+        if identity.id() != id {
+            return Ok(false);
+        }
+        if identity.fresh() {
+            for volume in volumes {
+                self.refuse_if_not_held(identity, volume)?;
+            }
+        }
+        identity.known(id).map_err(|source| EngineError::Io {
+            what: String::from("keeping the store's identity"),
+            source,
+        })
+    }
+
+    fn refuse_if_not_held(
+        &self,
+        identity: &crate::identity::Identity,
+        volume: &VolumeName,
+    ) -> Result<(), EngineError> {
+        if self.disk(volume).is_some() {
+            return Ok(());
+        }
+        let (record, segments) = match self.shared.cluster.volume(volume) {
+            Ok(found) => found,
+            Err(Asking::No(_)) => return Ok(()),
+            Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
+        };
+        self.refuse_unless_held(identity, volume, &record, &segments)
+            .map(drop)
+    }
+
+    /// The live layer of `volume` a store new to this server does not serve:
+    /// the record has it open here, not left by another worker, with no local
+    /// record of it and no map of it in the pool. None when the store is not
+    /// new or the layer is refused already.
+    fn not_served_here(
+        &self,
+        identity: &crate::identity::Identity,
+        record: &super::cluster::Volume,
+        segments: &[Segment],
+    ) -> Result<Option<LayerName>, EngineError> {
+        let Some(live) = record.chain.live.clone() else {
+            return Ok(None);
+        };
+        let open_here = record.open.as_ref() == Some(&self.shared.pools.node);
+        if !identity.fresh()
+            || !open_here
+            || record.left.is_some()
+            || identity.is_behind(&live)
+            || LayerStore::exists(&self.shared.layers_root, live.as_str())
+        {
+            return Ok(None);
+        }
+        let any = AnyLayer::Disk(live.clone());
+        if !self
+            .shared
+            .pools
+            .find(&any, segments)?
+            .map_writers
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(Some(live))
+    }
+
+    /// Refuses `volume`, not warm here, from then on, when the store is new
+    /// to this server and does not serve its live layer (see
+    /// [`Self::not_served_here`]); tells the worker so. Answers the live layer
+    /// refused.
+    fn refuse_unless_held(
+        &self,
+        identity: &crate::identity::Identity,
+        volume: &VolumeName,
+        record: &super::cluster::Volume,
+        segments: &[Segment],
+    ) -> Result<Option<LayerName>, EngineError> {
+        let Some(live) = self.not_served_here(identity, record, segments)? else {
+            return Ok(None);
+        };
+        tracing::error!(%volume, layer = %live, store = identity.id(), "a live layer the volume's record has open on this worker is not in this store, which is new to this server: what the pool has of it may lack its newest writes, so it is not served here");
+        identity
+            .refuse(volume, &live)
+            .map_err(|source| EngineError::Io {
+                what: String::from("keeping the store's identity"),
+                source,
+            })?;
+        self.shared.tell(Told::Behind {
+            volume: volume.clone(),
+            live: live.clone(),
+        });
+        Ok(Some(live))
+    }
+
     /// The layer the writes of `volume`, warm here, go to.
     pub fn live_of(&self, volume: &VolumeName) -> Option<LayerName> {
         self.disk(volume)?
@@ -475,11 +587,7 @@ impl Engine {
     }
 
     pub fn warm(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
-        self.warm_as(volume, Warm::Ordered)
-    }
-
-    pub(crate) fn warm_for_attach(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
-        self.warm_as(volume, Warm::Attach)
+        self.warm_as(volume, false)
     }
 
     /// Warms `volume` for a machine on its way here that has not run here: a
@@ -487,10 +595,10 @@ impl Engine {
     /// one taken over is, and nothing of it is given back. A volume warm here
     /// already is answered as it is.
     pub fn warm_until_resumed(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
-        self.warm_as(volume, Warm::UntilResumed)
+        self.warm_as(volume, true)
     }
 
-    fn warm_as(&self, volume: &VolumeName, how: Warm) -> Result<Arc<Disk>, EngineError> {
+    fn warm_as(&self, volume: &VolumeName, until_resumed: bool) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -518,9 +626,14 @@ impl Engine {
             });
         }
         let mut chain = record.chain.clone();
+        // A live layer made here and now is new by construction: nothing of
+        // it was ever in a store this server had, and a store new to it does
+        // not refuse it.
+        let mut made_here = false;
         if let Some(live) = &record.chain.live
             && self.froze_here(live, &segments)?
         {
+            made_here = true;
             let fresh = fresh_live(volume);
             tracing::warn!(%volume, layer = %live, %fresh, "this worker froze the volume's live layer and the cluster did not hear of it; it is told again");
             self.shared.tell(Told::Frozen {
@@ -543,8 +656,10 @@ impl Engine {
                 name,
                 record.left.as_ref(),
                 &segments,
-                matches!(how, Warm::UntilResumed),
-                record.open.as_ref() == Some(&self.shared.pools.node) && record.left.is_none(),
+                until_resumed,
+                record.open.as_ref() == Some(&self.shared.pools.node)
+                    && record.left.is_none()
+                    && !made_here,
             )?),
             None => None,
         };
@@ -566,17 +681,6 @@ impl Engine {
             "a volume is warm"
         );
         *slot = Some(Arc::clone(&disk));
-        // After a restart a running VMM can reopen the disk without a
-        // worker's Warm order. Record that first open on the link, so even
-        // a worker that reconnects later knows which layer to freeze.
-        // Tell it under the slot lock, before a freeze or drop can pass it.
-        if matches!(how, Warm::Attach) {
-            self.shared.tell(Told::Warm {
-                volume: volume.clone(),
-                live: chain.live,
-                held: disk.held(),
-            });
-        }
         drop(slot);
         drop(opening);
         self.unfollow(volume);
@@ -969,6 +1073,20 @@ impl Engine {
             .ok()
             .and_then(|seen| *seen)
             .map(|(free, kept, band, at)| (free, kept, band, at.elapsed()))
+    }
+
+    /// Runs `hook` between an order's first look at the store's marks and
+    /// its second, for a test that has a KnownStore come between them.
+    #[cfg(feature = "testing")]
+    pub fn between_store_reads(
+        &self,
+        hook: impl Fn(&crate::identity::Identity) + Send + Sync + 'static,
+    ) {
+        *self
+            .shared
+            .between_store_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
     /// Holds every live layer's cleaning, or lets it go on, for a test that
@@ -1496,6 +1614,13 @@ impl Engine {
             return Ok(layer);
         }
         self.refuse_while_held(volume, name)?;
+        let identity = self.shared.identity.get();
+        if identity.is_some_and(|identity| identity.is_behind(name)) {
+            return Err(EngineError::Behind {
+                volume: volume.clone(),
+                layer: name.clone(),
+            });
+        }
         let any = AnyLayer::Disk(name.clone());
         let found = self.shared.pools.find(&any, segments)?;
         if let Some(by) = found.map_writers.values().next() {
@@ -1510,7 +1635,40 @@ impl Engine {
             .keys()
             .next_back()
             .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
-        let fits = match LayerStore::exists(&self.shared.layers_root, name.as_str()) {
+        let recorded = LayerStore::exists(&self.shared.layers_root, name.as_str());
+        if let Some(identity) = identity {
+            self.shared.between_store_reads(identity);
+        }
+        if let Some(identity) = identity
+            && identity.fresh()
+            && open_here
+            && !recorded
+        {
+            tracing::error!(%volume, layer = %name, store = identity.id(), "a live layer the volume's record has open on this worker is not in this store, which is new to this server: what the pool has of it may lack its newest writes, so it is not served here");
+            identity
+                .refuse(volume, name)
+                .map_err(|source| EngineError::Io {
+                    what: String::from("keeping the store's identity"),
+                    source,
+                })?;
+            self.shared.tell(Told::Behind {
+                volume: volume.clone(),
+                live: name.clone(),
+            });
+            return Err(EngineError::Behind {
+                volume: volume.clone(),
+                layer: name.clone(),
+            });
+        }
+        // A KnownStore since the first look marks the layer before the store
+        // is no longer new: read again, past the pool's answer.
+        if identity.is_some_and(|identity| identity.is_behind(name)) {
+            return Err(EngineError::Behind {
+                volume: volume.clone(),
+                layer: name.clone(),
+            });
+        }
+        let fits = match recorded {
             true => self.local_store_fits(name, &found, true),
             false => Err("it has no record".to_owned()),
         };
@@ -1728,7 +1886,21 @@ impl Engine {
         }
     }
 
+    /// Drops `volume` for a stop of its machine: see [`Self::drop_volume_for`].
     pub fn drop_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
+        self.drop_volume_for(volume, DropFor::Stop)
+    }
+
+    /// Freezes what `volume` holds whole into the pool and lets it go. A
+    /// volume this server does not serve, its live layer not in its store,
+    /// is let go without opening it for a removal of its machine, and
+    /// refused for anything else, whether KnownStore refused it before or
+    /// it would refuse it now: the worker keeps such a disk held.
+    pub fn drop_volume_for(
+        &self,
+        volume: &VolumeName,
+        dropping: DropFor,
+    ) -> Result<(), EngineError> {
         if self.disk(volume).is_none() && self.is_followed(volume) {
             tracing::info!(%volume, "a volume this worker only follows is let go as it is: it is not opened here and nothing of it is frozen here; its follow is left to the worker");
             self.shared.tell(Told::Dropped(volume.clone()));
@@ -1754,6 +1926,51 @@ impl Engine {
                 });
                 self.shared.tell(Told::Dropped(volume.clone()));
                 return Ok(());
+            }
+            if let Some(identity) = self.shared.identity.get() {
+                let marked = || {
+                    record
+                        .chain
+                        .live
+                        .clone()
+                        .filter(|live| identity.is_behind(live))
+                };
+                let not_served = match marked() {
+                    Some(live) => Some(live),
+                    None => {
+                        self.shared.between_store_reads(identity);
+                        let refused = match dropping {
+                            DropFor::Stop => {
+                                self.refuse_unless_held(identity, volume, &record, &segments)?
+                            }
+                            DropFor::Removal => {
+                                self.not_served_here(identity, &record, &segments)?
+                            }
+                        };
+                        // A KnownStore between the two looks marks the layer
+                        // before the store is no longer new: read again.
+                        refused.or_else(marked)
+                    }
+                };
+                match (dropping, not_served) {
+                    (DropFor::Removal, Some(live)) => {
+                        tracing::info!(%volume, layer = %live, "a volume not served here, its live layer not in this store, is dropped without opening it: its machine is removed");
+                        self.shared.tell(Told::Dropped(volume.clone()));
+                        return Ok(());
+                    }
+                    (DropFor::Stop, Some(live)) => {
+                        tracing::warn!(%volume, layer = %live, "a Drop not for a removal of a volume not served here is refused: the disk stays held on this worker until its machine is removed");
+                        self.shared.tell(Told::Behind {
+                            volume: volume.clone(),
+                            live: live.clone(),
+                        });
+                        return Err(EngineError::Behind {
+                            volume: volume.clone(),
+                            layer: live,
+                        });
+                    }
+                    (_, None) => {}
+                }
             }
             let open_here = record.open.as_ref() == Some(&self.shared.pools.node);
             let left_here = record

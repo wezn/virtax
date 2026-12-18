@@ -1,10 +1,8 @@
 [Unit]
 Description=Virtax worker node
-# PartOf preserves explicit stops and restarts. A failed Requires job
-# would cancel worker startup before its own restart policy could run.
-PartOf=virtax-storage.service
-After=network-online.target virtax-storage.service
 Wants=network-online.target virtax-storage.service
+After=network-online.target virtax-storage.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -14,13 +12,15 @@ EnvironmentFile=/etc/virtax/worker.env
 RuntimeDirectory=virtax/vmm
 RuntimeDirectoryPreserve=yes
 StateDirectory=virtax/worker
-# Let this service retry if storage starts before its network is ready.
-ExecStartPre=/usr/bin/systemctl is-active --quiet virtax-storage.service
+# Waits for a live storage server: its unit active, not only its sockets, which a server killed hard leaves behind.
+ExecStartPre=/bin/sh -c 'for _ in $(seq 1 300); do systemctl is-active --quiet virtax-storage.service && [ -S /run/virtax/storage/link.sock ] && [ -S /run/virtax/storage/blocks.sock ] && exit 0; sleep 0.1; done; echo "the worker waits for its storage server, which has not made its sockets in 30 seconds: journalctl -u virtax-storage.service says why" >&2; exit 1'
 ExecStartPre=/sbin/modprobe virtax_host
 ExecStart=/usr/local/bin/virtax-worker --config /etc/virtax/worker.toml --pools /etc/virtax/storage.toml --link /run/virtax/storage/link.sock --blocks /run/virtax/storage/blocks.sock --vmm /usr/local/bin/virtax-vmm --vmms /run/virtax/vmm --held /var/lib/virtax/worker/held.json --kernel /usr/share/virtax/guest/bzImage --firmware /usr/share/virtax/guest/firmware.fd --assets /usr/share/virtax/guest/assets --library ${VIRTAX_GUEST_LIBRARY} --taps virtax-x --network $VIRTAX_WORKER_ARGS
 KillMode=process
 Restart=on-failure
 RestartSec=2s
+RestartSteps=10
+RestartMaxDelaySec=60s
 TimeoutStopSec=60s
 LimitNOFILE=1048576
 LimitMEMLOCK=infinity

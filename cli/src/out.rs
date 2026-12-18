@@ -530,10 +530,15 @@ fn render_table(table: &Table, stream: Stream) -> String {
     let last = widths.len().saturating_sub(1);
     let line = |values: Vec<String>, styles: &dyn Fn(usize, &str) -> String| -> String {
         let mut text = String::new();
-        for (column, value) in values.iter().enumerate() {
+        let filled = values
+            .iter()
+            .rposition(|value| !value.is_empty())
+            .unwrap_or(0)
+            .min(last);
+        for (column, value) in values.iter().enumerate().take(filled + 1) {
             let width = widths.get(column).copied().unwrap_or(0);
             text.push_str(&styles(column, value));
-            if column < last {
+            if column < filled {
                 text.push_str(&" ".repeat(width.saturating_sub(value.chars().count()) + 2));
             }
         }
@@ -724,6 +729,23 @@ mod tests {
         let styled = render(&View::Item(item), Stream::styled(20));
         assert!(styled.starts_with("          \x1b[1mID\x1b[0m: \x1b[35mm-1\x1b[0m\n"));
         assert!(styled.contains("When it ends\x1b[0m: 2026-11-30 14:03:12Z\n"));
+    }
+
+    #[test]
+    fn a_row_ends_at_its_last_value_and_keeps_that_value_whole() {
+        let table = Table {
+            headings: vec!["ID", "NAME", "NOTE"],
+            rows: vec![
+                vec!["a".into(), "one".into(), Shown::None],
+                vec!["b".into(), Shown::None, Shown::None],
+                vec!["c".into(), "three".into(), "ends in spaces  ".into()],
+            ],
+            empty: "None.",
+        };
+        assert_eq!(
+            render(&View::Table(table), Stream::plain()),
+            "ID  NAME   NOTE\na   one\nb\nc   three  ends in spaces  \n"
+        );
     }
 
     #[test]

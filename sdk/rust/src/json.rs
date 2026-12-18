@@ -15,7 +15,7 @@ use crate::machine::{
     Block, CalledOff, Device, Egress, Ended, EnvValue, Inside, Machine, Most, Net, Ports, Rule,
     SecretFile, SecretRef, Shape, UsesService, Wanted,
 };
-use crate::network::Network;
+use crate::network::{EvpnSeen, ExternSeen, Network};
 use crate::point::{Point, PointDisk, PointState};
 use crate::ports::{Held, PublicPort, Range, Target};
 use crate::registry::RegistryCredential;
@@ -347,6 +347,55 @@ impl Serialize for Network {
         out.field("tags", &self.tags)?;
         out.maybe("made", self.made.map(Time))?;
         out.maybe("range", self.range.as_ref())?;
+        out.maybe("extern", self.r#extern.as_ref())?;
+        out.end()
+    }
+}
+
+impl Serialize for ExternSeen {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        match self {
+            Self::Evpn(evpn) => {
+                out.field("kind", "evpn")?;
+                out.field("evpn", evpn)?;
+            }
+            Self::Unknown => out.field("kind", "unknown")?,
+        }
+        out.end()
+    }
+}
+
+impl Serialize for EvpnSeen {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Routes(u64, u64);
+        impl Serialize for Routes {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut out = object(serializer)?;
+                out.field("learned", &self.0)?;
+                out.field("announced", &self.1)?;
+                out.end()
+            }
+        }
+        struct Sessions(u32, u32);
+        impl Serialize for Sessions {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut out = object(serializer)?;
+                out.field("up", &self.0)?;
+                out.field("of", &self.1)?;
+                out.end()
+            }
+        }
+        let mut out = object(serializer)?;
+        out.field("vni", &self.vni)?;
+        out.field("import", &self.import)?;
+        out.field("export", &self.export)?;
+        out.field(
+            "routes",
+            &Routes(self.routes.learned, self.routes.announced),
+        )?;
+        out.field("sessions", &Sessions(self.sessions.up, self.sessions.of))?;
+        out.maybe("said", self.said.map(Time))?;
         out.end()
     }
 }
@@ -395,7 +444,12 @@ impl Serialize for Error {
             Self::Invalid(failure) => invalid(failure, &mut out)?,
             Self::Missing(failure) => missing(failure, &mut out)?,
             Self::Conflict(failure) => conflict(failure, &mut out)?,
-            Self::Exhausted(Exhausted::NoRoom | Exhausted::PoolFull | Exhausted::Other { .. })
+            Self::Exhausted(Exhausted::NoRoom { why }) => out.maybe("why", why.as_ref())?,
+            Self::Forbidden(Forbidden::ReservedInTheFabric { vni, targets }) => {
+                out.maybe("vni", vni.as_ref())?;
+                out.field("targets", targets)?
+            }
+            Self::Exhausted(Exhausted::PoolFull | Exhausted::Other { .. })
             | Self::Forbidden(
                 Forbidden::Unproven | Forbidden::NeedsPerson | Forbidden::Other { .. },
             )
@@ -507,7 +561,12 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
         Invalid::NotASpan { held_still_at_most } => {
             out.field("heldStillAtMost", held_still_at_most)
         }
-        Invalid::NotInAddresses { range, addresses } => {
+        Invalid::NotAVni { vni } => out.field("vni", vni),
+        Invalid::NotATarget { target } => out.field("target", target),
+        Invalid::NoTargets { missing } => out.field("missing", missing),
+        Invalid::NoRangeGiven => Ok(()),
+        Invalid::InOwnAddresses { range, addresses }
+        | Invalid::NotInAddresses { range, addresses } => {
             out.field("range", range)?;
             out.field("addresses", addresses)
         }
@@ -610,7 +669,14 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
         }
         Conflict::Mismatch { device } => out.field("device", device),
         Conflict::AddressTaken { address } => out.field("address", address),
-        Conflict::NetworkInUse { network } => out.field("network", network),
+        Conflict::NetworkInUse { network } | Conflict::NotConnected { network } => {
+            out.field("network", network)
+        }
+        Conflict::NetConnected { machine, net } => {
+            out.field("machine", machine)?;
+            out.field("net", net)
+        }
+        Conflict::NoEndpointThere { node } => out.field("node", node),
         Conflict::NoInit { machine } => out.field("machine", machine),
         Conflict::BootBlockStays { block } => out.field("block", block),
         Conflict::NotDrained { node } => out.field("node", node),

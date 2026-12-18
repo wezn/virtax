@@ -70,6 +70,7 @@ fn s(text: &str) -> String {
 fn net(network: &str, address: &str) -> model::Device {
     model::Device {
         kind: Some(model::device::Kind::Net(model::NetDevice {
+            scope: None,
             name: s("eth0"),
             network: s(network),
             address: Some(s(address)),
@@ -124,6 +125,7 @@ async fn a_given_address_no_net_may_have_is_refused_on_create_and_plug() {
     let mut m = MachineClient::with_interceptor(bench.api.clone(), bench.proof.clone());
     let ranged = n
         .create(network::CreateRequest {
+            extern_: None,
             described: None,
             range: Some(s(RANGE)),
         })
@@ -133,6 +135,7 @@ async fn a_given_address_no_net_may_have_is_refused_on_create_and_plug() {
         .id;
     let plain = n
         .create(network::CreateRequest {
+            extern_: None,
             described: None,
             range: None,
         })

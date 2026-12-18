@@ -120,7 +120,7 @@ telemetry_of_common() {
 
 identity() {
     local node=$1 directory=$remote/run/$1
-    mkdir -p "$directory/storage" "$directory/work"
+    mkdir -p "$directory/storage" "$directory/work" "$directory/local"
     (umask 077 && : >"$directory/storage.toml")
     {
         echo "node = \"$node\""

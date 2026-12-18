@@ -1,4 +1,6 @@
-use aya_ebpf::bindings::{BPF_F_MARK_MANGLED_0, BPF_F_PSEUDO_HDR};
+use aya_ebpf::EbpfContext;
+use aya_ebpf::bindings::{__sk_buff, BPF_F_MARK_MANGLED_0, BPF_F_PSEUDO_HDR};
+use aya_ebpf::helpers::{bpf_skb_load_bytes, bpf_skb_store_bytes};
 use aya_ebpf::programs::TcContext;
 use virtax_network_maps::{Address, Back, FlowKey, Hardware, PortKey, protocol};
 
@@ -188,6 +190,8 @@ const SYN: u8 = 0x02;
 const ACK: u8 = 0x10;
 const OPTIONS: usize = 20;
 const LONGEST_OPTIONS: usize = 40;
+/// The stack the options are read onto: a power of two above the longest.
+const ROOM: usize = 64;
 const END_OF_OPTIONS: u8 = 0;
 const NO_OPERATION: u8 = 1;
 const SEGMENT_SIZE: u8 = 2;
@@ -199,8 +203,14 @@ impl Flow {
     /// receiver takes the last offer, so each is capped. The walk reads the
     /// options as the receiver does and stops at the first that does not lie
     /// wholly inside them, leaving it and what follows as they came. Any
-    /// other packet, and an opening that offers no largest segment, is left
-    /// as it is.
+    /// other packet, an opening that offers no largest segment, and one cut
+    /// short of the options its header counts are left as they are.
+    ///
+    /// The options are read once onto the stack, walked and capped there,
+    /// and written back whole with one change to the checksum: a walk that
+    /// called into the kernel at each option had the verifier go through the
+    /// rest of the program once for each way through the options, which
+    /// 7.0's verifier counts past its million instructions.
     pub fn cap_segment(&self, ctx: &TcContext, cap: u16) -> Result<(), ()> {
         if !matches!(self.transport, Transport::Tcp) {
             return Ok(());
@@ -214,64 +224,93 @@ impl Flow {
         let options = (usize::from(length >> 4) * 4)
             .saturating_sub(OPTIONS)
             .min(LONGEST_OPTIONS);
-        let mut at = 0;
-        let mut steps = 0;
-        while steps < LONGEST_OPTIONS && at < options {
-            steps += 1;
-            let offset = self.start + OPTIONS + at;
-            let Ok(kind) = ctx.load::<u8>(offset) else {
-                return Ok(());
-            };
-            match kind {
-                END_OF_OPTIONS => return Ok(()),
-                NO_OPERATION => {
-                    at += 1;
-                    continue;
-                }
-                _ => {}
-            }
-            if at + 2 > options {
-                return Ok(());
-            }
-            let Ok(length) = ctx.load::<u8>(offset + 1) else {
-                return Ok(());
-            };
-            let length = usize::from(length);
-            if length < 2 || at + length > options {
-                return Ok(());
-            }
-            if kind == SEGMENT_SIZE && length == usize::from(SEGMENT_SIZE_LENGTH) {
-                self.cap_offer(ctx, offset + 2, at % 2, cap)?;
-            }
-            at += length;
-        }
-        Ok(())
-    }
-
-    /// Lowers the offer whose value lies at `value`, at an odd place in the
-    /// header when `odd` is 1, to `cap` when it offers more.
-    fn cap_offer(&self, ctx: &TcContext, value: usize, odd: usize, cap: u16) -> Result<(), ()> {
-        let Ok(offered) = ctx.load::<[u8; 2]>(value) else {
+        if options == 0 {
             return Ok(());
+        }
+        // The verifier sees the length the kernel is asked for between 1
+        // and the array's size: the check above it does not follow through
+        // a register the compiler spilled.
+        let asked = ((core::hint::black_box(options) - 1) & (ROOM - 1)) + 1;
+        let mut bytes = [0u8; ROOM];
+        // SAFETY: the context is the program's own skb, and the stack array takes the at most ROOM bytes asked for.
+        let read = unsafe {
+            bpf_skb_load_bytes(
+                ctx.as_ptr().cast(),
+                (self.start + OPTIONS) as u32,
+                bytes.as_mut_ptr().cast(),
+                asked as u32,
+            )
         };
-        if u16::from_be_bytes(offered) <= cap {
+        if read != 0 {
             return Ok(());
         }
         let capped = cap.to_be_bytes();
-        // The checksum sums the header in two-byte words: an offer at an odd
-        // place straddles two, as its bytes swapped would lie.
-        let (old, new) = match odd {
-            0 => (offered, capped),
-            _ => ([offered[1], offered[0]], [capped[1], capped[0]]),
+        let mut change = 0u32;
+        let mut changed = false;
+        // Each place in turn, the next option's start among them: the
+        // verifier sees each place as a constant, and few ways of reaching it.
+        let mut next = 0;
+        let mut at = 0;
+        while at < LONGEST_OPTIONS {
+            if at >= options {
+                break;
+            }
+            if at == next {
+                let kind = bytes[at];
+                if kind == END_OF_OPTIONS {
+                    break;
+                }
+                if kind == NO_OPERATION {
+                    next = at + 1;
+                } else {
+                    if at + 2 > options {
+                        break;
+                    }
+                    let length = usize::from(bytes[at + 1]);
+                    if length < 2 || at + length > options {
+                        break;
+                    }
+                    if kind == SEGMENT_SIZE && length == usize::from(SEGMENT_SIZE_LENGTH) {
+                        let offered = [bytes[at + 2], bytes[at + 3]];
+                        if u16::from_be_bytes(offered) > cap {
+                            // The checksum sums the header in two-byte words:
+                            // an offer at an odd place straddles two, as its
+                            // bytes swapped would lie.
+                            let (old, new) = match at % 2 {
+                                0 => (offered, capped),
+                                _ => ([offered[1], offered[0]], [capped[1], capped[0]]),
+                            };
+                            change += u32::from(!u16::from_ne_bytes(old))
+                                + u32::from(u16::from_ne_bytes(new));
+                            bytes[at + 2] = capped[0];
+                            bytes[at + 3] = capped[1];
+                            changed = true;
+                        }
+                    }
+                    next = at + length;
+                }
+            }
+            at += 1;
+        }
+        if !changed {
+            return Ok(());
+        }
+        // SAFETY: the context is the program's own skb, and the options are a live stack array of at least the length given.
+        let stored = unsafe {
+            bpf_skb_store_bytes(
+                ctx.as_ptr().cast::<__sk_buff>(),
+                (self.start + OPTIONS) as u32,
+                bytes.as_ptr().cast(),
+                asked as u32,
+                0,
+            )
         };
-        ctx.l4_csum_replace(
-            self.start + TCP_CHECKSUM,
-            u64::from(u16::from_ne_bytes(old)),
-            u64::from(u16::from_ne_bytes(new)),
-            PORT_SIZE,
-        )
-        .map_err(|_| ())?;
-        ctx.store(value, &capped, 0).map_err(|_| ())
+        if stored != 0 {
+            return Err(());
+        }
+        // With no size, the checksum takes `change` as the difference made.
+        ctx.l4_csum_replace(self.start + TCP_CHECKSUM, 0, u64::from(change), 0)
+            .map_err(|_| ())
     }
 }
 

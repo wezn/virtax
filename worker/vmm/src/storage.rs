@@ -15,12 +15,19 @@ use virtax_storage::{AttachRequest, DetachRequest};
 /// volume go: past it the vmm goes on, and its end closes the volume's link.
 pub const DETACH_BOUND: Duration = Duration::from_secs(10);
 
+/// The longest a vmm waits for the storage server to answer an attach: past
+/// it the attach is unreachable. A pause never waits on an attach, so this
+/// bounds only how long a block stays unjoined, and a resume, on a storage
+/// server that is wedged.
+pub const ATTACH_BOUND: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct Storage {
     client: StorageClient<GrpcClientService<Channel>>,
     vhost: PathBuf,
     runtime: Handle,
     detach_bound: Duration,
+    attach_bound: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +66,12 @@ impl Lease {
     pub fn volume(&self) -> &VolumeName {
         &self.volume
     }
+
+    /// The number the storage server answered this attachment with: 0 from
+    /// one of the build before, whose detach then names no attachment.
+    pub fn attachment(&self) -> u64 {
+        self.attachment
+    }
 }
 
 fn wait<F>(runtime: &Handle, future: F) -> F::Output
@@ -94,6 +107,7 @@ impl Storage {
             vhost,
             runtime,
             detach_bound: DETACH_BOUND,
+            attach_bound: ATTACH_BOUND,
         }
     }
 
@@ -104,13 +118,30 @@ impl Storage {
         self
     }
 
+    /// The same storage server, waited on at most `bound` for an attach.
+    #[must_use]
+    pub fn with_attach_bound(mut self, bound: Duration) -> Self {
+        self.attach_bound = bound;
+        self
+    }
+
     pub fn attach(&self, volume: &VolumeName, block: &BlockName) -> Result<Lease, Refused> {
         let mut client = self.client.clone();
         let request = AttachRequest {
             volume: volume.to_string(),
             r#as: block.to_string(),
         };
-        match wait(&self.runtime, client.attach(request)) {
+        let bound = self.attach_bound;
+        let answered = wait(&self.runtime, async move {
+            tokio::time::timeout(bound, client.attach(request)).await
+        })
+        .unwrap_or_else(|_| {
+            Err(tonic::Status::deadline_exceeded(format!(
+                "the storage server did not answer within {} ms",
+                bound.as_millis()
+            )))
+        });
+        match answered {
             Ok(answer) => {
                 let attachment = answer.into_inner().attachment;
                 tracing::debug!(%volume, attachment, "attached");
@@ -299,6 +330,65 @@ mod tests {
             took < Duration::from_secs(3),
             "letting the lease go took {took:?}"
         );
+    }
+
+    /// A storage server that takes an attach and never answers it.
+    struct Wedged;
+
+    #[tonic::async_trait]
+    impl virtax_storage::storage_server::Storage for Wedged {
+        async fn attach(
+            &self,
+            _request: tonic::Request<AttachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::AttachAnswer>, tonic::Status> {
+            std::future::pending().await
+        }
+
+        async fn detach(
+            &self,
+            _request: tonic::Request<DetachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::DetachAnswer>, tonic::Status> {
+            std::future::pending().await
+        }
+    }
+
+    #[test]
+    fn an_attach_the_storage_server_never_answers_is_unreachable_within_the_bound() {
+        let (done, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let directory = tempfile::tempdir().expect("a directory");
+            let blocks = directory.path().join("blocks.sock");
+            let stop = tokio_util::sync::CancellationToken::new();
+            runtime.block_on(async {
+                let router = tonic::transport::Server::builder()
+                    .add_service(virtax_storage::storage_server::StorageServer::new(Wedged));
+                let (at, stopping) = (blocks.clone(), stop.clone());
+                tokio::spawn(
+                    async move { virtax_program::serve_unix(router, &at, stopping).await },
+                );
+                while !blocks.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            let storage = Storage::new(&blocks, runtime.handle().clone())
+                .with_attach_bound(Duration::from_millis(500));
+            let began = std::time::Instant::now();
+            let refused = storage.attach(&VolumeName::from("v"), &BlockName::from("b"));
+            let _ = done.send((
+                began.elapsed(),
+                matches!(refused, Err(Refused::Unreachable { .. })),
+            ));
+            stop.cancel();
+        });
+        let (took, unreachable) = said
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the attach ended: the vmm waited for good on an attach never answered");
+        assert!(unreachable, "an attach never answered is unreachable");
+        assert!(took < Duration::from_secs(3), "the attach took {took:?}");
     }
 
     #[test]

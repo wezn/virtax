@@ -216,3 +216,73 @@ fn every_offer_of_an_opening_that_offers_twice_is_lowered() {
     }
     assert!(checksums_right(&run.packet), "checksums stay right");
 }
+
+/// An opening cut short of the options its header counts, its offer whole in
+/// what came, is left as it came: the options are read whole or not at all.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn an_opening_cut_short_of_its_options_is_left_as_it_came() {
+    let mut options = largest_segment(9000).to_vec();
+    options.extend([NOP; 36]);
+    let mut packet = opening((CALLER, CALLER_PORT), (PUBLIC, OPEN_PORT), SYN, &options);
+    packet.truncate(OPTIONS + 4);
+    let run = Bench::new().at_the_edge(&packet);
+    assert_eq!(run.action, REDIRECTED);
+    assert_eq!(
+        run.packet[OPTIONS..OPTIONS + 4],
+        largest_segment(9000),
+        "the offer is untouched"
+    );
+    assert_eq!(run, uncapped(&packet), "as with no cap");
+}
+
+/// The shapes of options a reader asked for, each with where its offer is
+/// capped, or none when the packet is left as it came: an option of length 0
+/// or 1, which ends the walk; the end of the options first; the offer after
+/// SACK-permitted; options of 40 bytes exactly, the offer last; and a kind 2
+/// of another length, passed over to the offer after it.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn every_shape_of_options_is_walked_as_the_receiver_reads_it() {
+    const END: u8 = 0;
+    const SACK_PERMITTED: [u8; 2] = [4, 2];
+    let offer = largest_segment(9000);
+    let mut forty = vec![NOP; 36];
+    forty.extend(offer);
+    let mut other_length = vec![2, 6, 0x23, 0x28, 0, 0];
+    other_length.extend(offer);
+    let shapes: [(&str, Vec<u8>, Option<usize>); 6] = [
+        (
+            "an option of length 0",
+            [&[8, 0][..], &offer].concat(),
+            None,
+        ),
+        (
+            "an option of length 1",
+            [&[8, 1][..], &offer].concat(),
+            None,
+        ),
+        (
+            "the end of the options first",
+            [&[END][..], &offer].concat(),
+            None,
+        ),
+        (
+            "after SACK-permitted",
+            [&SACK_PERMITTED[..], &offer].concat(),
+            Some(2),
+        ),
+        ("40 bytes exactly", forty, Some(36)),
+        ("a kind 2 of another length", other_length, Some(6)),
+    ];
+    for (name, options, capped) in shapes {
+        let packet = opening((CALLER, CALLER_PORT), (PUBLIC, OPEN_PORT), SYN, &options);
+        let run = Bench::new().at_the_edge(&packet);
+        let before = uncapped(&packet);
+        match capped {
+            Some(at) => assert_capped(&run, &before, at, DEFAULT_SEGMENT),
+            None => assert_eq!(run, before, "{name}: as with no cap"),
+        }
+        assert_eq!(run.action, REDIRECTED, "{name}");
+    }
+}

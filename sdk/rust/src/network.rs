@@ -28,6 +28,9 @@ pub struct Network {
     pub tags: Vec<String>,
     /// When it was made.
     pub made: Option<SystemTime>,
+    /// What it is connected to outside the cluster, with what the cluster's hosts last said of it; `None` on a
+    /// network of the cluster's own, which is every network made without it.
+    pub r#extern: Option<ExternSeen>,
 }
 
 impl Network {
@@ -39,8 +42,155 @@ impl Network {
             labels: wire::labels(network.labels),
             tags: network.tags,
             made: wire::time(network.made.as_ref()),
+            r#extern: network.extern_.map(ExternSeen::from_wire),
         }
     }
+}
+
+/// What a network is connected to outside the cluster, as a caller says it when it makes the network: one kind, and
+/// that kind's own object. A network is connected when it is made, or never.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Extern {
+    /// A routed network of an EVPN fabric.
+    Evpn(Evpn),
+}
+
+impl Extern {
+    fn wire(self) -> model::Extern {
+        match self {
+            Self::Evpn(evpn) => model::Extern {
+                kind: Some(model::extern_::Kind::Evpn(model::Evpn {
+                    vni: evpn.vni,
+                    import: evpn.import,
+                    export: evpn.export,
+                })),
+            },
+        }
+    }
+}
+
+/// A routed network of an EVPN fabric, as a caller names it. Whoever runs the fabric gives all three; nothing checks
+/// them against the fabric, and what the network has learned ([`EvpnSeen`]) is where a wrong one shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Evpn {
+    /// The number the fabric knows the routed network by, such as 10042: from 1 to 16777215.
+    pub vni: u32,
+    /// The route targets it takes routes in by, such as `65000:10042`; one at least.
+    pub import: Vec<String>,
+    /// The route targets its own routes carry; one at least.
+    pub export: Vec<String>,
+}
+
+/// What a network is connected to, as it is read back: the kind, and that kind's own object with what the cluster
+/// has seen of it, which a caller cannot send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExternSeen {
+    /// A routed network of an EVPN fabric.
+    Evpn(EvpnSeen),
+    /// A kind this build does not know, of a cluster newer than it: connected, to something it cannot read. No build
+    /// sends it, and a caller cannot give it.
+    Unknown,
+}
+
+impl ExternSeen {
+    fn from_wire(seen: model::ExternSeen) -> Self {
+        let Some(kind) = seen.kind else {
+            return Self::Unknown;
+        };
+        match kind {
+            model::extern_seen::Kind::Evpn(evpn) => {
+                let routes = evpn.routes.unwrap_or_default();
+                let sessions = evpn.sessions.unwrap_or_default();
+                Self::Evpn(EvpnSeen {
+                    vni: evpn.vni,
+                    import: evpn.import,
+                    export: evpn.export,
+                    routes: Routes {
+                        learned: routes.learned,
+                        announced: routes.announced,
+                    },
+                    sessions: Sessions {
+                        up: sessions.up,
+                        of: sessions.of,
+                    },
+                    said: wire::time(evpn.said.as_ref()),
+                })
+            }
+        }
+    }
+}
+
+/// A connected network's routed network of an EVPN fabric as it is read back: what the caller said of it, and what
+/// the cluster's hosts last said of it. The second is what the control node that answers last heard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EvpnSeen {
+    /// The number the fabric knows the routed network by.
+    pub vni: u32,
+    /// The route targets it takes routes in by.
+    pub import: Vec<String>,
+    /// The route targets its own routes carry.
+    pub export: Vec<String>,
+    /// The routes learned and announced.
+    pub routes: Routes,
+    /// The sessions with the fabric over every host that has an endpoint.
+    pub sessions: Sessions,
+    /// When a host last said any of this; `None` until one has.
+    pub said: Option<SystemTime>,
+}
+
+/// A connected network's routes: [`EvpnSeen::routes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Routes {
+    /// How many routes of the fabric the cluster takes in for the network, on the host that holds the most.
+    pub learned: u64,
+    /// How many routes the cluster's hosts announce for the network, added up.
+    pub announced: u64,
+}
+
+/// The sessions with a fabric: [`EvpnSeen::sessions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Sessions {
+    /// How many are up.
+    pub up: u32,
+    /// How many the hosts' configurations name.
+    pub of: u32,
+}
+
+/// What of a connected network's link to the outside can be said anew after it is made: its kind, and of that kind
+/// what may change. Its number in the fabric and its kind are for good.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExternChange {
+    /// The route targets of a network connected to an EVPN fabric.
+    Evpn(EvpnChange),
+}
+
+impl ExternChange {
+    fn wire(self) -> model::ExternChange {
+        match self {
+            Self::Evpn(evpn) => model::ExternChange {
+                kind: Some(model::extern_change::Kind::Evpn(model::EvpnChange {
+                    import: evpn.import.map(|targets| model::Targets { targets }),
+                    export: evpn.export.map(|targets| model::Targets { targets }),
+                })),
+            },
+        }
+    }
+}
+
+/// The route targets a network connected to an EVPN fabric imports or exports from now on: each list given is whole,
+/// in place of the one it had, and one not given stays as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EvpnChange {
+    /// The route targets it takes routes in by from now on.
+    pub import: Option<Vec<String>>,
+    /// The route targets its own routes carry from now on.
+    pub export: Option<Vec<String>>,
 }
 
 impl Client {
@@ -74,6 +224,7 @@ impl Networks {
         CreateNetwork {
             client: self.client.clone(),
             range: None,
+            r#extern: None,
             described: Describing::default(),
         }
     }
@@ -123,11 +274,12 @@ impl NetworkHandle {
         self.client.networks().get(&self.id).await
     }
 
-    /// Changes its name, labels or tags.
+    /// Changes its name, labels or tags, or the route targets a connected network imports or exports.
     pub fn update(&self) -> UpdateNetwork {
         UpdateNetwork {
             client: self.client.clone(),
             id: self.id.clone(),
+            r#extern: None,
             described: Describing::default(),
         }
     }
@@ -152,14 +304,32 @@ impl NetworkHandle {
 pub struct CreateNetwork {
     client: Client,
     range: Option<String>,
+    r#extern: Option<Extern>,
     described: Describing,
 }
 
 impl CreateNetwork {
-    /// Gives its nets addresses from this IPv4 block, such as `10.70.4.0/24`, within the addresses the cluster gives
-    /// machines; it may share none with another network's range.
+    /// Gives its nets addresses from this IPv4 block, such as `10.70.4.0/24`. For a network of the cluster's own it
+    /// lies within the addresses the cluster gives machines and may share none with another network's range; a
+    /// connected network must be given one, and it may share none with the addresses the cluster gives its own
+    /// machines.
     pub fn range(mut self, block: impl Into<String>) -> Self {
         self.range = Some(block.into());
+        self
+    }
+
+    /// Connects it to something outside the cluster, for as long as it is there: it is connected when it is made, or
+    /// never.
+    ///
+    /// # Errors
+    ///
+    /// When awaited: [`Invalid::NoRangeGiven`](crate::Invalid::NoRangeGiven),
+    /// [`Invalid::InOwnAddresses`](crate::Invalid::InOwnAddresses), [`Invalid::NotAVni`](crate::Invalid::NotAVni),
+    /// [`Invalid::NotATarget`](crate::Invalid::NotATarget), [`Invalid::NoTargets`](crate::Invalid::NoTargets),
+    /// [`Forbidden::ReservedInTheFabric`](crate::Forbidden::ReservedInTheFabric), and
+    /// [`Unavailable::RulesNotAgreed`](crate::Unavailable::RulesNotAgreed) while the cluster's rules are below 7.
+    pub fn r#extern(mut self, to: Extern) -> Self {
+        self.r#extern = Some(to);
         self
     }
 
@@ -170,6 +340,7 @@ sends!(CreateNetwork => Network, |this| {
     let request = api::CreateRequest {
         described: this.described.wire(),
         range: this.range,
+        extern_: this.r#extern.map(Extern::wire),
     };
     let network = this.client.services.network.clone().create(request).await?;
     Ok(Network::from_wire(network.into_inner()))
@@ -181,10 +352,24 @@ sends!(CreateNetwork => Network, |this| {
 pub struct UpdateNetwork {
     client: Client,
     id: NetworkId,
+    r#extern: Option<ExternChange>,
     described: Describing,
 }
 
 impl UpdateNetwork {
+    /// The route targets a connected network imports or exports from now on.
+    ///
+    /// # Errors
+    ///
+    /// When awaited: [`Conflict::NotConnected`](crate::Conflict::NotConnected) for a network of the cluster's own,
+    /// [`Invalid::NotATarget`](crate::Invalid::NotATarget), [`Invalid::NoTargets`](crate::Invalid::NoTargets),
+    /// [`Forbidden::ReservedInTheFabric`](crate::Forbidden::ReservedInTheFabric), and
+    /// [`Unavailable::RulesNotAgreed`](crate::Unavailable::RulesNotAgreed) while the cluster's rules are below 7.
+    pub fn r#extern(mut self, change: ExternChange) -> Self {
+        self.r#extern = Some(change);
+        self
+    }
+
     describing!();
 }
 
@@ -192,6 +377,7 @@ sends!(UpdateNetwork => Network, |this| {
     let request = api::UpdateRequest {
         network: this.id.into(),
         described: this.described.wire(),
+        extern_: this.r#extern.map(ExternChange::wire),
     };
     let network = this.client.services.network.clone().update(request).await?;
     Ok(Network::from_wire(network.into_inner()))

@@ -63,6 +63,8 @@ fn moving() -> State {
     done(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: String::from("n1"),
             made: None,
             described: None,

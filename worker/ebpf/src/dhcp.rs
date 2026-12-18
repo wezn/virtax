@@ -38,6 +38,10 @@ const PAD: u8 = 0;
 const SUBNET_MASK: u8 = 1;
 const ROUTER: u8 = 3;
 const DOMAIN_NAME_SERVER: u8 = 6;
+// RFC 3442: a client that is given these routes uses them and not the router option.
+const CLASSLESS_ROUTES: u8 = 121;
+const ALONE: [u8; 4] = [255; 4];
+const ON_THE_LINK: [u8; 4] = [0; 4];
 const INTERFACE_MTU: u8 = 26;
 const REQUESTED_ADDRESS: u8 = 50;
 const LEASE_TIME: u8 = 51;
@@ -81,11 +85,31 @@ struct Question {
     chaddr: Hardware,
 }
 
-pub fn answer(ctx: &mut TcContext, config: &Config, ifindex: u32, address: Address) -> i32 {
+/// The net that asks, as its settings differ: one of the cluster's own has
+/// its address in the cluster's block with the gateway, and is offered the
+/// name servers; one of a connected network has an address of its routed
+/// network's, alone on its link, reaches the gateway by a route given with
+/// the settings, and asks the gateway for names, which answers it in its
+/// own routed network.
+#[derive(Clone, Copy)]
+pub enum Asking {
+    OfTheCluster,
+    Connected,
+}
+
+// Inlined into each program that answers, as with one such program: called, its frame on top of theirs goes over the verifier's 512 bytes.
+#[inline(always)]
+pub fn answer(
+    ctx: &mut TcContext,
+    config: &Config,
+    ifindex: u32,
+    address: Address,
+    asking: Asking,
+) -> i32 {
     let Some((question, answer)) = ask(ctx, address) else {
         return TC_ACT_SHOT;
     };
-    if write(ctx, config, address, &question, answer).is_none() {
+    if write(ctx, config, address, &question, answer, asking).is_none() {
         return TC_ACT_SHOT;
     }
     // SAFETY: bpf_redirect only records the target device; it is valid in a tc program for any ifindex.
@@ -93,6 +117,7 @@ pub fn answer(ctx: &mut TcContext, config: &Config, ifindex: u32, address: Addre
     i32::try_from(action).unwrap_or(TC_ACT_SHOT)
 }
 
+#[inline(always)]
 fn ask(ctx: &TcContext, address: Address) -> Option<(Question, Answer)> {
     if (ctx.len() as usize) < OPTIONS || ctx.load::<u8>(IP).ok()? != IHL_5 {
         return None;
@@ -126,6 +151,7 @@ struct Walk {
     requested: Option<Address>,
 }
 
+#[inline(always)]
 fn options(ctx: &TcContext) -> (Option<u8>, Option<Address>) {
     let mut walk = Walk {
         at: OPTIONS,
@@ -140,6 +166,7 @@ fn options(ctx: &TcContext) -> (Option<u8>, Option<Address>) {
     (walk.kind, walk.requested)
 }
 
+#[inline(always)]
 fn step(ctx: &TcContext, walk: &mut Walk) -> Option<()> {
     let code = ctx.load::<u8>(walk.at).ok()?;
     match code {
@@ -160,12 +187,14 @@ fn step(ctx: &TcContext, walk: &mut Walk) -> Option<()> {
     Some(())
 }
 
+#[inline(always)]
 fn write(
     ctx: &TcContext,
     config: &Config,
     address: Address,
     question: &Question,
     answer: Answer,
+    asking: Asking,
 ) -> Option<()> {
     let broadcast = matches!(answer, Answer::Nak) || question.flags[0] & BROADCAST != 0;
     let (to, toward) = if broadcast {
@@ -220,11 +249,12 @@ fn write(
         ctx.store(SNAME + part * ZEROS, &zeros, 0).ok()?;
     }
 
-    let vendor = vendor(config, answer);
+    let vendor = vendor(config, answer, asking);
     ctx.store(COOKIE, &vendor, 0).ok()
 }
 
-fn vendor(config: &Config, answer: Answer) -> [u8; VENDOR] {
+#[inline(always)]
+fn vendor(config: &Config, answer: Answer, asking: Asking) -> [u8; VENDOR] {
     let mut vendor = [0u8; VENDOR];
     vendor[..4].copy_from_slice(&MAGIC);
     vendor[4..7].copy_from_slice(&[MESSAGE_TYPE, 1, answer.kind()]);
@@ -237,21 +267,39 @@ fn vendor(config: &Config, answer: Answer) -> [u8; VENDOR] {
     vendor[13..15].copy_from_slice(&[LEASE_TIME, 4]);
     vendor[15..19].copy_from_slice(&FOREVER);
     vendor[19..21].copy_from_slice(&[SUBNET_MASK, 4]);
-    vendor[21..25].copy_from_slice(&config.mask);
+    vendor[21..25].copy_from_slice(match asking {
+        Asking::OfTheCluster => &config.mask,
+        Asking::Connected => &ALONE,
+    });
     vendor[25..27].copy_from_slice(&[ROUTER, 4]);
     vendor[27..31].copy_from_slice(&config.gateway);
     vendor[31..33].copy_from_slice(&[INTERFACE_MTU, 2]);
     vendor[33..35].copy_from_slice(&config.mtu.to_be_bytes());
-    let servers = usize::from(config.servers).min(MOST_NAME_SERVERS);
-    let end = if servers == 0 {
-        35
-    } else {
-        vendor[35] = DOMAIN_NAME_SERVER;
-        vendor[36] = (servers * 4) as u8;
-        for (slot, server) in config.name_servers.iter().take(servers).enumerate() {
-            vendor[37 + slot * 4..41 + slot * 4].copy_from_slice(server);
+    let end = match asking {
+        Asking::OfTheCluster => {
+            let servers = usize::from(config.servers).min(MOST_NAME_SERVERS);
+            if servers == 0 {
+                35
+            } else {
+                vendor[35] = DOMAIN_NAME_SERVER;
+                vendor[36] = (servers * 4) as u8;
+                for (slot, server) in config.name_servers.iter().take(servers).enumerate() {
+                    vendor[37 + slot * 4..41 + slot * 4].copy_from_slice(server);
+                }
+                37 + servers * 4
+            }
         }
-        37 + servers * 4
+        Asking::Connected => {
+            vendor[35..37].copy_from_slice(&[CLASSLESS_ROUTES, 14]);
+            vendor[37] = 32;
+            vendor[38..42].copy_from_slice(&config.gateway);
+            vendor[42..46].copy_from_slice(&ON_THE_LINK);
+            vendor[46] = 0;
+            vendor[47..51].copy_from_slice(&config.gateway);
+            vendor[51..53].copy_from_slice(&[DOMAIN_NAME_SERVER, 4]);
+            vendor[53..57].copy_from_slice(&config.gateway);
+            57
+        }
     };
     if let Some(last) = vendor.get_mut(end) {
         *last = END;
@@ -259,6 +307,7 @@ fn vendor(config: &Config, answer: Answer) -> [u8; VENDOR] {
     vendor
 }
 
+#[inline(always)]
 fn checksum(header: &[u8; 20]) -> [u8; 2] {
     let mut sum = 0u32;
     for pair in header.as_chunks::<2>().0 {

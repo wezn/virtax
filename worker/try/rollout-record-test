@@ -19,6 +19,7 @@ mkdir -p "$here/worker" "$here/bin"
 eval "$(sed -n '/^say() {/p;/^fail() {/p;/^record_lines() {/,/^}/p;/^node_holds() {/,/^}/p;/^drained() {/,/^}/p;/^verify() {/,/^}/p' "$tool")"
 # worker_down, with /var/tmp/ under this test's directory.
 eval "$(sed -n '/^worker_down() {/,/^}/p;/^marks_cleared() {/,/^}/p' "$tool" | sed "s|/var/tmp/|$here/var/|g")"
+speaker_down() { :; } # these workers name no endpoint; rollout-speaker-test tests the speaker
 unit_argv="$here/bin/virtax-worker --config /node/node.toml --held $here/worker/held.json --taps vx"
 systemctl() {
     [ "${1:-}" = show ] || return 0

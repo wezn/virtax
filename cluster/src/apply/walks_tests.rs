@@ -76,7 +76,7 @@ fn free_address_before(
         .flat_map(|machine| nets(machine.shape.as_ref()))
         .filter_map(|net| net.address.as_deref())
         .collect();
-    let ranges = ranges(state);
+    let ranges = ranges(state, fabric::Scope::Cluster);
     (0..size - 3)
         .map(|offset| std::net::Ipv4Addr::from(first + offset).to_string())
         .find(|candidate| {
@@ -126,6 +126,7 @@ fn address(dice: &mut Dice) -> String {
 fn net(address: String) -> model::Device {
     model::Device {
         kind: Some(model::device::Kind::Net(model::NetDevice {
+            scope: None,
             name: String::from("eth0"),
             network: String::from("n"),
             address: Some(address),
@@ -159,7 +160,7 @@ fn state(dice: &mut Dice) -> State {
         .enumerate()
     {
         if dice.roll(3) != 0 {
-            let Ok(_) = state.put::<Networks>(model::Network {
+            let Ok(_) = state.put::<Networks>(crate::proto::KeptNetwork {
                 id: format!("n{n}"),
                 range: Some(String::from(*range)),
                 ..Default::default()
@@ -237,7 +238,13 @@ fn a_free_address_is_the_one_picked_before_over_random_states() {
             "10.0.0.7/32",
             "nonsense",
         ]);
-        let picked = free_in_range(&state, range, &claimed, &kept);
+        let picked = free_in_range(
+            &state,
+            range,
+            fabric::Scope::Cluster,
+            &scoped(&claimed),
+            &kept,
+        );
         assert_eq!(
             picked,
             free_in_range_before(&state, range, &claimed, &kept),
@@ -253,7 +260,7 @@ fn a_free_address_is_the_one_picked_before_over_random_states() {
             "10.0.0/24",
             "10.0.0.0/x",
         ]);
-        let picked = free_address(&state, block, &claimed, &kept);
+        let picked = free_address(&state, block, &scoped(&claimed), &kept);
         assert_eq!(
             picked,
             free_address_before(&state, block, &claimed, &kept),
@@ -349,12 +356,18 @@ fn as_before(state: &State, dice: &mut Dice, case: &str) {
     let claimed: HashSet<String> = (0..dice.roll(3)).map(|_| address(dice)).collect();
     let kept: Vec<String> = (0..dice.roll(2)).map(|_| address(dice)).collect();
     assert_eq!(
-        free_in_range(state, "10.0.1.0/28", &claimed, &kept),
+        free_in_range(
+            state,
+            "10.0.1.0/28",
+            fabric::Scope::Cluster,
+            &scoped(&claimed),
+            &kept
+        ),
         free_in_range_before(state, "10.0.1.0/28", &claimed, &kept),
         "{case}: the range's free address"
     );
     assert_eq!(
-        free_address(state, "10.0.0.0/28", &claimed, &kept),
+        free_address(state, "10.0.0.0/28", &scoped(&claimed), &kept),
         free_address_before(state, "10.0.0.0/28", &claimed, &kept),
         "{case}: the block's free address"
     );
@@ -389,6 +402,8 @@ fn over_a_random_run_of_changes_drains_and_free_addresses_are_as_before_after_ev
             applied(
                 &mut state,
                 Change::CreateNetwork(proto::CreateNetwork {
+                    extern_: None,
+                    own: None,
                     id: String::from(id),
                     made: None,
                     described: None,
@@ -468,4 +483,12 @@ fn over_a_random_run_of_changes_drains_and_free_addresses_are_as_before_after_ev
             "seed {seed}: {exhausted} refused for a full range, {removed} removed, {drained} drains"
         );
     }
+}
+
+/// Addresses claimed by a change, all of them the cluster's own.
+fn scoped(claimed: &HashSet<String>) -> Claimed {
+    claimed
+        .iter()
+        .map(|address| (fabric::Scope::Cluster, address.clone()))
+        .collect()
 }

@@ -29,6 +29,10 @@ pub enum ShapeError {
     Unknown(String),
     #[error("{field} cannot be {case}")]
     NoSuchCase { field: String, case: String },
+    #[error("{field} is {kind} and no {kind} is given beside it: the kind's own object is missing")]
+    NoBody { field: String, kind: String },
+    #[error("{field} is missing: {body} is given without the kind beside it that says what it is")]
+    NoKind { field: String, body: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,6 +250,7 @@ enum Form {
 
 enum Style {
     Tagged,
+    Keyed,
     Nested(&'static str),
     Cases,
     Bare(FieldDescriptor),
@@ -319,6 +324,10 @@ fn style(oneof: &OneofDescriptor) -> Style {
     match (oneof.parent_message().full_name(), oneof.name()) {
         ("virtax.cluster.Certificate", "source") => Style::Nested("kind"),
         ("virtax.cluster.Host", "dns") => Style::Nested("by"),
+        (
+            "virtax.machine.Extern" | "virtax.machine.ExternSeen" | "virtax.machine.ExternChange",
+            "kind",
+        ) => Style::Keyed,
         ("virtax.control.access.MeAnswer", "with") => Style::With,
         ("virtax.machine.PortOrRange", _) => bare("port"),
         ("virtax.machine.Egress", _) => bare("everything"),
@@ -403,6 +412,11 @@ fn snake(name: &str) -> String {
     }
     out
 }
+
+/// What a kind this build does not know is written as: a message of one of
+/// several kinds whose kind is none of those this build has, as from a newer
+/// build, reads back as this kind and nothing beside it.
+const UNKNOWN_KIND: &str = "unknown";
 
 fn kebab(name: &str) -> String {
     name.replace('_', "-")
@@ -512,6 +526,9 @@ fn fields(message: &DynamicMessage, out: &mut Map<String, Value>) {
     }
     for oneof in real_oneofs(&descriptor) {
         let Some((case, value)) = chosen(message, &oneof) else {
+            if matches!(style(&oneof), Style::Keyed) {
+                out.insert(camel(oneof.name()), UNKNOWN_KIND.into());
+            }
             continue;
         };
         let name = camel(oneof.name());
@@ -519,6 +536,10 @@ fn fields(message: &DynamicMessage, out: &mut Map<String, Value>) {
             (Style::Tagged, Wire::Message(inner)) => {
                 out.insert(name, kebab(case.name()).into());
                 fields(inner, out);
+            }
+            (Style::Keyed, Wire::Message(inner)) => {
+                out.insert(name, kebab(case.name()).into());
+                out.insert(kebab(case.name()), write(inner));
             }
             (Style::Nested(tag), Wire::Message(inner)) => {
                 let mut nested = Map::new();
@@ -742,6 +763,25 @@ fn take(
                     message.set_field(&case, Wire::Message(part));
                 }
             }
+            Style::Keyed => {
+                if let Some(tag) = given.remove(&name) {
+                    let (case, inner) = tagged_case(&oneof, &name, &tag)?;
+                    let said =
+                        given
+                            .remove(&kebab(case.name()))
+                            .ok_or_else(|| ShapeError::NoBody {
+                                field: name.clone(),
+                                kind: kebab(case.name()),
+                            })?;
+                    message.set_field(&case, Wire::Message(read(&inner, &said)?));
+                } else if let Some(body) = oneof
+                    .fields()
+                    .map(|case| kebab(case.name()))
+                    .find(|body| given.contains_key(body))
+                {
+                    return Err(ShapeError::NoKind { field: name, body });
+                }
+            }
             Style::Nested(tag) => {
                 if let Some(value) = given.remove(&name) {
                     let mut nested = object(&value, &name)?.clone();
@@ -893,7 +933,7 @@ fn read_oneof(
             message.set_field(&case, Wire::Message(read(&inner, json)?));
             Ok(())
         }
-        Style::Cases | Style::Tagged | Style::Nested(_) => {
+        Style::Cases | Style::Tagged | Style::Keyed | Style::Nested(_) => {
             let given = object(json, &name)?;
             let case = oneof
                 .fields()
@@ -1103,6 +1143,7 @@ mod tests {
                     },
                     machine::Device {
                         kind: Some(machine::device::Kind::Net(machine::NetDevice {
+                            scope: None,
                             name: "eth0".into(),
                             network: "net-1".into(),
                             address: Some("10.0.0.2".into()),
@@ -2005,5 +2046,145 @@ mod tests {
             "moving a running machine is not built yet",
         ));
         assert_eq!(said.reason, "moving a running machine is not built yet");
+    }
+
+    fn connected() -> machine::Network {
+        machine::Network {
+            id: "net-1".into(),
+            name: "fabric".into(),
+            labels: HashMap::new(),
+            tags: Vec::new(),
+            made: Some(at()),
+            range: Some("10.50.8.0/24".into()),
+            extern_: Some(machine::ExternSeen {
+                kind: Some(machine::extern_seen::Kind::Evpn(machine::EvpnSeen {
+                    vni: 10042,
+                    import: vec!["65000:10042".into()],
+                    export: vec!["65000:10042".into(), "65000:1".into()],
+                    routes: Some(machine::Routes {
+                        learned: 12,
+                        announced: 3,
+                    }),
+                    sessions: Some(machine::Sessions { up: 3, of: 4 }),
+                    said: Some(at()),
+                })),
+            }),
+        }
+    }
+
+    #[test]
+    fn what_a_network_is_connected_to_is_under_its_kind() {
+        let shown = answer(&connected(), "virtax.machine.Network");
+        assert_eq!(
+            shown["extern"],
+            json!({
+                "kind": "evpn",
+                "evpn": {
+                    "vni": 10042,
+                    "import": ["65000:10042"],
+                    "export": ["65000:10042", "65000:1"],
+                    "routes": { "learned": 12, "announced": 3 },
+                    "sessions": { "up": 3, "of": 4 },
+                    "said": shown["made"],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn a_network_of_the_cluster_s_own_says_nothing_of_a_fabric() {
+        let mut own = connected();
+        own.extern_ = None;
+        assert!(
+            answer(&own, "virtax.machine.Network")
+                .get("extern")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_connected_network_is_asked_for_under_its_kind() {
+        let asked: api::network::CreateRequest = wire(
+            &json!({
+                "name": "fabric",
+                "range": "10.50.8.0/24",
+                "extern": { "kind": "evpn", "evpn": { "vni": 10042, "import": ["65000:10042"], "export": ["65000:10042"] } },
+            }),
+            "virtax.control.network.CreateRequest",
+        );
+        assert_eq!(
+            asked.extern_,
+            Some(machine::Extern {
+                kind: Some(machine::extern_::Kind::Evpn(machine::Evpn {
+                    vni: 10042,
+                    import: vec!["65000:10042".into()],
+                    export: vec!["65000:10042".into()],
+                })),
+            })
+        );
+    }
+
+    #[test]
+    fn a_change_of_targets_names_only_the_lists_it_gives() {
+        let asked: api::network::UpdateRequest = wire(
+            &json!({ "network": "net-1", "extern": { "kind": "evpn", "evpn": { "export": ["65000:7"] } } }),
+            "virtax.control.network.UpdateRequest",
+        );
+        assert_eq!(
+            asked.extern_,
+            Some(machine::ExternChange {
+                kind: Some(machine::extern_change::Kind::Evpn(machine::EvpnChange {
+                    import: None,
+                    export: Some(machine::Targets {
+                        targets: vec!["65000:7".into()]
+                    }),
+                })),
+            })
+        );
+    }
+
+    #[test]
+    fn a_kind_it_does_not_know_is_refused_by_its_name() {
+        let refused = request(
+            &json!({ "range": "10.50.8.0/24", "extern": { "kind": "vxlan", "vxlan": {} } }),
+            "virtax.control.network.CreateRequest",
+        );
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_kind_said_without_its_object_is_refused_by_what_is_missing() {
+        let refused = request(
+            &json!({ "range": "10.50.8.0/24", "extern": { "kind": "evpn" } }),
+            "virtax.control.network.CreateRequest",
+        )
+        .expect_err("a kind without its object is no request");
+        assert_eq!(
+            refused.to_string(),
+            "kind is evpn and no evpn is given beside it: the kind's own object is missing"
+        );
+    }
+
+    #[test]
+    fn an_object_of_a_kind_without_the_kind_is_refused_as_the_kind_missing() {
+        let refused = request(
+            &json!({ "range": "10.50.8.0/24", "extern": { "evpn": { "vni": 10042, "import": ["65000:1"], "export": ["65000:1"] } } }),
+            "virtax.control.network.CreateRequest",
+        )
+        .expect_err("an object without its kind is no request");
+        assert_eq!(
+            refused.to_string(),
+            "kind is missing: evpn is given without the kind beside it that says what it is"
+        );
+    }
+
+    #[test]
+    fn a_kind_this_build_does_not_know_is_written_as_unknown() {
+        let mut later = connected();
+        later.extern_ = Some(machine::ExternSeen { kind: None });
+        assert_eq!(
+            answer(&later, "virtax.machine.Network")["extern"],
+            json!({ "kind": "unknown" })
+        );
     }
 }

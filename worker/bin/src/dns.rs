@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +15,8 @@ use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::proto as cluster;
 use virtax_machine::proto as model;
+
+use virtax_network::{Scope, Vni};
 
 use crate::cluster::Cluster;
 
@@ -36,9 +39,12 @@ enum Transport {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Directory {
-    networks: HashMap<Ipv4Addr, String>,
+    networks: HashMap<(Scope, Ipv4Addr), String>,
     names: HashMap<String, HashMap<LowerName, Vec<Ipv4Addr>>>,
-    shut: HashSet<Ipv4Addr>,
+    shut: HashSet<(Scope, Ipv4Addr)>,
+    /// The routed networks with a net of a machine on this worker: those
+    /// whose names are answered here, each at its own device.
+    here: BTreeSet<Vni>,
 }
 
 fn answers(machine: &cluster::Placed) -> bool {
@@ -83,11 +89,21 @@ fn name(text: &str) -> Option<LowerName> {
 }
 
 impl Directory {
-    pub fn new(state: &virtax_cluster::state::State) -> Self {
+    /// The names of every net, by the scope and the address each asks from,
+    /// and the routed networks with a net on the worker `node`. A net whose
+    /// scope cannot be read is no part of it.
+    pub fn new(state: &virtax_cluster::state::State, node: &str) -> Self {
         let mut directory = Self::default();
         for machine in state.taken_order::<virtax_cluster::state::Machines>() {
             let answering = answers(machine);
+            let on_this_worker = machine.on.as_deref() == Some(node);
             for net in nets(machine) {
+                let Some(scope) = crate::net::scope_of(net) else {
+                    continue;
+                };
+                if let (Scope::Evpn(vni), true) = (scope, on_this_worker) {
+                    directory.here.insert(vni);
+                }
                 let Some(address) = net
                     .address
                     .as_deref()
@@ -95,9 +111,11 @@ impl Directory {
                 else {
                     continue;
                 };
-                directory.networks.insert(address, net.network.clone());
+                directory
+                    .networks
+                    .insert((scope, address), net.network.clone());
                 if lets_nothing_out(net) {
-                    directory.shut.insert(address);
+                    directory.shut.insert((scope, address));
                 }
                 if !answering {
                     continue;
@@ -118,12 +136,23 @@ impl Directory {
     /// that read a worker's directory whole.
     #[cfg(test)]
     pub(crate) fn addresses_of(&self, from: Ipv4Addr, asked: &str) -> Option<Vec<Ipv4Addr>> {
-        let network = self.network(from)?;
+        self.addresses_in(Scope::Cluster, from, asked)
+    }
+
+    /// As [`addresses_of`](Self::addresses_of), for a net of `scope`.
+    #[cfg(test)]
+    pub(crate) fn addresses_in(
+        &self,
+        scope: Scope,
+        from: Ipv4Addr,
+        asked: &str,
+    ) -> Option<Vec<Ipv4Addr>> {
+        let network = self.network(scope, from)?;
         self.named(network, &name(asked)?).map(<[Ipv4Addr]>::to_vec)
     }
 
-    fn network(&self, from: Ipv4Addr) -> Option<&str> {
-        self.networks.get(&from).map(String::as_str)
+    fn network(&self, scope: Scope, from: Ipv4Addr) -> Option<&str> {
+        self.networks.get(&(scope, from)).map(String::as_str)
     }
 
     fn named(&self, network: &str, name: &LowerName) -> Option<&[Ipv4Addr]> {
@@ -142,7 +171,13 @@ enum Reply {
     Silence,
 }
 
-fn respond(directory: &Directory, from: Ipv4Addr, question: &[u8], transport: Transport) -> Reply {
+fn respond(
+    directory: &Directory,
+    scope: Scope,
+    from: Ipv4Addr,
+    question: &[u8],
+    transport: Transport,
+) -> Reply {
     let request = match Message::from_vec(question) {
         Ok(request) => request,
         Err(_) => return malformed(question),
@@ -150,11 +185,11 @@ fn respond(directory: &Directory, from: Ipv4Addr, question: &[u8], transport: Tr
     if request.metadata.message_type == MessageType::Response {
         return Reply::Silence;
     }
-    let Some(network) = directory.network(from) else {
+    let Some(network) = directory.network(scope, from) else {
         return error(&request.metadata, ResponseCode::Refused);
     };
     let elsewhere = || {
-        if directory.shut.contains(&from) {
+        if directory.shut.contains(&(scope, from)) {
             no_such_name(&request)
         } else {
             Reply::Forward
@@ -315,44 +350,206 @@ async fn over_tcp(question: &[u8], id: &[u8], server: SocketAddr) -> io::Result<
 
 type Current = watch::Receiver<Arc<Directory>>;
 
+/// Answers names at `gateway`: the cluster's own nets' questions on the
+/// worker's own device `device`, or by any device on a worker whose host has
+/// no endpoint, as before there were routed networks, and each routed
+/// network's with a net here
+/// on that routed network's own device, once the network has made it. A
+/// socket hears only what arrives by its device, so a question is answered
+/// in the scope it was asked in, and its answer leaves by the same device.
 pub async fn serve<C: Cluster>(
     gateway: Ipv4Addr,
+    device: Option<String>,
     upstream: Vec<SocketAddr>,
     cluster: Arc<C>,
     stop: CancellationToken,
 ) {
     let at = SocketAddr::new(IpAddr::V4(gateway), PORT);
-    let Some((udp, tcp)) = bind(at, &stop).await else {
+    let Some((udp, tcp)) = bind(at, device.as_deref(), &stop).await else {
         return;
     };
     let current = follow(cluster, stop.clone());
-    tracing::info!(%at, ?upstream, "answering names for the machines");
+    tracing::info!(%at, device = device.as_deref().unwrap_or("any"), ?upstream, "answering names for the machines");
     let upstream: Arc<[SocketAddr]> = upstream.into();
     tokio::join!(
+        answer(
+            Scope::Cluster,
+            udp,
+            tcp,
+            current.clone(),
+            upstream.clone(),
+            stop.clone()
+        ),
+        scopes(at, current, upstream, stop),
+    );
+}
+
+/// Keeps one pair of sockets for each routed network with a net here, bound
+/// to its device once that is there, and none for any other: looked at
+/// whenever the cluster changes and every second, since the network makes a
+/// device as it applies its routes.
+async fn scopes(
+    at: SocketAddr,
+    mut current: Current,
+    upstream: Arc<[SocketAddr]>,
+    stop: CancellationToken,
+) {
+    // By routed network, the device the sockets are bound to and what ends
+    // them: a device made anew has another index, and sockets bound to the
+    // one before hear nothing, so they are bound again.
+    let mut serving: BTreeMap<Vni, (u32, CancellationToken)> = BTreeMap::new();
+    loop {
+        let here = current.borrow_and_update().here.clone();
+        let ready = virtax_network::names_devices_ready();
+        serving.retain(|vni, (index, serves)| {
+            let keep = here.contains(vni) && ready.get(vni) == Some(index);
+            if !keep {
+                serves.cancel();
+                match ready.get(vni) {
+                    Some(_) if here.contains(vni) => tracing::info!(%vni, "the device for names of a routed network was made anew: its names are answered on the new one"),
+                    _ => tracing::info!(%vni, "names of a routed network with no net here any more are no longer answered"),
+                }
+            }
+            keep
+        });
+        let missing: Vec<Vni> = here
+            .iter()
+            .filter(|vni| !serving.contains_key(vni))
+            .copied()
+            .collect();
+        for vni in &missing {
+            let Some(index) = ready.get(vni).copied() else {
+                continue;
+            };
+            let device = virtax_network::names_device(*vni);
+            match bound(at, Some(&device)) {
+                Ok((udp, tcp)) => {
+                    let serves = stop.child_token();
+                    tokio::spawn(answer(
+                        Scope::Evpn(*vni),
+                        udp,
+                        tcp,
+                        current.clone(),
+                        upstream.clone(),
+                        serves.clone(),
+                    ));
+                    tracing::info!(%vni, %device, "answering names of a routed network with a net here");
+                    serving.insert(*vni, (index, serves));
+                }
+                Err(error) => {
+                    tracing::warn!(%vni, %device, error = %error, "cannot listen for names of a routed network yet");
+                }
+            }
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = current.changed() => {}
+            () = tokio::time::sleep(BIND_AGAIN) => {}
+        }
+    }
+}
+
+async fn answer(
+    scope: Scope,
+    udp: UdpSocket,
+    tcp: TcpListener,
+    current: Current,
+    upstream: Arc<[SocketAddr]>,
+    stop: CancellationToken,
+) {
+    tokio::join!(
         datagrams(
+            scope,
             Arc::new(udp),
             current.clone(),
             upstream.clone(),
             stop.clone()
         ),
-        streams(tcp, current, upstream, stop),
+        streams(scope, tcp, current, upstream, stop),
     );
 }
 
-async fn bind(at: SocketAddr, stop: &CancellationToken) -> Option<(UdpSocket, TcpListener)> {
+/// A UDP socket and a TCP listener at `at`, each bound to `device` before it
+/// is bound to the address.
+fn bound(at: SocketAddr, device: Option<&str>) -> io::Result<(UdpSocket, TcpListener)> {
+    let udp = to_device(libc::SOCK_DGRAM, at, device)?;
+    let tcp = to_device(libc::SOCK_STREAM, at, device)?;
+    // SAFETY: tcp is a socket of ours, bound and not yet listening.
+    if unsafe { libc::listen(tcp.as_raw_fd(), 1024) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let udp = std::net::UdpSocket::from(udp);
+    udp.set_nonblocking(true)?;
+    let tcp = std::net::TcpListener::from(tcp);
+    tcp.set_nonblocking(true)?;
+    Ok((UdpSocket::from_std(udp)?, TcpListener::from_std(tcp)?))
+}
+
+fn to_device(kind: libc::c_int, at: SocketAddr, device: Option<&str>) -> io::Result<OwnedFd> {
+    let SocketAddr::V4(at) = at else {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    };
+    // SAFETY: socket has no memory preconditions.
+    let raw = unsafe { libc::socket(libc::AF_INET, kind | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: raw is a socket just made and owned by nothing else.
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    if let Some(device) = device {
+        let name = device.as_bytes();
+        // SAFETY: the option is the device's name, of the length given, living across the call.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                name.as_ptr().cast(),
+                libc::socklen_t::try_from(name.len()).unwrap_or(libc::socklen_t::MAX),
+            )
+        };
+        if set < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let address = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: at.port().to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(*at.ip()).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: the address is a sockaddr_in of the size given, living across the call.
+    let tied = unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            (&raw const address).cast(),
+            size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if tied < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(socket)
+}
+
+async fn bind(
+    at: SocketAddr,
+    device: Option<&str>,
+    stop: &CancellationToken,
+) -> Option<(UdpSocket, TcpListener)> {
     let mut told = false;
     loop {
-        let bound = match UdpSocket::bind(at).await {
-            Ok(udp) => TcpListener::bind(at).await.map(|tcp| (udp, tcp)),
-            Err(error) => Err(error),
-        };
-        match bound {
+        match bound(at, device) {
             Ok(both) => return Some(both),
             Err(error) if !told => {
-                tracing::warn!(%at, error = %error, "cannot listen for names yet; trying again every second");
+                tracing::warn!(%at, device = device.unwrap_or("any"), error = %error, "cannot listen for names yet; trying again every second");
                 told = true;
             }
-            Err(error) => tracing::debug!(%at, error = %error, "cannot listen for names yet"),
+            Err(error) => {
+                tracing::debug!(%at, device = device.unwrap_or("any"), error = %error, "cannot listen for names yet")
+            }
         }
         tokio::select! {
             () = stop.cancelled() => return None,
@@ -383,6 +580,7 @@ fn follow<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) -> Current {
 }
 
 async fn datagrams(
+    scope: Scope,
     socket: Arc<UdpSocket>,
     current: Current,
     upstream: Arc<[SocketAddr]>,
@@ -406,7 +604,13 @@ async fn datagrams(
             continue;
         };
         let question = buffer.get(..length).unwrap_or_default();
-        let reply = respond(&current.borrow(), *asker.ip(), question, Transport::Udp);
+        let reply = respond(
+            &current.borrow(),
+            scope,
+            *asker.ip(),
+            question,
+            Transport::Udp,
+        );
         match reply {
             Reply::Answer(reply) => send(&socket, &reply, from).await,
             Reply::Silence => {}
@@ -435,6 +639,7 @@ async fn send(socket: &UdpSocket, reply: &[u8], to: SocketAddr) {
 }
 
 async fn streams(
+    scope: Scope,
     listener: TcpListener,
     current: Current,
     upstream: Arc<[SocketAddr]>,
@@ -464,7 +669,7 @@ async fn streams(
         tokio::spawn(async move {
             tokio::select! {
                 () = stop.cancelled() => {}
-                () = conversation(stream, *asker.ip(), current, upstream) => {}
+                () = conversation(stream, scope, *asker.ip(), current, upstream) => {}
             }
             drop(place);
         });
@@ -473,6 +678,7 @@ async fn streams(
 
 async fn conversation(
     mut stream: TcpStream,
+    scope: Scope,
     asker: Ipv4Addr,
     current: Current,
     upstream: Arc<[SocketAddr]>,
@@ -486,7 +692,7 @@ async fn conversation(
         else {
             return;
         };
-        let reply = respond(&current.borrow(), asker, &question, Transport::Tcp);
+        let reply = respond(&current.borrow(), scope, asker, &question, Transport::Tcp);
         let reply = match reply {
             Reply::Answer(reply) => reply,
             Reply::Silence => continue,
@@ -528,6 +734,7 @@ mod tests {
             shape: Some(model::Shape {
                 devices: vec![model::Device {
                     kind: Some(model::device::Kind::Net(model::NetDevice {
+                        scope: None,
                         name: "eth0".into(),
                         network: network.into(),
                         address: Some(address.into()),
@@ -543,29 +750,93 @@ mod tests {
 
     fn directory() -> Directory {
         use model::Phase::{Paused, Running, Stopped};
-        Directory::new(&crate::machines_held::with(
-            cluster::State {
-                ..Default::default()
-            },
-            vec![
-                machine(
-                    "mch_a",
-                    Running,
-                    "net_a",
-                    "10.64.0.2",
-                    &["db", "Api.Internal"],
-                ),
-                machine("mch_b", Paused, "net_a", "10.64.0.3", &["db"]),
-                machine("mch_c", Stopped, "net_a", "10.64.0.4", &["db"]),
-                machine("mch_d", Running, "net_b", "10.64.0.5", &["db", "only.b."]),
-                machine("mch_e", Running, "net_a", "10.64.0.6", &[]),
-            ],
-        ))
+        Directory::new(
+            &crate::machines_held::with(
+                cluster::State {
+                    ..Default::default()
+                },
+                vec![
+                    machine(
+                        "mch_a",
+                        Running,
+                        "net_a",
+                        "10.64.0.2",
+                        &["db", "Api.Internal"],
+                    ),
+                    machine("mch_b", Paused, "net_a", "10.64.0.3", &["db"]),
+                    machine("mch_c", Stopped, "net_a", "10.64.0.4", &["db"]),
+                    machine("mch_d", Running, "net_b", "10.64.0.5", &["db", "only.b."]),
+                    machine("mch_e", Running, "net_a", "10.64.0.6", &[]),
+                ],
+            ),
+            "worker-0",
+        )
+    }
+
+    #[test]
+    fn a_machine_of_the_clusters_own_reads_no_names_of_a_connected_network_at_its_address() {
+        use model::Phase::Running;
+        let shared = Ipv4Addr::new(10, 9, 0, 7);
+        let mut connected = machine("mch_con", Running, "net_c", "10.9.0.7", &["secret"]);
+        let mut shut = machine("mch_shut", Running, "net_c", "10.9.0.8", &["secret"]);
+        for placed in [&mut connected, &mut shut] {
+            if let Some(model::device::Kind::Net(net)) = placed
+                .shape
+                .as_mut()
+                .and_then(|shape| shape.devices.first_mut())
+                .and_then(|device| device.kind.as_mut())
+            {
+                net.scope = Some(10042);
+                net.egress = Some(model::Egress {
+                    egress: Some(model::egress::Egress::Everything(false)),
+                });
+            }
+        }
+        let directory = Directory::new(
+            &crate::machines_held::with(
+                cluster::State::default(),
+                vec![
+                    machine("mch_own", Running, "net_a", "10.9.0.7", &[]),
+                    machine("mch_db", Running, "net_a", "10.9.0.2", &["db"]),
+                    connected,
+                    shut,
+                ],
+            ),
+            "worker-0",
+        );
+        assert_eq!(directory.network(Scope::Cluster, shared), Some("net_a"));
+        assert_eq!(
+            directory.addresses_of(shared, "db"),
+            Some(vec![Ipv4Addr::new(10, 9, 0, 2)]),
+            "its own network's name"
+        );
+        assert_eq!(
+            directory.addresses_of(shared, "secret"),
+            None,
+            "never the connected network's"
+        );
+        assert!(
+            !directory.shut.contains(&(Scope::Cluster, shared)),
+            "nor shut for a connected net that lets nothing out"
+        );
+        let scope = Scope::Evpn(Vni::new(10042).expect("a number"));
+        assert_eq!(directory.network(scope, shared), Some("net_c"));
+        assert_eq!(
+            directory.addresses_in(scope, shared, "secret"),
+            Some(vec![shared, Ipv4Addr::new(10, 9, 0, 8)]),
+            "the connected net reads its own network's names"
+        );
+        assert_eq!(directory.addresses_in(scope, shared, "db"), None);
+        assert!(directory.shut.contains(&(scope, shared)));
+        assert_eq!(
+            directory.network(Scope::Cluster, Ipv4Addr::new(10, 9, 0, 8)),
+            None
+        );
     }
 
     fn looked_up(from: Ipv4Addr, asked: &str) -> Option<Vec<Ipv4Addr>> {
         let directory = directory();
-        let network = directory.network(from)?;
+        let network = directory.network(Scope::Cluster, from)?;
         directory
             .named(network, &name(asked)?)
             .map(<[Ipv4Addr]>::to_vec)
@@ -607,15 +878,18 @@ mod tests {
     #[test]
     fn a_name_held_by_several_answers_their_addresses_in_the_order_the_machines_were_made() {
         use model::Phase::Running;
-        let directory = Directory::new(&crate::machines_held::with(
-            cluster::State::default(),
-            vec![
-                machine("mch_z", Running, "net_a", "10.64.0.9", &["web"]),
-                machine("mch_a", Running, "net_a", "10.64.0.5", &["web"]),
-            ],
-        ));
+        let directory = Directory::new(
+            &crate::machines_held::with(
+                cluster::State::default(),
+                vec![
+                    machine("mch_z", Running, "net_a", "10.64.0.9", &["web"]),
+                    machine("mch_a", Running, "net_a", "10.64.0.5", &["web"]),
+                ],
+            ),
+            "worker-0",
+        );
         let network = directory
-            .network(Ipv4Addr::new(10, 64, 0, 9))
+            .network(Scope::Cluster, Ipv4Addr::new(10, 64, 0, 9))
             .expect("the asker's network");
         assert_eq!(
             directory.named(network, &name("web").expect("a name")),
@@ -644,6 +918,7 @@ mod tests {
     fn our_name_is_answered_with_its_addresses_for_a_few_seconds() {
         let reply = answered(respond(
             &directory(),
+            Scope::Cluster,
             ASKER,
             &question("DB.", RecordType::A),
             Transport::Udp,
@@ -662,6 +937,7 @@ mod tests {
         for kind in [RecordType::AAAA, RecordType::MX, RecordType::TXT] {
             let reply = answered(respond(
                 &directory(),
+                Scope::Cluster,
                 ASKER,
                 &question("db.", kind),
                 Transport::Udp,
@@ -681,6 +957,7 @@ mod tests {
             assert_eq!(
                 respond(
                     &directory(),
+                    Scope::Cluster,
                     ASKER,
                     &question(asked, RecordType::A),
                     Transport::Udp
@@ -695,6 +972,7 @@ mod tests {
     fn whoever_is_no_machine_is_refused_and_a_broken_question_is_a_format_error() {
         let stranger = answered(respond(
             &directory(),
+            Scope::Cluster,
             Ipv4Addr::new(192, 0, 2, 1),
             &question("db.", RecordType::A),
             Transport::Udp,
@@ -702,15 +980,27 @@ mod tests {
         assert_eq!(stranger.metadata.response_code, ResponseCode::Refused);
         let mut broken = question("db.", RecordType::A);
         broken.truncate(broken.len() - 3);
-        let broken = answered(respond(&directory(), ASKER, &broken, Transport::Udp));
+        let broken = answered(respond(
+            &directory(),
+            Scope::Cluster,
+            ASKER,
+            &broken,
+            Transport::Udp,
+        ));
         assert_eq!(broken.metadata.response_code, ResponseCode::FormErr);
         assert_eq!(broken.metadata.id, 4242);
         assert_eq!(
-            respond(&directory(), ASKER, &[1, 2, 3], Transport::Udp),
+            respond(
+                &directory(),
+                Scope::Cluster,
+                ASKER,
+                &[1, 2, 3],
+                Transport::Udp
+            ),
             Reply::Silence
         );
         assert_eq!(
-            respond(&directory(), ASKER, &[], Transport::Udp),
+            respond(&directory(), Scope::Cluster, ASKER, &[], Transport::Udp),
             Reply::Silence
         );
         let mut answer = Message::response(7, OpCode::Query);
@@ -721,6 +1011,7 @@ mod tests {
         assert_eq!(
             respond(
                 &directory(),
+                Scope::Cluster,
                 ASKER,
                 &answer.to_vec().unwrap(),
                 Transport::Udp
@@ -742,15 +1033,19 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let directory = Directory::new(&crate::machines_held::with(
-            cluster::State {
-                ..Default::default()
-            },
-            machines,
-        ));
+        let directory = Directory::new(
+            &crate::machines_held::with(
+                cluster::State {
+                    ..Default::default()
+                },
+                machines,
+            ),
+            "worker-0",
+        );
         let asker = Ipv4Addr::new(10, 64, 1, 2);
         let cut = answered(respond(
             &directory,
+            Scope::Cluster,
             asker,
             &question("many.", RecordType::A),
             Transport::Udp,
@@ -758,6 +1053,7 @@ mod tests {
         assert!(cut.metadata.truncation);
         let whole = answered(respond(
             &directory,
+            Scope::Cluster,
             asker,
             &question("many.", RecordType::A),
             Transport::Tcp,
@@ -857,26 +1153,30 @@ mod tests {
     #[tokio::test]
     async fn a_machine_asking_over_udp_hears_our_names_and_the_world_s() {
         let (upstream, serving) = fake_upstream().await;
-        let directory = Directory::new(&crate::machines_held::with(
-            cluster::State {
-                ..Default::default()
-            },
-            vec![
-                machine(
-                    "mch_a",
-                    model::Phase::Running,
-                    "net_a",
-                    "10.64.0.2",
-                    &["db"],
-                ),
-                machine("mch_e", model::Phase::Running, "net_a", "127.0.0.1", &[]),
-            ],
-        ));
+        let directory = Directory::new(
+            &crate::machines_held::with(
+                cluster::State {
+                    ..Default::default()
+                },
+                vec![
+                    machine(
+                        "mch_a",
+                        model::Phase::Running,
+                        "net_a",
+                        "10.64.0.2",
+                        &["db"],
+                    ),
+                    machine("mch_e", model::Phase::Running, "net_a", "127.0.0.1", &[]),
+                ],
+            ),
+            "worker-0",
+        );
         let (_keep, current) = watch::channel(Arc::new(directory));
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let at = socket.local_addr().unwrap();
         let stop = CancellationToken::new();
         let answering = tokio::spawn(datagrams(
+            Scope::Cluster,
             socket,
             current,
             Arc::from([upstream]),
@@ -934,24 +1234,27 @@ mod tests {
     /// a net of its network named db.
     fn asking_with(egress: Option<model::egress::Egress>) -> Directory {
         let asker = machine("mch_e", model::Phase::Running, "net_a", "10.64.0.6", &[]);
-        Directory::new(&crate::machines_held::with(
-            cluster::State {
-                ..Default::default()
-            },
-            vec![
-                machine(
-                    "mch_a",
-                    model::Phase::Running,
-                    "net_a",
-                    "10.64.0.2",
-                    &["db"],
-                ),
-                match egress {
-                    Some(egress) => egress_of(asker, egress),
-                    None => asker,
+        Directory::new(
+            &crate::machines_held::with(
+                cluster::State {
+                    ..Default::default()
                 },
-            ],
-        ))
+                vec![
+                    machine(
+                        "mch_a",
+                        model::Phase::Running,
+                        "net_a",
+                        "10.64.0.2",
+                        &["db"],
+                    ),
+                    match egress {
+                        Some(egress) => egress_of(asker, egress),
+                        None => asker,
+                    },
+                ],
+            ),
+            "worker-0",
+        )
     }
 
     #[test]
@@ -967,6 +1270,7 @@ mod tests {
             ] {
                 let reply = answered(respond(
                     &directory,
+                    Scope::Cluster,
                     ASKER,
                     &question(asked, kind),
                     transport,
@@ -982,6 +1286,7 @@ mod tests {
             }
             let ours = answered(respond(
                 &directory,
+                Scope::Cluster,
                 ASKER,
                 &question("db.", RecordType::A),
                 transport,
@@ -1003,6 +1308,7 @@ mod tests {
                 assert_eq!(
                     respond(
                         &directory,
+                        Scope::Cluster,
                         ASKER,
                         &question("example.com.", RecordType::A),
                         transport
@@ -1013,6 +1319,7 @@ mod tests {
                 assert_eq!(
                     addresses(&answered(respond(
                         &directory,
+                        Scope::Cluster,
                         ASKER,
                         &question("db.", RecordType::A),
                         transport,
@@ -1028,21 +1335,25 @@ mod tests {
         let (upstream, serving) = fake_upstream().await;
         let served = |egress: Option<model::egress::Egress>| {
             let asker = machine("mch_e", model::Phase::Running, "net_a", "127.0.0.1", &[]);
-            Arc::new(Directory::new(&crate::machines_held::with(
-                cluster::State {
-                    ..Default::default()
-                },
-                vec![match egress {
-                    Some(egress) => egress_of(asker, egress),
-                    None => asker,
-                }],
-            )))
+            Arc::new(Directory::new(
+                &crate::machines_held::with(
+                    cluster::State {
+                        ..Default::default()
+                    },
+                    vec![match egress {
+                        Some(egress) => egress_of(asker, egress),
+                        None => asker,
+                    }],
+                ),
+                "worker-0",
+            ))
         };
         let (change, current) = watch::channel(served(None));
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let at = socket.local_addr().unwrap();
         let stop = CancellationToken::new();
         let answering = tokio::spawn(datagrams(
+            Scope::Cluster,
             socket,
             current,
             Arc::from([upstream]),

@@ -42,6 +42,8 @@ fn cluster() -> State {
     done::<model::Network>(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: String::from("n1"),
             made: None,
             described: None,
@@ -109,6 +111,8 @@ fn creates_proposed_together_get_addresses_of_their_own() {
     done::<model::Network>(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: String::from("n2"),
             made: None,
             described: None,

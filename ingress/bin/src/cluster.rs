@@ -385,13 +385,17 @@ fn worker(member: &proto::Member) -> Option<Worker> {
     }
 }
 
+/// The machine `placed` as the ingress node sees it: with its nets of the
+/// cluster's own scope alone. A net of a connected network is reached
+/// through its fabric and never through an ingress node, which finds a net
+/// by its address alone.
 fn machine(placed: &proto::Placed) -> Machine {
     let nets: Vec<&virtax_machine::proto::NetDevice> = placed
         .shape
         .iter()
         .flat_map(|shape| &shape.devices)
         .filter_map(|device| match &device.kind {
-            Some(device::Kind::Net(net)) => Some(net),
+            Some(device::Kind::Net(net)) if net.scope.is_none() => Some(net),
             _ => None,
         })
         .collect();
@@ -604,6 +608,44 @@ mod tests {
             let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
         }
         state
+    }
+
+    #[test]
+    fn a_net_of_a_connected_network_is_no_part_of_what_the_ingress_node_sees() {
+        let placed = proto::Placed {
+            id: "m1".to_owned(),
+            shape: Some(Shape {
+                devices: vec![
+                    Device {
+                        kind: Some(device::Kind::Net(NetDevice {
+                            name: "fabric".to_owned(),
+                            address: Some("10.1.0.2".to_owned()),
+                            scope: Some(10042),
+                            ..Default::default()
+                        })),
+                    },
+                    Device {
+                        kind: Some(device::Kind::Net(NetDevice {
+                            name: "eth0".to_owned(),
+                            address: Some("10.64.0.9".to_owned()),
+                            ..Default::default()
+                        })),
+                    },
+                ],
+                ..Default::default()
+            }),
+            on: Some("worker-0".to_owned()),
+            ..Default::default()
+        };
+        let seen = machine(&placed);
+        assert_eq!(
+            seen.nets
+                .iter()
+                .map(|net| net.name.as_str())
+                .collect::<Vec<_>>(),
+            ["eth0"]
+        );
+        assert_eq!(seen.address, Some("10.64.0.9".parse().expect("an address")));
     }
 
     fn kek() -> SecretKey {

@@ -13,6 +13,8 @@ fn at(rules: u32) -> State {
 fn network(id: String) -> proto::Change {
     proto::Change {
         change: Some(Change::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id,
             made: None,
             described: None,

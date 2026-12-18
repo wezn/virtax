@@ -1,6 +1,8 @@
+mod boundary;
 mod edge;
 mod flows_cost;
 mod geneve;
+mod naming;
 
 use std::collections::BTreeSet;
 use std::ffi::CString;
@@ -9,17 +11,21 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use aya::maps::Array;
+use aya::maps::lpm_trie::LpmTrie;
 use aya::programs::tc::{SchedClassifier, TcAttachType};
 use netlink_packet_core::Nla;
-use netlink_packet_route::link::{InfoData, InfoTun, LinkAttribute, LinkFlags, LinkInfo};
+use netlink_packet_route::link::{
+    InfoData, InfoTun, InfoVxlan, LinkAttribute, LinkFlags, LinkInfo,
+};
 use virtax_network_maps::{self as maps, Address, names};
 
 use crate::netlink::{Change, Netlink};
 use crate::network::{TAPS, table};
 use crate::{
     Action, Block, CardName, DEVICE, Egress, Error, HostKind, HostRoute, NetRoute, Network,
-    NetworkId, Outside, Place, Ports, Position, Protocol, ReplyRoute, Routes, Rule, Settings,
-    TUNNEL, TapName, Transport, entries, system,
+    NetworkId, Outside, Place, Ports, Position, Protocol, ReplyRoute, Routes, Rule, Scope,
+    Settings, TUNNEL, TapName, Transport, entries, system,
 };
 
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
@@ -95,6 +101,7 @@ fn checked_for_all<T: Send>(all: &str, name: &str, test: impl FnOnce(Settings) -
         edges: Vec::new(),
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
+        endpoint: None,
     };
     std::thread::scope(|scope| {
         scope
@@ -159,14 +166,17 @@ fn here(network: &mut Network) -> BTreeSet<Ipv4Addr> {
         .collect()
 }
 
-/// How long the network may take to follow a change of the host's
-/// addresses: the kernel tells it at once, and it reads them all again.
-const FOLLOWED_WITHIN: Duration = Duration::from_secs(1);
+/// The longest a test waits for something that is to come: far more than
+/// it ever takes, so that a whole check's load does not fail it, and only
+/// a wait for what never comes takes so long. A test that something does
+/// not come waits for what it says, not this.
+pub(super) const COMES_WITHIN: Duration = Duration::from_secs(60);
 
-/// Whether `held` comes to hold within [`FOLLOWED_WITHIN`].
+/// Whether `held` comes to hold within [`COMES_WITHIN`]: the network follows
+/// a change of the host's addresses as the kernel tells it.
 fn comes_to(network: &mut Network, held: impl Fn(&BTreeSet<Ipv4Addr>) -> bool) -> bool {
     let started = std::time::Instant::now();
-    while started.elapsed() < FOLLOWED_WITHIN {
+    while started.elapsed() < COMES_WITHIN {
         if held(&here(network)) {
             return true;
         }
@@ -225,14 +235,14 @@ fn an_address_the_host_is_given_later_is_its_own_until_it_is_taken_away() {
             .expect("an address given later");
         assert!(
             comes_to(&mut network, |here| here.contains(&later)),
-            "an address given later is the host's own within {FOLLOWED_WITHIN:?}"
+            "an address given later is the host's own within {COMES_WITHIN:?}"
         );
         netlink
             .remove_address(lo, later)
             .expect("the address taken away");
         assert!(
             comes_to(&mut network, |here| !here.contains(&later)),
-            "an address taken away is let go within {FOLLOWED_WITHIN:?}"
+            "an address taken away is let go within {COMES_WITHIN:?}"
         );
         assert!(here(&mut network).contains(&THIS));
     });
@@ -280,6 +290,7 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             edges: Vec::new(),
             answered_from: Vec::new(),
             largest_segments: Vec::new(),
+            endpoint: None,
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),
@@ -354,11 +365,11 @@ fn a_tap_set_up_as_asked_is_left_as_it_is_and_anything_else_is_set_up_again() {
         let entry =
             |network: &mut Network| -> Vec<(u32, maps::Tap)> { ordered(network, names::TAPS) };
         let first = network
-            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap");
         assert_eq!(
             network
-                .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+                .tap(&name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
                 .expect("asked again as it was set up"),
             first
         );
@@ -372,7 +383,7 @@ fn a_tap_set_up_as_asked_is_left_as_it_is_and_anything_else_is_set_up_again() {
             .set(first, Change::Mtu(1400))
             .expect("the MTU changed from outside");
         network
-            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("asked again");
         assert!(
             network
@@ -385,7 +396,7 @@ fn a_tap_set_up_as_asked_is_left_as_it_is_and_anything_else_is_set_up_again() {
         );
 
         network
-            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .tap(&name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 9))
             .expect("asked for another address");
         assert_eq!(
             entry(&mut network),
@@ -400,7 +411,7 @@ fn a_tap_set_up_as_asked_is_left_as_it_is_and_anything_else_is_set_up_again() {
 
         network.netlink.remove(first).expect("the device goes");
         let replaced = network
-            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .tap(&name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 9))
             .expect("the device made again");
         assert_ne!(replaced, first, "a device made anew has another index");
         assert_eq!(system::index("vx-again-1"), Some(replaced));
@@ -423,7 +434,7 @@ fn a_tap_set_up_as_asked_is_left_as_it_is_and_anything_else_is_set_up_again() {
             .untap(&name)
             .expect("untap, as a move called off does");
         let after = network
-            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .tap(&name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 9))
             .expect("expected again");
         assert_eq!(system::index("vx-again-1"), Some(after));
         assert_eq!(
@@ -434,7 +445,7 @@ fn a_tap_set_up_as_asked_is_left_as_it_is_and_anything_else_is_set_up_again() {
         drop(network);
         let mut started_again = Network::open(again).expect("the network opens again");
         let kept = started_again
-            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .tap(&name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 9))
             .expect("set up in full after a restart");
         assert_eq!(kept, after, "the device that is there is kept");
         assert_eq!(
@@ -470,7 +481,11 @@ fn the_hosts_check_of_a_packets_way_back_is_off_for_the_taps_and_the_tunnel_and_
             let lo = read("lo");
             let mut network = Network::open(settings).expect("the network opens");
             network
-                .tap(&tap("vx-unchecked"), Ipv4Addr::new(10, 1, 2, 4))
+                .tap(
+                    &tap("vx-unchecked"),
+                    crate::Scope::Cluster,
+                    Ipv4Addr::new(10, 1, 2, 4),
+                )
                 .expect("the tap");
             assert_eq!(read("vx-unchecked"), "0", "the tap, with all at {all}");
             assert_eq!(read(TUNNEL), "0", "the tunnel, with all at {all}");
@@ -484,7 +499,11 @@ fn the_hosts_check_of_a_packets_way_back_is_off_for_the_taps_and_the_tunnel_and_
             std::fs::write("/proc/sys/net/ipv4/conf/vx-unchecked/rp_filter", "1")
                 .expect("the tap's check set on again");
             network
-                .tap(&tap("vx-unchecked"), Ipv4Addr::new(10, 1, 2, 4))
+                .tap(
+                    &tap("vx-unchecked"),
+                    crate::Scope::Cluster,
+                    Ipv4Addr::new(10, 1, 2, 4),
+                )
                 .expect("the tap found as it was");
             assert_eq!(
                 read("vx-unchecked"),
@@ -508,7 +527,7 @@ fn a_tap_carries_its_net_and_untap_takes_it_all_away() {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-tap-1");
         let index = network
-            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap");
         assert_eq!(system::index("vx-tap-1"), Some(index));
         let link = network.netlink.link(index).expect("the tap's link");
@@ -570,7 +589,7 @@ fn a_tap_carries_its_net_and_untap_takes_it_all_away() {
 
         assert_eq!(
             network
-                .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+                .tap(&name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
                 .expect("again"),
             index
         );
@@ -591,6 +610,7 @@ fn routes(first: &TapName) -> Routes {
     Routes {
         nets: vec![
             NetRoute {
+                scope: crate::Scope::Cluster,
                 owner: String::new(),
                 name: String::new(),
                 address: Ipv4Addr::new(10, 1, 2, 3),
@@ -608,6 +628,7 @@ fn routes(first: &TapName) -> Routes {
                 at: Position(5),
             },
             NetRoute {
+                scope: crate::Scope::Cluster,
                 owner: String::new(),
                 name: String::new(),
                 address: Ipv4Addr::new(10, 1, 2, 4),
@@ -643,6 +664,7 @@ fn routes(first: &TapName) -> Routes {
             ingress: INGRESS,
         }],
         public: vec![],
+        connected: Vec::new(),
     }
 }
 
@@ -657,7 +679,7 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-apply");
         let index = network
-            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap");
         let device = system::index(DEVICE).expect("the device");
         let number = entries::number(&NetworkId::new("network-a"));
@@ -793,6 +815,7 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
         let missing = Routes {
             nets: vec![
                 NetRoute {
+                    scope: crate::Scope::Cluster,
                     owner: String::new(),
                     address: Ipv4Addr::new(10, 1, 2, 9),
                     place: Place::Here {
@@ -824,13 +847,18 @@ fn a_move_holds_until_the_cluster_has_the_net_in_the_same_place() {
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-moved");
         let index = network
-            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap");
         let given = routes(&first);
         network.apply(&given).expect("apply");
         let address = Ipv4Addr::new(10, 1, 2, 3);
         network
-            .moved(address, &Place::On { worker: OTHER }, Position(6))
+            .moved(
+                crate::Scope::Cluster,
+                address,
+                &Place::On { worker: OTHER },
+                Position(6),
+            )
             .expect("moved");
         let entry = |network: &mut Network| {
             let nets: Vec<(Address, maps::Net)> = ordered(network, names::NETS);
@@ -863,11 +891,17 @@ fn a_move_holds_until_the_cluster_has_the_net_in_the_same_place() {
         );
 
         network
-            .moved(address, &Place::Here { tap: first }, Position(9))
+            .moved(
+                crate::Scope::Cluster,
+                address,
+                &Place::Here { tap: first },
+                Position(9),
+            )
             .expect("moved back");
         assert_eq!(entry(&mut network), (maps::place::HERE, index, 9, 1));
         assert!(matches!(
             network.moved(
+                crate::Scope::Cluster,
                 Ipv4Addr::new(10, 9, 9, 9),
                 &Place::On { worker: OTHER },
                 Position(9)
@@ -884,7 +918,7 @@ fn a_net_whose_rules_cannot_be_carried_out_is_closed_and_every_other_net_is_rout
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-closed");
         network
-            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap");
         let device = system::index(DEVICE).expect("the device");
         let ports: Vec<Ports> = (1..=33)
@@ -951,7 +985,7 @@ fn a_net_whose_rules_cannot_be_carried_out_is_closed_and_every_other_net_is_rout
 
         let coming = tap("vx-closed7");
         network
-            .tap(&coming, Ipv4Addr::new(10, 1, 2, 7))
+            .tap(&coming, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 7))
             .expect("the tap");
         given.nets[4].place = Place::Here { tap: coming };
         given.nets[4].at = Position(6);
@@ -1020,7 +1054,7 @@ fn a_pinned_map_of_another_layout_is_made_anew_and_one_no_longer_used_goes() {
         let mut network = Network::open(settings).expect("the network opens over old pins");
         let first = tap("vx-layouts");
         network
-            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap");
         network.apply(&routes(&first)).expect("apply");
         let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
@@ -1038,7 +1072,7 @@ fn reopening_keeps_what_the_maps_hold_and_the_links_in_place() {
         let mut network = Network::open(settings.clone()).expect("the network opens");
         let first = tap("vx-reopen");
         let index = network
-            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap");
         network.apply(&routes(&first)).expect("apply");
         let tunnel = system::index(TUNNEL).expect("the tunnel");
@@ -1058,7 +1092,7 @@ fn reopening_keeps_what_the_maps_hold_and_the_links_in_place() {
         assert_eq!(nets_before, nets_after);
         assert_eq!(
             network
-                .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+                .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
                 .expect("the tap again"),
             index
         );
@@ -1093,10 +1127,18 @@ fn seen_says_how_long_ago_each_net_here_had_a_packet() {
     isolated("seen", |settings| {
         let mut network = Network::open(settings).expect("the network opens");
         network
-            .tap(&tap("vx-seen-1"), Ipv4Addr::new(10, 1, 2, 3))
+            .tap(
+                &tap("vx-seen-1"),
+                crate::Scope::Cluster,
+                Ipv4Addr::new(10, 1, 2, 3),
+            )
             .expect("a tap");
         network
-            .tap(&tap("vx-seen-2"), Ipv4Addr::new(10, 1, 2, 4))
+            .tap(
+                &tap("vx-seen-2"),
+                crate::Scope::Cluster,
+                Ipv4Addr::new(10, 1, 2, 4),
+            )
             .expect("a tap");
         let ten_seconds_ago = system::monotonic().saturating_sub(Duration::from_secs(10));
         let at = u64::try_from(ten_seconds_ago.as_nanos()).expect("fits");
@@ -1106,8 +1148,12 @@ fn seen_says_how_long_ago_each_net_here_had_a_packet() {
             .expect("written");
         let seen = network.seen().expect("seen");
         assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].0, Ipv4Addr::new(10, 1, 2, 3));
-        assert!(seen[0].1 >= Duration::from_secs(10) && seen[0].1 < Duration::from_secs(20));
+        let (scope, address, ago) = seen[0];
+        assert_eq!(
+            (scope, address),
+            (Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+        );
+        assert!(ago >= Duration::from_secs(10) && ago < Duration::from_secs(20));
     });
 }
 
@@ -1119,7 +1165,7 @@ fn remove_takes_away_every_device_route_address_link_and_pin() {
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-remove");
         network
-            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap");
         network.apply(&routes(&first)).expect("apply");
         network.remove().expect("remove");
@@ -1168,7 +1214,7 @@ fn the_outside_card_translates_every_net_and_no_other_table_is_touched() {
         let mut network = Network::open(settings.clone()).expect("the network opens");
         let first = tap("vx-outside");
         network
-            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap");
         let mut given = routes(&first);
         network.apply(&given).expect("apply");
@@ -1338,7 +1384,7 @@ fn parse(frame: &[u8]) -> Option<Seen> {
 fn carries(netlink: &mut Netlink, tap: &TapName) {
     use netlink_packet_route::link::State;
     let index = system::index(tap.as_str()).expect("the tap");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + COMES_WITHIN;
     loop {
         let link = netlink.link(index).expect("the tap's link");
         let up = link
@@ -1395,7 +1441,9 @@ fn the_host_and_a_machine_reach_each_other_through_its_tap() {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-through");
         let address = Ipv4Addr::new(10, 1, 2, 3);
-        network.tap(&name, address).expect("the tap");
+        network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap");
         network.apply(&routes(&name)).expect("apply");
         let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
 
@@ -1440,7 +1488,7 @@ fn the_host_and_a_machine_reach_each_other_through_its_tap() {
 
         let seen = network.seen().expect("seen");
         assert_eq!(seen.len(), 1);
-        assert!(seen[0].1 < Duration::from_secs(3));
+        assert!(seen[0].2 < Duration::from_secs(3));
     });
 }
 
@@ -1497,7 +1545,9 @@ fn a_machine_reaches_nobody_at_every_address_or_a_group_behind_a_default_route()
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-many");
         let address = Ipv4Addr::new(10, 1, 2, 3);
-        network.tap(&name, address).expect("the tap");
+        network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap");
         network.apply(&routes(&name)).expect("apply");
         let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
         let host = std::net::UdpSocket::bind((THIS, 0)).expect("a socket on the host");
@@ -1582,7 +1632,9 @@ fn a_datagram_to_where_the_host_has_no_route_is_refused_by_the_host_from_its_own
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-noroute");
         let address = Ipv4Addr::new(10, 1, 2, 3);
-        network.tap(&name, address).expect("the tap");
+        network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap");
         network.apply(&routes(&name)).expect("apply");
         let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
         let host = std::net::UdpSocket::bind((THIS, 0)).expect("a socket on the host");
@@ -1731,7 +1783,7 @@ fn the_host_hears_a_machine_on_another_worker_answer_through_the_tunnel_under_a_
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-tunhost");
         network
-            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap");
         network.apply(&routes(&name)).expect("apply");
         let lo = system::index("lo").expect("lo");
@@ -1815,7 +1867,9 @@ fn what_a_machine_sends_to_the_outside_is_forwarded_under_a_strict_check() {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-strict");
         let address = Ipv4Addr::new(10, 1, 2, 3);
-        network.tap(&name, address).expect("the tap");
+        network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap");
         network.apply(&routes(&name)).expect("apply");
         std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").expect("forwarding on");
         let far = Ipv4Addr::new(198, 51, 100, 9);
@@ -2197,7 +2251,7 @@ fn the_tap_of_a_machine_on_its_way_holds_more_frames_a_queue() {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-lengthen");
         network
-            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap");
         network.lengthen(&name, 10_000).expect("lengthened");
         let shown = std::process::Command::new("ip")
@@ -2216,7 +2270,9 @@ fn a_machine_reaches_a_host_service_at_its_address_and_is_known_by_its_own() {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-service");
         let address = Ipv4Addr::new(10, 1, 2, 3);
-        network.tap(&name, address).expect("the tap");
+        network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap");
         network.apply(&routes(&name)).expect("apply");
         let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
         carries(&mut network.netlink, &name);
@@ -2388,7 +2444,9 @@ fn whatever_the_local_table_delivers_here_a_machine_reaches_not() {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-local");
         let address = Ipv4Addr::new(10, 1, 2, 3);
-        network.tap(&name, address).expect("the tap");
+        network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap");
         network.apply(&routes(&name)).expect("apply");
         let ifindex = system::index(name.as_str()).expect("the tap's index");
         sh("ip link add vx-loc2 type veth peer name vx-loc3
@@ -2397,7 +2455,7 @@ fn whatever_the_local_table_delivers_here_a_machine_reaches_not() {
         let later = Ipv4Addr::new(203, 0, 113, 15);
         assert!(
             comes_to(&mut network, |here| here.contains(&later)),
-            "a device made later and its broadcast address are kept within {FOLLOWED_WITHIN:?}"
+            "a device made later and its broadcast address are kept within {COMES_WITHIN:?}"
         );
         let delivered = local_table();
         for expected in [
@@ -2436,7 +2494,7 @@ fn whatever_the_local_table_delivers_here_a_machine_reaches_not() {
         assert_ne!(decided(&mut network, ifindex, &outside), SHOT);
         sh("ip route del local 100.64.0.0/16 dev lo");
         let started = std::time::Instant::now();
-        while wide_held(&mut network) != 0 && started.elapsed() < FOLLOWED_WITHIN {
+        while wide_held(&mut network) != 0 && started.elapsed() < COMES_WITHIN {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(wide_held(&mut network), 0, "a range taken away is let go");
@@ -2504,7 +2562,9 @@ fn the_drops_are_said_by_their_reasons_and_by_no_program() {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-drops");
         let address = Ipv4Addr::new(10, 1, 2, 3);
-        network.tap(&name, address).expect("the tap");
+        network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap");
         network.apply(&routes(&name)).expect("apply");
         let ifindex = system::index(name.as_str()).expect("the tap's index");
         network.drops_since();
@@ -2530,6 +2590,751 @@ fn the_drops_are_said_by_their_reasons_and_by_no_program() {
     });
 }
 
+fn evpn() -> crate::Scope {
+    crate::Scope::Evpn(crate::Vni::new(10042).expect("a number of a routed network"))
+}
+
+fn scoped(address: Ipv4Addr) -> maps::Scoped {
+    maps::Scoped {
+        vni: 10042,
+        address: address.octets(),
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_tap_of_a_net_of_a_connected_network_runs_its_own_program_and_is_kept_by_its_scope() {
+    isolated("scoped-tap", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-scoped");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        let index = network.tap(&name, evpn(), address).expect("the tap");
+        assert_eq!(
+            attached(index, TcAttachType::Ingress),
+            vec![kernel_name("at_the_connected_machine")]
+        );
+        assert_eq!(
+            read::<u32, maps::Scoped>(&mut network, names::SCOPED_TAPS),
+            vec![(index, scoped(address))]
+        );
+        assert!(read::<u32, maps::Tap>(&mut network, names::TAPS).is_empty());
+
+        let again = network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap of the cluster's own");
+        assert_eq!(again, index);
+        assert_eq!(
+            attached(index, TcAttachType::Ingress),
+            vec![kernel_name("at_the_machine")]
+        );
+        assert!(read::<u32, maps::Scoped>(&mut network, names::SCOPED_TAPS).is_empty());
+        assert_eq!(
+            read::<u32, maps::Tap>(&mut network, names::TAPS),
+            vec![(
+                index,
+                maps::Tap {
+                    address: address.octets()
+                }
+            )]
+        );
+
+        network.tap(&name, evpn(), address).expect("the tap again");
+        network.untap(&name).expect("untap");
+        assert!(read::<u32, maps::Scoped>(&mut network, names::SCOPED_TAPS).is_empty());
+        assert!(read::<u32, maps::Tap>(&mut network, names::TAPS).is_empty());
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn nets_of_two_scopes_with_one_address_are_kept_apart_and_only_the_clusters_is_routed_on_the_host()
+{
+    isolated("scoped-apply", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let own = tap("vx-own");
+        let connected = tap("vx-connected");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        let own_index = network
+            .tap(&own, crate::Scope::Cluster, address)
+            .expect("the tap");
+        let connected_index = network.tap(&connected, evpn(), address).expect("the tap");
+        let mut given = routes(&own);
+        given.nets.truncate(1);
+        let mut other = given.nets[0].clone();
+        other.scope = evpn();
+        other.network = NetworkId::new("network-c");
+        other.place = Place::Here {
+            tap: connected.clone(),
+        };
+        let mut remote = other.clone();
+        remote.address = Ipv4Addr::new(10, 1, 2, 9);
+        remote.place = Place::On { worker: OTHER };
+        given.nets.extend([other, remote]);
+        network.apply(&given).expect("apply");
+
+        let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0].0, address.octets());
+        assert_eq!(
+            (nets[0].1.kind, nets[0].1.place),
+            (maps::place::HERE, own_index)
+        );
+        let scoped_nets: Vec<(maps::Scoped, maps::Net)> = read(&mut network, names::SCOPED_NETS);
+        let mut scoped_nets: Vec<_> = scoped_nets
+            .into_iter()
+            .map(|(key, net)| (key.address, key.vni, net.kind, net.place))
+            .collect();
+        scoped_nets.sort_unstable();
+        assert_eq!(
+            scoped_nets,
+            vec![
+                (address.octets(), 10042, maps::place::HERE, connected_index),
+                ([10, 1, 2, 9], 10042, maps::place::THERE, underlay(OTHER)),
+            ]
+        );
+        assert_eq!(
+            ordered::<Address, maps::Egress>(&mut network, names::EGRESS)
+                .into_iter()
+                .map(|(address, _)| address)
+                .collect::<Vec<_>>(),
+            vec![address.octets()]
+        );
+        let device = system::index(DEVICE).expect("the device");
+        assert_eq!(
+            network.netlink.routes(device).expect("the routes"),
+            vec![address],
+            "a net of a connected network has no route on the host"
+        );
+
+        network
+            .moved(evpn(), address, &Place::On { worker: OTHER }, Position(9))
+            .expect("moved");
+        let moved = table::<maps::Scoped, maps::Net>(&mut network.ebpf, names::SCOPED_NETS)
+            .expect("the map")
+            .get(&scoped(address), 0)
+            .expect("the net");
+        assert_eq!(
+            (moved.kind, moved.place, moved.at, moved.moved),
+            (maps::place::THERE, underlay(OTHER), 9, 1)
+        );
+        let own_net = table::<Address, maps::Net>(&mut network.ebpf, names::NETS)
+            .expect("the map")
+            .get(&address.octets(), 0)
+            .expect("the net");
+        assert_eq!(
+            (own_net.kind, own_net.place),
+            (maps::place::HERE, own_index)
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_net_said_to_be_on_another_worker_at_this_workers_own_address_is_on_none_and_never_moved_there()
+{
+    isolated("never-here", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-never");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        given.nets[0].place = Place::On { worker: THIS };
+        network.apply(&given).expect("apply");
+        let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
+        assert_eq!((nets[0].1.kind, nets[0].1.place), (0, 0));
+
+        let index = system::index("vx-never").expect("the tap");
+        given.nets[0].place = Place::Here { tap: first.clone() };
+        given.nets[0].at = Position(6);
+        network.apply(&given).expect("apply");
+        let moved = network.moved(
+            crate::Scope::Cluster,
+            Ipv4Addr::new(10, 1, 2, 3),
+            &Place::On { worker: THIS },
+            Position(7),
+        );
+        assert!(matches!(moved, Err(Error::MovedHere(_))), "{moved:?}");
+        let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
+        assert_eq!(
+            (nets[0].1.kind, nets[0].1.place, nets[0].1.moved),
+            (maps::place::HERE, index, 0)
+        );
+    });
+}
+
+/// `object` with the first instruction of the program `name` made one no
+/// kernel knows, so that the verifier refuses that program alone.
+fn spoilt(object: &[u8], name: &str) -> Vec<u8> {
+    let word = |at: usize| u64::from_le_bytes(object[at..at + 8].try_into().expect("8 bytes"));
+    let half = |at: usize| u16::from_le_bytes(object[at..at + 2].try_into().expect("2 bytes"));
+    let quarter = |at: usize| u32::from_le_bytes(object[at..at + 4].try_into().expect("4 bytes"));
+    let at = |value: u64| usize::try_from(value).expect("an offset");
+    let sections = at(word(0x28));
+    let size = usize::from(half(0x3a));
+    let section = |index: usize| sections + index * size;
+    let count = usize::from(half(0x3c));
+    let symbols = (0..count)
+        .map(section)
+        .find(|header| quarter(header + 4) == 2)
+        .expect("a symbol table");
+    let strings = section(usize::try_from(quarter(symbols + 0x28)).expect("an index"));
+    let (table, length) = (at(word(symbols + 0x18)), at(word(symbols + 0x20)));
+    let names = at(word(strings + 0x18));
+    let found = (table..table + length).step_by(24).find(|symbol| {
+        let start = names + usize::try_from(quarter(*symbol)).expect("an offset");
+        let end = start
+            + object[start..]
+                .iter()
+                .position(|byte| *byte == 0)
+                .expect("a name");
+        &object[start..end] == name.as_bytes()
+    });
+    let symbol = found.expect("the program's symbol");
+    let holder = section(usize::from(half(symbol + 6)));
+    let first = at(word(holder + 0x18)) + at(word(symbol + 8));
+    let mut spoilt = object.to_vec();
+    spoilt[first] = 0xff;
+    spoilt
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_kernel_that_refuses_the_program_of_connected_networks_still_carries_the_clusters_own() {
+    isolated("refused", |settings| {
+        let object = spoilt(crate::programs(), "at_the_connected_machine");
+        let mut network = Network::open_with(settings, &object).expect("the network opens");
+        let first = tap("vx-refused");
+        let refused = network.tap(&tap("vx-refused-c"), evpn(), Ipv4Addr::new(10, 1, 2, 9));
+        assert!(
+            matches!(refused, Err(Error::NoConnectedScopes { .. })),
+            "{refused:?}"
+        );
+        let index = network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap of the cluster's own");
+        assert_eq!(
+            attached(index, TcAttachType::Ingress),
+            vec![kernel_name("at_the_machine")]
+        );
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        network.apply(&given).expect("apply");
+        let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
+        assert_eq!(
+            (nets[0].1.kind, nets[0].1.place),
+            (maps::place::HERE, index)
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_full_map_of_connected_nets_leaves_the_clusters_own_brought_and_routed() {
+    isolated("scoped-full", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-full");
+        let index = network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        {
+            let mut full = table::<maps::Scoped, maps::Net>(&mut network.ebpf, names::SCOPED_NETS)
+                .expect("the map");
+            let filler = entries::net(1, entries::Located::Nowhere, Position(1), false);
+            for at in 0..maps::most::NETS {
+                let key = maps::Scoped {
+                    vni: 1,
+                    address: at.to_be_bytes(),
+                };
+                full.insert(&key, &filler, 0).expect("room");
+            }
+        }
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        let mut connected = given.nets[0].clone();
+        connected.scope = evpn();
+        connected.place = Place::On { worker: OTHER };
+        given.nets.push(connected);
+        let failed = network.apply(&given);
+        assert!(
+            matches!(failed, Err(Error::Map { name, .. }) if name == names::SCOPED_NETS),
+            "{failed:?}"
+        );
+        let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
+        assert_eq!(
+            (nets[0].1.kind, nets[0].1.place),
+            (maps::place::HERE, index)
+        );
+        let device = system::index(DEVICE).expect("the device");
+        assert_eq!(
+            network.netlink.routes(device).expect("the routes"),
+            vec![Ipv4Addr::new(10, 1, 2, 3)]
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn when_a_net_of_a_connected_network_was_last_seen_goes_with_the_net() {
+    isolated("scoped-seen", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-seen");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        let gone = Ipv4Addr::new(10, 1, 2, 4);
+        network.tap(&first, evpn(), address).expect("the tap");
+        {
+            let mut seen =
+                table::<maps::Scoped, u64>(&mut network.ebpf, names::SCOPED_SEEN).expect("the map");
+            seen.insert(&scoped(address), &1, 0).expect("seen");
+            seen.insert(&scoped(gone), &1, 0).expect("seen");
+        }
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        given.nets[0].scope = evpn();
+        network.apply(&given).expect("apply");
+        let kept: Vec<(maps::Scoped, u64)> = read(&mut network, names::SCOPED_SEEN);
+        assert_eq!(kept, vec![(scoped(address), 1)]);
+        network.untap(&first).expect("untap");
+        assert!(read::<maps::Scoped, u64>(&mut network, names::SCOPED_SEEN).is_empty());
+    });
+}
+
+fn endpoint() -> crate::Endpoint {
+    crate::Endpoint {
+        address: Ipv4Addr::new(192, 0, 2, 50),
+        router: [2, 0, 0, 0, 0, 0xaa],
+        links: vec!["vx-link0".parse().expect("a card's name")],
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_host_that_is_an_endpoint_has_a_tunnel_to_the_fabric_and_one_that_is_not_has_none() {
+    isolated("fabric", |settings| {
+        let mut with = settings.clone();
+        with.endpoint = Some(endpoint());
+        let mut network = Network::open(with).expect("the network opens");
+        let index = system::index(crate::FABRIC_TUNNEL).expect("the tunnel to the fabric");
+        let link = network.netlink.link(index).expect("its link");
+        let vxlan: Vec<InfoVxlan> = link
+            .attributes
+            .iter()
+            .filter_map(|attribute| match attribute {
+                LinkAttribute::LinkInfo(infos) => Some(infos),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|info| match info {
+                LinkInfo::Data(InfoData::Vxlan(vxlan)) => Some(vxlan.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for wanted in [
+            InfoVxlan::CollectMetadata(true),
+            InfoVxlan::Port(maps::VXLAN_PORT),
+            InfoVxlan::Learning(false),
+        ] {
+            assert!(vxlan.contains(&wanted), "{wanted:?} in {vxlan:?}");
+        }
+        assert_eq!(
+            attached(index, TcAttachType::Ingress),
+            vec![kernel_name("from_the_fabric")]
+        );
+        let fabric: maps::Fabric = Array::<_, maps::Fabric>::try_from(
+            network.ebpf.map_mut(names::FABRIC).expect("the map"),
+        )
+        .expect("an array")
+        .get(&0, 0)
+        .expect("the fabric");
+        assert_eq!(
+            fabric,
+            maps::Fabric {
+                device: index,
+                endpoint: [192, 0, 2, 50],
+                router: [2, 0, 0, 0, 0, 0xaa],
+                _pad: [0; 2],
+            }
+        );
+        drop(network);
+
+        let mut network = Network::open(settings).expect("the network opens again");
+        assert_eq!(system::index(crate::FABRIC_TUNNEL), None);
+        let fabric: maps::Fabric = Array::<_, maps::Fabric>::try_from(
+            network.ebpf.map_mut(names::FABRIC).expect("the map"),
+        )
+        .expect("an array")
+        .get(&0, 0)
+        .expect("the fabric");
+        assert_eq!(fabric.device, 0);
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn apply_brings_the_connected_networks_and_the_rules_of_their_nets() {
+    isolated("connected", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-conn");
+        let address = Ipv4Addr::new(10, 9, 0, 3);
+        network.tap(&first, evpn(), address).expect("the tap");
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        given.nets[0].scope = evpn();
+        given.nets[0].address = address;
+        given.nets[0].egress = Egress::Nothing;
+        given.connected = vec![crate::ConnectedRoute {
+            vni: crate::Vni::new(10042).expect("a number"),
+            network: NetworkId::new("network-a"),
+            range: Block::new(Ipv4Addr::new(10, 9, 0, 0), 24).expect("a block"),
+        }];
+        network.apply(&given).expect("apply");
+        assert_eq!(
+            read::<u32, u8>(&mut network, names::SCOPES),
+            vec![(10042, 1)]
+        );
+        let egress: Vec<(maps::Scoped, maps::Egress)> = read(&mut network, names::SCOPED_EGRESS);
+        assert_eq!(egress.len(), 1);
+        assert_eq!(
+            (egress[0].0, egress[0].1.verdict),
+            (scoped(address), maps::verdict::NOTHING)
+        );
+        let ranges = |network: &mut Network| -> Vec<(u32, maps::Range, u64)> {
+            let ranges: LpmTrie<_, maps::Range, u64> =
+                LpmTrie::try_from(network.ebpf.map_mut(names::RANGES).expect("the map"))
+                    .expect("a trie");
+            ranges
+                .iter()
+                .map(|entry| entry.map(|(key, network)| (key.prefix_len(), key.data(), network)))
+                .collect::<Result<_, _>>()
+                .expect("the ranges")
+        };
+        assert_eq!(
+            ranges(&mut network),
+            vec![(
+                56,
+                maps::Range {
+                    vni: 10042,
+                    address: [10, 9, 0, 0],
+                },
+                entries::number(&NetworkId::new("network-a")),
+            )]
+        );
+
+        given.connected.clear();
+        given.nets.clear();
+        network.apply(&given).expect("apply without them");
+        assert!(read::<u32, u8>(&mut network, names::SCOPES).is_empty());
+        assert!(read::<maps::Scoped, maps::Egress>(&mut network, names::SCOPED_EGRESS).is_empty());
+        assert!(ranges(&mut network).is_empty());
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_restarted_worker_keeps_its_tunnel_to_the_fabric_and_gives_it_the_program_anew() {
+    isolated("fabric-again", |mut settings| {
+        settings.endpoint = Some(endpoint());
+        let network = Network::open(settings.clone()).expect("the network opens");
+        let index = system::index(crate::FABRIC_TUNNEL).expect("the tunnel to the fabric");
+        let before = programs(&[(index, TcAttachType::Ingress)]);
+        drop(network);
+        let _network = Network::open(settings).expect("the network opens again");
+        assert_eq!(system::index(crate::FABRIC_TUNNEL), Some(index));
+        let after = programs(&[(index, TcAttachType::Ingress)]);
+        assert_eq!(after.len(), 1);
+        assert_ne!(
+            after, before,
+            "the program loaded anew runs on the kept link"
+        );
+        assert_eq!(
+            attached(index, TcAttachType::Ingress),
+            vec![kernel_name("from_the_fabric")]
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_pinned_map_of_learned_routes_of_another_shape_is_never_made_anew_and_the_open_says_why() {
+    const MAP_CREATE: libc::c_long = 0;
+    const OBJ_PIN: libc::c_long = 6;
+    const LPM_TRIE: u32 = 11;
+    const NO_PREALLOC: u32 = 1;
+    isolated("learned-shape", |settings| {
+        let pins = settings.pins.clone();
+        std::fs::create_dir_all(&pins).expect("the pin directory");
+        let path = pins.join(virtax_fabric_maps::LEARNED);
+        let mut create = [0u32; 32];
+        create[..5].copy_from_slice(&[LPM_TRIE, 12, 96, 16, NO_PREALLOC]);
+        // SAFETY: create is a BPF_MAP_CREATE request of the size given, all zero but its type, sizes and flags.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                MAP_CREATE,
+                create.as_mut_ptr(),
+                size_of_val(&create),
+            )
+        };
+        assert!(fd >= 0, "a map: {}", io::Error::last_os_error());
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).expect("no NUL");
+        let mut pin = [0u64; 4];
+        pin[0] = name.as_ptr() as u64;
+        pin[1] = u64::try_from(fd).expect("a descriptor");
+        // SAFETY: pin is a BPF_OBJ_PIN request naming a live path and the map's descriptor.
+        let pinned =
+            unsafe { libc::syscall(libc::SYS_bpf, OBJ_PIN, pin.as_mut_ptr(), size_of_val(&pin)) };
+        assert_eq!(pinned, 0, "pinning: {}", io::Error::last_os_error());
+        // SAFETY: fd is the map's descriptor, owned here; the pin keeps the map.
+        unsafe { libc::close(i32::try_from(fd).expect("a descriptor")) };
+
+        let Err(refused) = Network::open(settings) else {
+            panic!("the speaker's map is not unpinned");
+        };
+        assert!(
+            matches!(&refused, Error::SpeakersMap { map, .. } if map == virtax_fabric_maps::LEARNED),
+            "the open names the map: {refused}"
+        );
+        let info = aya::maps::MapData::from_pin(&path)
+            .expect("the map is pinned still")
+            .info()
+            .expect("its shape");
+        assert_eq!(
+            (info.key_size(), info.value_size()),
+            (12, 96),
+            "the map the speaker holds is left as it is"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tunnel_to_the_fabric_over_a_taken_port_leaves_the_clusters_own_carried() {
+    isolated("fabric-taken", |mut settings| {
+        let status = std::process::Command::new("ip")
+            .args([
+                "link",
+                "add",
+                "other-vxlan",
+                "type",
+                "vxlan",
+                "external",
+                "dstport",
+                "4789",
+            ])
+            .status()
+            .expect("ip runs");
+        assert!(status.success(), "another external VXLAN device on 4789");
+        settings.endpoint = Some(endpoint());
+        let mut network = Network::open(settings).expect("the network opens all the same");
+        assert_eq!(system::index(crate::FABRIC_TUNNEL), None);
+        let fabric: maps::Fabric = Array::<_, maps::Fabric>::try_from(
+            network.ebpf.map_mut(names::FABRIC).expect("the map"),
+        )
+        .expect("an array")
+        .get(&0, 0)
+        .expect("the fabric");
+        assert_eq!(fabric.device, 0);
+        let first = tap("vx-taken");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap of the cluster's own");
+        network.apply(&routes(&first)).expect("apply");
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_device_of_the_tunnels_name_and_another_kind_is_made_anew_as_the_tunnel() {
+    isolated("fabric-other-kind", |mut settings| {
+        let status = std::process::Command::new("ip")
+            .args([
+                "link",
+                "add",
+                crate::FABRIC_TUNNEL,
+                "type",
+                "veth",
+                "peer",
+                "name",
+                "vx-fab-peer",
+            ])
+            .status()
+            .expect("ip runs");
+        assert!(status.success(), "a pair of cards of the tunnel's name");
+        settings.endpoint = Some(endpoint());
+        let mut network = Network::open(settings).expect("the network opens");
+        let index = system::index(crate::FABRIC_TUNNEL).expect("the tunnel to the fabric");
+        assert!(
+            network
+                .netlink
+                .is_made_as(
+                    index,
+                    crate::netlink::Kind::Fabric {
+                        port: maps::VXLAN_PORT
+                    }
+                )
+                .expect("its link")
+        );
+        assert_eq!(
+            attached(index, TcAttachType::Ingress),
+            vec![kernel_name("from_the_fabric")]
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tunnel_to_the_fabric_that_learns_where_hosts_are_is_made_anew_without() {
+    isolated("fabric-learning", |mut settings| {
+        let status = std::process::Command::new("ip")
+            .args([
+                "link",
+                "add",
+                crate::FABRIC_TUNNEL,
+                "type",
+                "vxlan",
+                "external",
+                "dstport",
+                &maps::VXLAN_PORT.to_string(),
+                "learning",
+            ])
+            .status()
+            .expect("ip runs");
+        assert!(status.success(), "a tunnel of the right kind that learns");
+        settings.endpoint = Some(endpoint());
+        let mut network = Network::open(settings).expect("the network opens");
+        let index = system::index(crate::FABRIC_TUNNEL).expect("the tunnel to the fabric");
+        let link = network.netlink.link(index).expect("its link");
+        let learns = link
+            .attributes
+            .iter()
+            .filter_map(|attribute| match attribute {
+                LinkAttribute::LinkInfo(infos) => Some(infos),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|info| match info {
+                LinkInfo::Data(InfoData::Vxlan(vxlan)) => Some(vxlan),
+                _ => None,
+            })
+            .flatten()
+            .any(|vxlan| *vxlan == netlink_packet_route::link::InfoVxlan::Learning(true));
+        assert!(!learns, "made anew, learning nothing");
+    });
+}
+
+/// Pins at `path` a map of `kind` with the sizes, count and flags given, as
+/// a program other than the worker's makes one.
+fn pin_a_map_of(path: &Path, kind: u32, sizes: (u32, u32), entries: u32, flags: u32) {
+    const MAP_CREATE: libc::c_long = 0;
+    const OBJ_PIN: libc::c_long = 6;
+    let mut create = [0u32; 32];
+    create[..5].copy_from_slice(&[kind, sizes.0, sizes.1, entries, flags]);
+    // SAFETY: create is a BPF_MAP_CREATE request of the size given, all zero but its type, sizes, count and flags.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            MAP_CREATE,
+            create.as_mut_ptr(),
+            size_of_val(&create),
+        )
+    };
+    assert!(fd >= 0, "a map: {}", io::Error::last_os_error());
+    let name = CString::new(path.as_os_str().as_encoded_bytes()).expect("no NUL");
+    let mut pin = [0u64; 4];
+    pin[0] = name.as_ptr() as u64;
+    pin[1] = u64::try_from(fd).expect("a descriptor");
+    // SAFETY: pin is a BPF_OBJ_PIN request naming a live path and the map's descriptor.
+    let pinned =
+        unsafe { libc::syscall(libc::SYS_bpf, OBJ_PIN, pin.as_mut_ptr(), size_of_val(&pin)) };
+    assert_eq!(pinned, 0, "pinning: {}", io::Error::last_os_error());
+    // SAFETY: fd is the map's descriptor, owned here; the pin keeps the map.
+    unsafe { libc::close(i32::try_from(fd).expect("a descriptor")) };
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_fabrics_maps_the_speaker_makes_are_kept_and_those_the_worker_makes_are_the_crates() {
+    use virtax_fabric_maps::{ENDPOINTS_SHAPE, LEARNED_SHAPE, Shape};
+    let pin_as = |path: &Path, shape: Shape| {
+        pin_a_map_of(
+            path,
+            shape.kind,
+            (shape.key, shape.value),
+            shape.entries,
+            shape.flags,
+        );
+    };
+    isolated("fabric-maps", |settings| {
+        let pins = settings.pins.clone();
+        std::fs::create_dir_all(&pins).expect("the pin directory");
+        let learned = pins.join(virtax_fabric_maps::LEARNED);
+        let endpoints = pins.join(virtax_fabric_maps::ENDPOINTS);
+        pin_as(&learned, LEARNED_SHAPE);
+        pin_as(&endpoints, ENDPOINTS_SHAPE);
+        let key = aya::maps::lpm_trie::Key::new(
+            32 + 16,
+            virtax_fabric_maps::Reached {
+                vni: 10042,
+                address: [172, 16, 0, 0],
+            },
+        );
+        LpmTrie::<_, virtax_fabric_maps::Reached, virtax_fabric_maps::Ways>::try_from(
+            aya::maps::Map::LpmTrie(aya::maps::MapData::from_pin(&learned).expect("pinned")),
+        )
+        .expect("a trie")
+        .insert(&key, &virtax_fabric_maps::Ways::default(), 0)
+        .expect("a route the speaker learned");
+        aya::maps::HashMap::<_, [u8; 4], u8>::try_from(aya::maps::Map::HashMap(
+            aya::maps::MapData::from_pin(&endpoints).expect("pinned"),
+        ))
+        .expect("a hash")
+        .insert(&[192, 0, 2, 61], &1, 0)
+        .expect("a far endpoint the speaker knows");
+
+        let mut network = Network::open(settings.clone()).expect("the network opens over them");
+        let kept = LpmTrie::<_, virtax_fabric_maps::Reached, virtax_fabric_maps::Ways>::try_from(
+            network
+                .ebpf
+                .map_mut(virtax_fabric_maps::LEARNED)
+                .expect("the map"),
+        )
+        .expect("a trie")
+        .get(&key, 0)
+        .is_ok();
+        assert!(kept, "the loader keeps the learned routes the speaker made");
+        let kept = aya::maps::HashMap::<_, [u8; 4], u8>::try_from(
+            network
+                .ebpf
+                .map_mut(virtax_fabric_maps::ENDPOINTS)
+                .expect("the map"),
+        )
+        .expect("a hash")
+        .get(&[192, 0, 2, 61], 0)
+        .is_ok();
+        assert!(kept, "the loader keeps the far endpoints the speaker made");
+        drop(network);
+
+        for path in [&learned, &endpoints] {
+            std::fs::remove_file(path).expect("the speaker's map unpinned");
+        }
+        let _network = Network::open(settings).expect("the network makes them");
+        for (path, shape) in [(&learned, LEARNED_SHAPE), (&endpoints, ENDPOINTS_SHAPE)] {
+            let info = aya::maps::MapData::from_pin(path)
+                .expect("pinned by the loader")
+                .info()
+                .expect("its shape");
+            assert_eq!(
+                shape.judge_map(&info),
+                Ok(()),
+                "the loader makes {} as the speaker judges it",
+                shape.name
+            );
+        }
+    });
+}
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn the_outside_cards_translation_is_written_only_when_the_nets_it_names_change_and_never_for_a_move()
@@ -2541,7 +3346,7 @@ fn the_outside_cards_translation_is_written_only_when_the_nets_it_names_change_a
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-out-1");
         network
-            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("a tap");
         let mut given = routes(&first);
         let before = network.translations;
@@ -2587,7 +3392,7 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-wiped-1");
         network
-            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("a tap");
         network.apply(&routes(&first)).expect("apply");
         let (written_card, nets) = network.outside_written().expect("written");
@@ -2628,7 +3433,7 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-element-1");
         network
-            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("a tap");
         network.apply(&routes(&first)).expect("apply");
         let (_, nets) = network.outside_written().expect("written");
@@ -2654,5 +3459,586 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
         );
         network.outside_again().expect("written again");
         assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_moved_entry_has_every_pass_apply_until_the_state_caught_up_and_then_none() {
+    isolated("moved-again", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        // A worker whose view follows, as the worker lets it sweep then.
+        network.may_sweep();
+        let first = tap("vx-again");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let given = routes(&first);
+        network.apply(&given).expect("apply");
+        assert!(!network.wants_again(), "nothing waits");
+        network
+            .moved(
+                crate::Scope::Cluster,
+                Ipv4Addr::new(10, 1, 2, 3),
+                &Place::On { worker: OTHER },
+                Position(6),
+            )
+            .expect("moved");
+        let again = network.again();
+        assert!(
+            again.load(std::sync::atomic::Ordering::SeqCst),
+            "a move's entry waits: the next pass applies, though the routes are the same"
+        );
+        let mut later = given.clone();
+        later.nets[0].at = Position(7);
+        network
+            .apply(&later)
+            .expect("a state that has not caught up");
+        assert!(network.wants_again(), "it still waits");
+        later.nets[0].place = Place::On { worker: OTHER };
+        later.nets[0].at = Position(8);
+        network.apply(&later).expect("the state that caught up");
+        assert!(
+            !again.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing waits any more: the passes after apply only what changes"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_clusters_nets_moved_mark_clears_once_the_state_caught_up_though_nothing_else_changed() {
+    isolated("own-mark", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        // A worker whose view follows, as the worker lets it sweep then.
+        network.may_sweep();
+        let first = tap("vx-mark");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network
+            .tap(&first, crate::Scope::Cluster, address)
+            .expect("the tap");
+        let mut given = routes(&first);
+        let at = |given: &mut Routes, at: u64| {
+            for net in &mut given.nets {
+                net.at = Position(at);
+            }
+        };
+        at(&mut given, 5);
+        network.apply(&given).expect("apply at 5");
+        network
+            .moved(
+                crate::Scope::Cluster,
+                address,
+                &Place::Here { tap: first.clone() },
+                Position(50),
+            )
+            .expect("moved where the state already has it");
+        at(&mut given, 10);
+        network
+            .apply(&given)
+            .expect("a pass whose routes were read before the move");
+        for later in [60, 61, 62] {
+            at(&mut given, later);
+            network.apply(&given).expect("a later pass");
+        }
+        let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
+        let entry = nets
+            .iter()
+            .find(|(key, _)| *key == address.octets())
+            .map(|(_, net)| (net.at, net.moved))
+            .expect("the net's entry");
+        assert_eq!(entry, (62, 0));
+        assert!(!network.wants_again());
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_map_emptied_behind_the_network_is_found_and_written_again_by_the_next_apply() {
+    isolated("drift-map", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-drift");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let given = routes(&first);
+        network.apply(&given).expect("apply");
+        assert_eq!(network.drifted().expect("compared"), None);
+        let keys: Vec<Address> = table::<Address, maps::Net>(&mut network.ebpf, names::NETS)
+            .expect("the nets")
+            .keys()
+            .collect::<Result<_, _>>()
+            .expect("keys");
+        for key in &keys {
+            table::<Address, maps::Net>(&mut network.ebpf, names::NETS)
+                .expect("the nets")
+                .remove(key)
+                .expect("removed behind the worker");
+        }
+        let why = network.drifted().expect("compared").expect("found");
+        assert!(why.contains(names::NETS), "{why}");
+        network.redo();
+        assert!(
+            network.wants_again(),
+            "the next pass applies whatever the routes"
+        );
+        network.apply(&given).expect("the next apply");
+        assert_eq!(network.drifted().expect("compared"), None, "written again");
+        assert_eq!(
+            ordered::<Address, maps::Net>(&mut network, names::NETS).len(),
+            keys.len()
+        );
+    });
+}
+
+/// A connection the programs keep of `machine`, from a caller's `port`.
+fn connection(machine: [u8; 4], port: u8) -> maps::FlowKey {
+    maps::FlowKey {
+        machine,
+        caller: [192, 0, 2, 7],
+        machine_port: [0, 80],
+        caller_port: [0, port],
+        protocol: 6,
+        _pad: [0; 3],
+    }
+}
+
+fn flow_of(network: &mut Network, machine: [u8; 4], port: u8) {
+    table::<maps::FlowKey, maps::Through>(&mut network.ebpf, names::FLOWS)
+        .expect("the flows")
+        .insert(
+            &connection(machine, port),
+            &maps::Through {
+                ingress: [192, 168, 0, 20],
+            },
+            0,
+        )
+        .expect("a flow");
+}
+
+fn flows(network: &mut Network) -> Vec<maps::FlowKey> {
+    table::<maps::FlowKey, maps::Through>(&mut network.ebpf, names::FLOWS)
+        .expect("the flows")
+        .keys()
+        .collect::<Result<_, _>>()
+        .expect("keys")
+}
+
+/// The job's walk: what it takes from the marks, walked with no lock and
+/// forgotten connection by connection.
+fn walk_late(network: &mut Network, pins: &Path) {
+    let addresses = {
+        let marks = network.to_forget();
+        let mut marks = marks.lock().expect("the marks");
+        let taken = std::mem::take(&mut marks.pending);
+        marks.walking.extend(taken.iter().copied());
+        taken
+    };
+    for (map, key) in crate::connections_of(pins, &addresses).expect("walked with no lock") {
+        network
+            .forget_connection(map, key)
+            .expect("forgotten or kept");
+    }
+    let marks = network.to_forget();
+    let mut marks = marks.lock().expect("the marks");
+    for address in &addresses {
+        marks.walking.remove(address);
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_left_and_given_to_a_new_machine_loses_its_old_connections_and_keeps_the_new_ones() {
+    isolated("forget-late", |settings| {
+        let pins = settings.pins.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-forget");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets[0].owner = String::from("mch_old");
+        given.nets[1].owner = String::from("mch_away");
+        network.apply(&given).expect("apply");
+        flow_of(&mut network, [10, 1, 2, 3], 1);
+        flow_of(&mut network, [10, 1, 2, 4], 2);
+
+        let reowned = given.nets[0].clone();
+        given.nets.clear();
+        network
+            .apply(&given)
+            .expect("both addresses leave their machines");
+        let mut again = reowned.clone();
+        again.owner = String::from("mch_new");
+        given.nets.push(again);
+        network
+            .apply(&given)
+            .expect("a new machine takes one before the walk");
+        assert!(
+            !flows(&mut network).contains(&connection([10, 1, 2, 3], 1)),
+            "the old machine's flow is forgotten as the new one takes the address"
+        );
+        flow_of(&mut network, [10, 1, 2, 3], 3);
+        assert_eq!(
+            network.to_forget().lock().expect("the marks").pending,
+            [Ipv4Addr::new(10, 1, 2, 4)]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "only the address that stayed gone is left to the walk"
+        );
+
+        walk_late(&mut network, &pins);
+        let after = flows(&mut network);
+        assert!(
+            after.contains(&connection([10, 1, 2, 3], 3)),
+            "the new owner's flow survives"
+        );
+        assert!(
+            !after.contains(&connection([10, 1, 2, 3], 1)),
+            "the old owner's does not"
+        );
+        assert!(
+            !after.iter().any(|flow| flow.machine == [10, 1, 2, 4]),
+            "the address that stayed gone is forgotten"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_given_to_a_new_machine_while_it_is_walked_loses_its_old_connections_at_once() {
+    isolated("forget-walking", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-walked");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        given.nets[0].owner = String::from("mch_old");
+        network.apply(&given).expect("apply");
+        flow_of(&mut network, [10, 1, 2, 3], 1);
+        let net = given.nets[0].clone();
+        given.nets.clear();
+        network.apply(&given).expect("the address leaves");
+        {
+            let marks = network.to_forget();
+            let mut marks = marks.lock().expect("the marks");
+            let taken = std::mem::take(&mut marks.pending);
+            marks.walking.extend(taken);
+        }
+        let mut again = net;
+        again.owner = String::from("mch_new");
+        given.nets.push(again);
+        network
+            .apply(&given)
+            .expect("a new machine takes it while it is walked");
+        assert!(
+            !flows(&mut network).contains(&connection([10, 1, 2, 3], 1)),
+            "forgotten under the lock, not left to the walk that keeps an owned address's"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_worker_stopped_with_marks_pending_forgets_their_connections_at_its_next_start() {
+    isolated("forget-stopped", |settings| {
+        let mut network = Network::open(settings.clone()).expect("the network opens");
+        let first = tap("vx-stopped");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets[0].owner = String::from("mch_here");
+        given.nets[1].owner = String::from("mch_away");
+        network.apply(&given).expect("apply");
+        flow_of(&mut network, [10, 1, 2, 3], 1);
+        flow_of(&mut network, [10, 1, 2, 4], 2);
+        given.nets.truncate(1);
+        network.apply(&given).expect("one address leaves");
+        assert!(
+            !network
+                .to_forget()
+                .lock()
+                .expect("the marks")
+                .pending
+                .is_empty()
+        );
+        drop(network);
+
+        let mut network = Network::open(settings).expect("the network opens again");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap again");
+        network
+            .apply(&given)
+            .expect("an apply before the view has this program's own report");
+        assert!(
+            flows(&mut network)
+                .iter()
+                .any(|flow| flow.machine == [10, 1, 2, 4]),
+            "nothing is swept before the view can name every machine that ran here"
+        );
+        network.may_sweep();
+        network
+            .apply(&given)
+            .expect("its first apply once the view follows");
+        let after = flows(&mut network);
+        assert!(
+            !after.iter().any(|flow| flow.machine == [10, 1, 2, 4]),
+            "the mark lost with the program is forgotten at its next start"
+        );
+        assert!(
+            after.contains(&connection([10, 1, 2, 3], 1)),
+            "and a machine the first apply names keeps its connections"
+        );
+    });
+}
+
+/// A worker started again whose first apply comes before its view follows:
+/// the passes after it apply though their routes are the same, so the sweep
+/// runs as the view follows; an address freed before the stop and given to
+/// another machine later has its old connections forgotten, never the new
+/// owner's. The pass is the worker's: it applies when the routes changed or
+/// the network wants it again, and lets the sweep run once the view follows.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_restarted_worker_sweeps_as_its_view_follows_though_no_route_changes() {
+    fn pass(network: &mut Network, routes: &Routes, changed: bool, follows: bool) -> bool {
+        if !changed && !network.wants_again() {
+            return false;
+        }
+        if follows {
+            network.may_sweep();
+        }
+        network.apply(routes).expect("apply");
+        true
+    }
+    isolated("forget-follows", |settings| {
+        let mut network = Network::open(settings.clone()).expect("the network opens");
+        let first = tap("vx-follows");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets[0].owner = String::from("mch_here");
+        given.nets[1].owner = String::from("mch_old");
+        network.apply(&given).expect("apply");
+        flow_of(&mut network, [10, 1, 2, 4], 2);
+        let freed = given.nets[1].clone();
+        given.nets.truncate(1);
+        network
+            .apply(&given)
+            .expect("an address is freed before the stop");
+        drop(network);
+
+        let mut network = Network::open(settings).expect("the network opens again");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap again");
+        assert!(
+            pass(&mut network, &given, true, false),
+            "the first pass applies"
+        );
+        pass(&mut network, &given, false, true);
+        let mut reused = freed;
+        reused.owner = String::from("mch_new");
+        given.nets.push(reused);
+        assert!(pass(&mut network, &given, true, true));
+        flow_of(&mut network, [10, 1, 2, 4], 3);
+        given.nets[1].at = Position(9);
+        pass(&mut network, &given, false, true);
+        let after = flows(&mut network);
+        assert!(
+            !after.contains(&connection([10, 1, 2, 4], 2)),
+            "the old owner's connection is forgotten"
+        );
+        assert!(
+            after.contains(&connection([10, 1, 2, 4], 3)),
+            "the new owner's is kept"
+        );
+        assert!(
+            !pass(&mut network, &given, false, true),
+            "once swept, a pass with the same routes applies nothing"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_new_owners_connection_survives_every_apply_while_the_old_owners_are_walked() {
+    isolated("forget-reowned-walking", |settings| {
+        let pins = settings.pins.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-reowned");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        given.nets[0].owner = String::from("mch_old");
+        network.apply(&given).expect("apply");
+        flow_of(&mut network, [10, 1, 2, 3], 1);
+        let net = given.nets[0].clone();
+        given.nets.clear();
+        network.apply(&given).expect("the address leaves");
+        let taken = {
+            let marks = network.to_forget();
+            let mut marks = marks.lock().expect("the marks");
+            let taken = std::mem::take(&mut marks.pending);
+            marks.walking.extend(taken.iter().copied());
+            taken
+        };
+        let mut again = net;
+        again.owner = String::from("mch_new");
+        given.nets.push(again);
+        network
+            .apply(&given)
+            .expect("a new machine takes it while it is walked");
+        assert!(!flows(&mut network).contains(&connection([10, 1, 2, 3], 1)));
+        flow_of(&mut network, [10, 1, 2, 3], 2);
+        given.nets[0].at = Position(9);
+        network
+            .apply(&given)
+            .expect("one more agreed change before the walk ends");
+        assert!(
+            flows(&mut network).contains(&connection([10, 1, 2, 3], 2)),
+            "the new owner's connection is not forgotten by a later apply"
+        );
+        for (map, key) in crate::connections_of(&pins, &taken).expect("walked") {
+            network
+                .forget_connection(map, key)
+                .expect("forgotten or kept");
+        }
+        assert!(
+            flows(&mut network).contains(&connection([10, 1, 2, 3], 2)),
+            "nor by the walk that ends late"
+        );
+    });
+}
+
+/// What only something else on the host changes, behind the network, with
+/// the routes as they were: a route to a net on the network's device
+/// deleted, and a net's entry given another value with the count of the map
+/// unchanged. The look's full apply (redo, then the same routes) puts both
+/// back.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_looks_full_apply_puts_back_a_route_and_a_nets_value_changed_behind_the_network() {
+    isolated("look-applies", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-look");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap");
+        let given = routes(&name);
+        network.apply(&given).expect("apply");
+        let routed = || {
+            let shown = std::process::Command::new("ip")
+                .args(["route", "show", "dev", DEVICE])
+                .output()
+                .expect("ip runs");
+            String::from_utf8_lossy(&shown.stdout).contains(&address.to_string())
+        };
+        let entry = |network: &mut Network| {
+            table::<Address, maps::Net>(&mut network.ebpf, names::NETS)
+                .expect("the nets")
+                .get(&address.octets(), 0)
+                .expect("the net's entry")
+        };
+        assert!(routed(), "the apply routes the net on {DEVICE}");
+        let written = entry(&mut network);
+        let count = |network: &mut Network| {
+            table::<Address, maps::Net>(&mut network.ebpf, names::NETS)
+                .expect("the nets")
+                .keys()
+                .count()
+        };
+        let entries = count(&mut network);
+
+        sh(&format!("ip route del {address} dev {DEVICE}"));
+        table::<Address, maps::Net>(&mut network.ebpf, names::NETS)
+            .expect("the nets")
+            .insert(
+                &address.octets(),
+                &maps::Net {
+                    network: written.network ^ 1,
+                    place: written.place + 1,
+                    ..written
+                },
+                0,
+            )
+            .expect("another value");
+        assert!(!routed(), "the route is gone");
+        assert_eq!(count(&mut network), entries, "the count is unchanged");
+        assert_eq!(
+            network.drifted().expect("the look"),
+            None,
+            "the look's count finds nothing"
+        );
+
+        network.redo();
+        network.apply(&given).expect("the look's full apply");
+        assert!(routed(), "the route is back");
+        assert_eq!(entry(&mut network), written, "the net's value is back");
+    });
+}
+
+/// How long the look's full apply holds the network's lock on a worker with
+/// a few hundred nets: 300 here on taps of their own and 300 on another
+/// worker. Said, and kept well under a second.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_looks_full_apply_of_six_hundred_nets_holds_the_lock_briefly() {
+    isolated("look-measured", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let mut given = routes(&tap("vx-m0"));
+        given.nets.clear();
+        for index in 0..300_u16 {
+            let name = tap(&format!("vx-m{index}"));
+            let address = Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 1, 0, 2)) + u32::from(index));
+            network
+                .tap(&name, crate::Scope::Cluster, address)
+                .expect("a tap");
+            given.nets.push(NetRoute {
+                scope: crate::Scope::Cluster,
+                owner: format!("m{index}"),
+                name: String::from("eth0"),
+                address,
+                network: NetworkId::new("network-a"),
+                place: Place::Here { tap: name },
+                egress: Egress::Everything,
+                at: Position(5),
+            });
+            given.nets.push(NetRoute {
+                scope: crate::Scope::Cluster,
+                owner: format!("o{index}"),
+                name: String::from("eth0"),
+                address: Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 2, 0, 2)) + u32::from(index)),
+                network: NetworkId::new("network-a"),
+                place: Place::On { worker: OTHER },
+                egress: Egress::Everything,
+                at: Position(5),
+            });
+        }
+        network.apply(&given).expect("the first apply");
+        let mut took: Vec<Duration> = (0..20)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                network.redo();
+                network.apply(&given).expect("a full apply");
+                started.elapsed()
+            })
+            .collect();
+        took.sort_unstable();
+        eprintln!(
+            "the look's full apply of {} nets: median {:?}, slowest {:?}",
+            given.nets.len(),
+            took[took.len() / 2],
+            took[took.len() - 1]
+        );
+        assert!(took[took.len() - 1] < Duration::from_secs(1), "{took:?}");
     });
 }

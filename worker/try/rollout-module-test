@@ -96,6 +96,7 @@ printf '#!/bin/bash\necho "${GCC_MAJOR:-0}"\n' > "$stubs/gcc"
 chmod +x "$stubs"/*
 export PATH=$stubs:$PATH
 eval "$(sed -n '/^module_holds() {/,/^}/p;/^module_way() {/,/^}/p;/^module_differs() {/,/^}/p;/^module_loaded_from() {/,/^}/p;/^package_module_ready() {/,/^}/p;/^package_module_built() {/,/^}/p;/^worker_module_build() {/,/^}/p;/^package_needs() {/,/^}/p;/^worker_preflight() {/,/^}/p;/^marks_cleared() {/,/^}/p;/^worker_swap() {/,/^}/p;/^worker_restore() {/,/^}/p;/^worker_now() {/,/^}/p' "$tool")"
+speaker_down() { :; } # these workers name no endpoint; rollout-speaker-test tests the speaker
 # What the archive must give is the host's own to find: package_needs is tried on its own below (needs_case); the
 # swap's cases take NEEDS for it.
 eval "real_$(declare -f package_needs)"
@@ -382,7 +383,7 @@ result "return refuses a worker with no command lines kept, and says how to keep
 
 # worker_down for a drained worker marks it, with the build and the host's boot.
 setup downmark; look "$nothing" "$node/bin"; export VIRTAX_BOOT_ID_FILE=$root/boot; echo boot-one > "$VIRTAX_BOOT_ID_FILE"
-( eval "$(sed -n '/^worker_down() {/,/^}/p' "$tool")"; pids_named() { :; }; worker_down worker-9 "$node" "$sha" drained ) > "$root/out" 2>&1; status=$?; unset VIRTAX_BOOT_ID_FILE
+( eval "$(sed -n '/^worker_down() {/,/^}/p' "$tool")"; pids_named() { :; }; speaker_down() { :; }; worker_down worker-9 "$node" "$sha" drained ) > "$root/out" 2>&1; status=$?; unset VIRTAX_BOOT_ID_FILE
 result "worker_down of a drained worker leaves the mark rollout return reads: the build and the boot" '[ $status = 0 ] && grep -qx "sha=$sha" "$new/before-worker-9/down-drained" && grep -qx "boot=boot-one" "$new/before-worker-9/down-drained"'
 # worker_up for real, with stand-ins for the units (unit_started), ss, ip and /proc: once the worker is up it takes its
 # build's mark away, and any other build's at its start; a start that fails keeps its own build's mark.
@@ -399,6 +400,7 @@ up_case() {
     cp "$new/virtax-worker" "$root/proc/4242/exe"
     (
         eval "$(sed -n '/^worker_up() {/,/^}/p;/^made_anew() {/,/^}/p' "$tool")"
+        speaker_up() { :; } # these workers name no endpoint; rollout-speaker-test tests the speaker
         unit_started() { echo "unit_started $1" >> "$CALLS"; [ "${START_FAILS:-}" != "$1" ]; }
         export VIRTAX_PROC=$root/proc
         worker_up worker-9 "$node" "$sha" new

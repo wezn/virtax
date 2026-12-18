@@ -679,6 +679,8 @@ fn generated(seed: u64, steps: usize) -> Vec<Change> {
         log.join(worker);
     }
     log.push(C::CreateNetwork(proto::CreateNetwork {
+        extern_: None,
+        own: None,
         id: String::from("n1"),
         made: None,
         described: None,

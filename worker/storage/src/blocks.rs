@@ -17,6 +17,7 @@ use virtax_machine::{BlockName, VolumeName};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::engine::{Disk, Engine, EngineError};
+use crate::link::Link;
 use crate::vhost;
 
 const SOCKET_NAME: usize = 32;
@@ -99,6 +100,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct Inner {
     engine: Arc<Engine>,
+    link: Arc<Link>,
     watcher: Arc<vhost::Watcher>,
     vhost: PathBuf,
     queues: u16,
@@ -227,6 +229,7 @@ fn pidfd(pid: Pid) -> std::io::Result<OwnedFd> {
 impl Blocks {
     pub fn new(
         engine: Arc<Engine>,
+        link: Arc<Link>,
         watcher: Arc<vhost::Watcher>,
         vhost: PathBuf,
         queues: u16,
@@ -234,6 +237,7 @@ impl Blocks {
         Self {
             inner: Arc::new(Inner {
                 engine,
+                link,
                 watcher,
                 vhost,
                 queues,
@@ -296,7 +300,7 @@ impl Blocks {
     async fn attach(&self, pid: Pid, volume: VolumeName, block: BlockName) -> Result<u64, Refused> {
         let engine = self.inner.engine.clone();
         let warming = volume.clone();
-        let disk = tokio::task::spawn_blocking(move || engine.warm_for_attach(&warming))
+        let disk = tokio::task::spawn_blocking(move || engine.warm(&warming))
             .await
             .map_err(|_| Cause::Stopping)?
             .map_err(|error| match error {
@@ -345,6 +349,7 @@ impl Blocks {
             channel: vhost::Channel::default(),
             mapped: Arc::new(vhost::Mapped::default()),
         });
+        let held = disk.held();
         let serving = Serving {
             inner: self.inner.clone(),
             volume: volume.clone(),
@@ -373,6 +378,9 @@ impl Blocks {
             },
         );
         tracing::info!(%volume, %pid, attachment = generation + 1, "attached");
+        self.inner
+            .link
+            .attached_unsaid(&volume, self.inner.engine.live_of(&volume), held);
         Ok(generation + 1)
     }
 
@@ -668,12 +676,13 @@ mod tests {
             pools: std::collections::HashMap::new(),
             chunk: crate::engine::CHUNK,
             segment: crate::engine::SEGMENT,
-            cluster: link,
+            cluster: link.clone(),
             pieces: 4,
         })
         .unwrap();
         let blocks = Blocks::new(
             engine.clone(),
+            link.clone(),
             vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
             directory.path().join("vhost"),
             1,

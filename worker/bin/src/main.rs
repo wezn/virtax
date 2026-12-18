@@ -24,6 +24,7 @@ mod reported;
 mod resolved;
 mod room;
 mod services;
+mod speaker;
 mod state;
 mod triggers;
 mod vmm;
@@ -72,12 +73,22 @@ enum Started {
     /// Serve a single ARM64 host with file-backed machines and private networks.
     Local(local::Flags),
     Storage(StorageFlags),
+    /// Speak for this host's endpoint in a fabric, as a process of its own beside the worker
+    Speaker(SpeakerFlags),
     Want(WantFlags),
     Type(TypeFlags),
     /// Read a configuration as a start does, and say "ok" or why it cannot be used, with none of its values
     CheckConfig(CheckConfigFlags),
+    /// Ask this host's speaker what it has seen, as one line of JSON: {"as":...,"endpoint":"...","links":[{"link":"...","up":true}],"held":[{"link":"...","seconds":N}],"connected":[{"network":"...","learned":N,"announced":N}]}; it exits 0 when the speaker answers, 1 when it does not
+    SpeakerSeen(SpeakerSeenFlags),
     /// Ask the storage server what it serves and follows now, as one line of JSON: {"warm":[...],"followed":[...],"attached":[...]}; it exits 0 when it serves and follows nothing, 3 when it does, 1 when the storage server does not answer
     Serving(ServingFlags),
+}
+
+#[derive(Args)]
+struct SpeakerSeenFlags {
+    #[arg(long, default_value = virtax_fabric::run::SOCKET)]
+    at: PathBuf,
 }
 
 #[derive(Args)]
@@ -166,6 +177,16 @@ struct StorageFlags {
     blocks: PathBuf,
     #[arg(long, default_value = virtax_storage::LINK)]
     link: PathBuf,
+}
+
+#[derive(Args)]
+struct SpeakerFlags {
+    #[arg(long)]
+    config: PathBuf,
+    #[arg(long, default_value = virtax_fabric::run::SOCKET)]
+    at: PathBuf,
+    #[arg(long, default_value = virtax_fabric::run::PINS)]
+    pins: PathBuf,
 }
 
 #[derive(Args)]
@@ -296,6 +317,7 @@ fn net(text: &str) -> Result<Net, String> {
     Ok(Net {
         name: name.into(),
         address: address.to_owned(),
+        scope: None,
     })
 }
 
@@ -383,6 +405,65 @@ impl From<Want> for Request {
 
 /// What the storage server serves and follows, printed as one line of
 /// JSON; 0 when nothing, 3 when something, 1 when it does not answer.
+async fn speaker_seen(flags: &SpeakerSeenFlags) -> ExitCode {
+    let answered = async {
+        let mut speaker = virtax_fabric::service::proto::speaker_client::SpeakerClient::new(
+            virtax_program::unix_channel(&flags.at),
+        );
+        anyhow::Ok(
+            speaker
+                .seen(virtax_fabric::service::proto::SeenRequest {})
+                .await?
+                .into_inner(),
+        )
+    }
+    .await;
+    match answered {
+        Ok(seen) => {
+            let endpoint = seen.endpoint.unwrap_or_default();
+            let links: Vec<_> = endpoint
+                .links
+                .iter()
+                .map(|link| serde_json::json!({"link": link.link, "up": link.up}))
+                .collect();
+            let held: Vec<_> = seen
+                .held
+                .iter()
+                .map(|held| serde_json::json!({"link": held.link, "seconds": held.seconds}))
+                .collect();
+            let connected: Vec<_> = seen
+                .connected
+                .iter()
+                .map(|network| {
+                    serde_json::json!({
+                        "network": network.network,
+                        "learned": network.learned,
+                        "announced": network.announced,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "as": endpoint.r#as,
+                    "endpoint": endpoint.endpoint,
+                    "links": links,
+                    "held": held,
+                    "connected": connected,
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!(
+                "the speaker at {} does not answer: {error:#}",
+                flags.at.display()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 async fn serving(flags: &ServingFlags) -> ExitCode {
     let answered = async {
         let mut storage = virtax_storage::storage_client::StorageClient::new(
@@ -433,8 +514,10 @@ async fn main() -> ExitCode {
             local::serve(flags).await
         }
         (Some(Started::Storage(storage)), _) => return storage_server(storage).await,
+        (Some(Started::Speaker(flags)), _) => return speaker(flags).await,
         (Some(Started::CheckConfig(flags)), _) => return check_config(&flags),
         (Some(Started::Serving(flags)), _) => return serving(&flags).await,
+        (Some(Started::SpeakerSeen(flags)), _) => return speaker_seen(&flags).await,
         (Some(Started::Want(want)), _) => {
             virtax_program::logs();
             if let Err(error) = ending::within(ending::STOPPING_AT_MOST) {
@@ -464,9 +547,9 @@ async fn main() -> ExitCode {
 
 fn check_config(flags: &CheckConfigFlags) -> ExitCode {
     match flags.read_as {
-        ReadAs::Worker => {
-            virtax_program::checked::config_checked(Configuration::load(&flags.config).map(drop))
-        }
+        ReadAs::Worker => virtax_program::checked::config_checked(
+            Configuration::load_worker(&flags.config).map(drop),
+        ),
         ReadAs::Storage => virtax_program::checked::config_checked(
             virtax_storage::Config::load(&flags.config).map(drop),
         ),
@@ -475,7 +558,7 @@ fn check_config(flags: &CheckConfigFlags) -> ExitCode {
 
 async fn typed(flags: TypeFlags) -> anyhow::Result<()> {
     let key = match &flags.config {
-        Some(config) => Configuration::load(config)?.common.node_key,
+        Some(config) => Configuration::load_worker(config)?.common.node_key,
         None => None,
     };
     let lines = console::typed(
@@ -533,6 +616,28 @@ async fn storage_server(flags: StorageFlags) -> ExitCode {
     telemetry.ended(ran)
 }
 
+async fn speaker(flags: SpeakerFlags) -> ExitCode {
+    let seen = match virtax_cluster::Configuration::telemetry_only(&flags.config) {
+        Ok(seen) => seen,
+        Err(error) => return refused(anyhow::Error::from(error)),
+    };
+    let telemetry = match virtax_program::telemetry::init(
+        virtax_program::telemetry::Service::Speaker,
+        Some(seen.node.as_str()),
+        seen.telemetry.as_ref(),
+    ) {
+        Ok(telemetry) => telemetry,
+        Err(error) => return refused(anyhow::Error::from(error)),
+    };
+    let ran = async {
+        let stop = virtax_program::stop_on_signals()?;
+        virtax_fabric::run::run(&flags.config, &flags.at, &flags.pins, stop).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    telemetry.ended(ran)
+}
+
 async fn ask(flags: WantFlags) -> anyhow::Result<()> {
     match control::ask(&flags.at, &flags.want.into()).await? {
         Answer::Done(lines) => {
@@ -567,6 +672,7 @@ fn network(
     own: &virtax_cluster::Own,
     addresses: &str,
     answered_from: &[String],
+    endpoint: Option<&virtax_cluster::configuration::Endpoint>,
 ) -> anyhow::Result<virtax_network::Network> {
     let underlay: std::net::Ipv4Addr = own.at.as_str().parse().with_context(|| {
         format!(
@@ -594,7 +700,25 @@ fn network(
         edges: Vec::new(),
         answered_from: answered_from_worker(answered_from)?,
         largest_segments: Vec::new(),
+        endpoint: endpoint.map(fabric_endpoint).transpose()?,
     })?)
+}
+
+/// This host's endpoint as the packet programs take it: its address, the
+/// hardware address it writes as the sender into what it wraps for the
+/// fabric, and its links.
+fn fabric_endpoint(
+    endpoint: &virtax_cluster::configuration::Endpoint,
+) -> anyhow::Result<virtax_network::Endpoint> {
+    Ok(virtax_network::Endpoint {
+        address: endpoint.address,
+        router: virtax_fabric_maps::router_address(endpoint.address.octets()),
+        links: endpoint
+            .links
+            .iter()
+            .map(|link| link.as_str().parse())
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 /// The IPv4 blocks among `blocks`, the blocks of the ranges whose answers
@@ -628,11 +752,16 @@ async fn run(flags: NodeFlags) -> ExitCode {
         .config
         .clone()
         .context("the node's configuration")
-        .and_then(|config| Ok(Configuration::load(&config)?));
-    let Configuration { common, own } = match loaded {
+        .and_then(|config| Ok(Configuration::load_worker(&config)?));
+    let configuration = match loaded {
         Ok(loaded) => loaded,
         Err(error) => return refused(error),
     };
+    let endpoint = match configuration.evpn() {
+        Ok(endpoint) => endpoint,
+        Err(error) => return refused(error),
+    };
+    let Configuration { common, own } = configuration;
     if let Err(error) = virtax_host_module::known_abi() {
         return refused(error);
     }
@@ -650,7 +779,7 @@ async fn run(flags: NodeFlags) -> ExitCode {
             .map_err(|error| anyhow::anyhow!("listening for the signals to stop: {error}"))?;
         tracing::debug!(go = %virtax_images::go_version(), "image converter linked in");
         let stop = virtax_program::stop_on_signals()?;
-        run_loaded(flags, common, own, vmm_telemetry, stop).await
+        run_loaded(flags, common, own, endpoint, vmm_telemetry, stop).await
     }
     .await;
     telemetry.ended(ran)
@@ -680,6 +809,7 @@ async fn run_loaded(
     flags: NodeFlags,
     common: virtax_cluster::Common,
     own: virtax_cluster::Own,
+    endpoint: Option<virtax_cluster::configuration::Endpoint>,
     vmm_telemetry: Option<virtax_program::telemetry::VmmForwarder>,
     stop: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
@@ -729,12 +859,20 @@ async fn run_loaded(
             .await?;
             real.overcommits(own.overcommit);
             let network = match flags.network {
-                true => Some(Arc::new(std::sync::Mutex::new(network(
-                    &flags,
-                    &own,
-                    addresses.as_str(),
-                    &answered_from,
-                )?))),
+                true => Some(Networked {
+                    said: endpoint.as_ref().map(|configured| {
+                        let (said, saying) = tokio::sync::watch::channel(None);
+                        real.speaks(saying, configured.clone());
+                        said
+                    }),
+                    network: Arc::new(std::sync::Mutex::new(network(
+                        &flags,
+                        &own,
+                        addresses.as_str(),
+                        &answered_from,
+                        endpoint.as_ref(),
+                    )?)),
+                }),
                 false => None,
             };
             let nodes = real.clone();
@@ -755,9 +893,16 @@ async fn run_loaded(
     Ok(())
 }
 
+/// The worker's network, and, when its host has an endpoint, where what its
+/// speaker says is kept for the worker's reports.
+struct Networked {
+    network: Arc<std::sync::Mutex<virtax_network::Network>>,
+    said: Option<tokio::sync::watch::Sender<Option<speaker::Said>>>,
+}
+
 async fn serve<C: cluster::Cluster>(
     cluster: Arc<C>,
-    network: Option<Arc<std::sync::Mutex<virtax_network::Network>>>,
+    networked: Option<Networked>,
     nodes: &virtax_cluster::Cluster,
     own: &virtax_cluster::Own,
     flags: NodeFlags,
@@ -765,6 +910,10 @@ async fn serve<C: cluster::Cluster>(
     stop: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     use tower::Layer;
+    let (network, speaks) = match networked {
+        Some(Networked { network, said }) => (Some(network), said),
+        None => (None, None),
+    };
     let proof = virtax_cluster::proof::NodeProof::new(nodes.common().node_key.as_ref());
     let sockets = work::Sockets::default();
     let landing = work::Landing::default();
@@ -891,7 +1040,13 @@ async fn serve<C: cluster::Cluster>(
             .into_iter()
             .map(|server| SocketAddr::new(server.into(), dns::PORT))
             .collect();
-        dns::serve(gateway, upstream, cluster.clone(), stop.clone())
+        dns::serve(
+            gateway,
+            speaks.is_some().then(|| virtax_network::DEVICE.to_owned()),
+            upstream,
+            cluster.clone(),
+            stop.clone(),
+        )
     });
     let move_reader = own.move_reader()?;
     let move_self_check = own.move_self_check()?;
@@ -961,6 +1116,21 @@ async fn serve<C: cluster::Cluster>(
     )
     .with_vmm_telemetry(vmm_telemetry)
     .with_showing(showing);
+    let worker = match speaks {
+        Some(said) => {
+            let (told, telling) = tokio::sync::watch::channel(None);
+            let (answered, announced) = tokio::sync::watch::channel(speaker::Told::new());
+            tokio::spawn(speaker::tell(
+                PathBuf::from(virtax_fabric::run::SOCKET),
+                telling,
+                answered,
+                said,
+                stop.clone(),
+            ));
+            worker.with_speaker(told, announced)
+        }
+        None => worker,
+    };
     let worker = worker.answering(asked);
     tokio::try_join!(
         async { replica.await?.map_err(anyhow::Error::from) },

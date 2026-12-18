@@ -46,6 +46,15 @@ struct Said {
     /// what no machine coming to it has.
     followed: BTreeMap<VolumeName, crate::engine::Followed>,
     held: BTreeSet<VolumeName>,
+    /// The volumes this storage server has told anything of since it
+    /// started: warm, dropped, released, resumed or followed. Not frozen: in
+    /// a server's own life a freeze follows a warm, and the one an opening
+    /// tells again, of a freeze here the cluster never heard, is not a word
+    /// that the volume is warm.
+    spoken: BTreeSet<VolumeName>,
+    /// The volumes not served here, each with its live layer: told on every
+    /// link until the volume is dropped.
+    behind: BTreeMap<VolumeName, LayerName>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
 }
@@ -70,6 +79,19 @@ impl Said {
     /// unheard are kept. The worker reports only what the cluster does not
     /// show already.
     fn remember(&mut self, told: &Told, heard: bool) {
+        if let Told::Warm { volume, .. }
+        | Told::Dropped(volume)
+        | Told::Resumed(volume)
+        | Told::Followed { volume, .. } = told
+        {
+            self.spoken.insert(volume.clone());
+        }
+        if let Told::Released(released) = told {
+            self.spoken.insert(released.volume.clone());
+        }
+        if let Told::Dropped(volume) = told {
+            self.behind.remove(volume);
+        }
         match told {
             Told::Warm { volume, live, held } => {
                 self.followed.remove(volume);
@@ -144,6 +166,9 @@ impl Said {
                     .or_default()
                     .extend(segments.iter().cloned());
             }
+            Told::Behind { volume, live } => {
+                self.behind.insert(volume.clone(), live.clone());
+            }
             Told::Local(_) | Told::Disk(_) | Told::Waiting(_) => {}
         }
     }
@@ -177,7 +202,11 @@ impl Said {
                 live: self.frozen.get(volume).cloned().or_else(|| live.clone()),
                 held: self.held.contains(volume),
             })
-            .chain(self.unheard_drops.iter().cloned().map(Told::Dropped));
+            .chain(self.unheard_drops.iter().cloned().map(Told::Dropped))
+            .chain(self.behind.iter().map(|(volume, live)| Told::Behind {
+                volume: volume.clone(),
+                live: live.clone(),
+            }));
         let followed = self
             .followed
             .iter()
@@ -254,6 +283,8 @@ pub const BACKGROUND_ASKS: usize = 2;
 pub struct Link {
     state: Mutex<State>,
     freed: std::sync::Condvar,
+    /// The local store's identity, said in every Sizes.
+    identity: std::sync::OnceLock<Arc<crate::identity::Identity>>,
 }
 
 fn asked(question: u64, ask: crate::asked::Ask) -> crate::TalkAnswer {
@@ -439,7 +470,40 @@ impl Link {
     }
 
     pub fn tell(&self, told: Told) {
+        Self::tell_in(&mut self.state(), told);
+    }
+
+    /// Tells that `volume` is warm, its writes going to `live`, unless this
+    /// storage server has told anything of it since it started: a vmm that
+    /// attaches it then, as one does after this server started again under
+    /// its running machine, is the only word of it, and the worker waits for
+    /// that word before it holds the machine for a point or a hibernation.
+    /// Once something was said, what the worker ordered since is answered by
+    /// its own tells.
+    pub fn attached_unsaid(&self, volume: &VolumeName, live: Option<LayerName>, held: bool) {
         let mut state = self.state();
+        if state.said.spoken.contains(volume) {
+            return;
+        }
+        tracing::info!(%volume, ?live, "a vmm attached a volume nothing was told of since this storage server started: it is told warm");
+        Self::tell_in(
+            &mut state,
+            Told::Warm {
+                volume: volume.clone(),
+                live,
+                held,
+            },
+        );
+    }
+
+    /// The worker ordered `volume` warm, or taken over: the order's own tell
+    /// says it is warm, and held as the order asked, so a vmm that attaches
+    /// it meanwhile says nothing of it.
+    pub fn warm_ordered(&self, volume: &VolumeName) {
+        self.state().said.spoken.insert(volume.clone());
+    }
+
+    fn tell_in(state: &mut State, told: Told) {
         let heard = state
             .talk
             .as_ref()
@@ -453,6 +517,23 @@ impl Link {
 
     /// Tells the worker how large each pool volume is, now and on every
     /// reconnection.
+    /// Takes `identity` as the local store's, said in every Sizes, and tells
+    /// what of its volumes it refused, as a worker opening the link must hear.
+    pub fn keep_identity(&self, identity: Arc<crate::identity::Identity>) {
+        for (volume, live) in identity.behind() {
+            self.tell(Told::Behind { volume, live });
+        }
+        let _ = self.identity.set(identity);
+    }
+
+    /// The store is no longer new: the Sizes told again on a new link says
+    /// so.
+    pub fn store_known(&self) {
+        if let Some(sizes) = self.state().said.sizes.as_mut() {
+            sizes.fresh = false;
+        }
+    }
+
     pub fn sizes(&self, sizes: impl IntoIterator<Item = (String, u64)>) {
         let told = crate::TellSizes {
             pools: sizes
@@ -460,6 +541,12 @@ impl Link {
                 .map(|(pool, size)| crate::PoolSize { pool, size })
                 .collect(),
             keeps_logs: true,
+            store: self
+                .identity
+                .get()
+                .map(|identity| identity.id())
+                .unwrap_or_default(),
+            fresh: self.identity.get().is_some_and(|identity| identity.fresh()),
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());
@@ -637,7 +724,14 @@ impl crate::storage_link_server::StorageLink for LinkService {
                                         tracestate: t.tracestate.clone(),
                                     });
                             match wire::order(ordered.clone()) {
-                                Ok(order) => orders.order_with_trace(order, trace),
+                                Ok(order) => {
+                                    if let wire::Order::Warm { volume, .. }
+                                    | wire::Order::TakeOver { volume, .. } = &order
+                                    {
+                                        link.warm_ordered(volume);
+                                    }
+                                    orders.order_with_trace(order, trace)
+                                }
                                 Err(error) => link.failed(ordered, error.to_string()),
                             }
                         }

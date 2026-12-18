@@ -49,7 +49,7 @@ pub use disk::{
 };
 pub use error::{
     AskedPort, Class, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Limited, Missing,
-    RulePart, Transport, Unavailable, Unready,
+    RulePart, TargetList, Transport, Unavailable, Unready,
 };
 pub use fs::{Entry, EntryType, Fs, Read};
 pub use gateways::{
@@ -78,10 +78,13 @@ pub use machines::{
     UpdateMachine,
 };
 pub use moving::{MoveProgress, MoveStep};
-pub use network::{CreateNetwork, ListNetworks, Network, NetworkHandle, Networks, UpdateNetwork};
+pub use network::{
+    CreateNetwork, Evpn, EvpnChange, EvpnSeen, Extern, ExternChange, ExternSeen, ListNetworks,
+    Network, NetworkHandle, Networks, Routes, Sessions, UpdateNetwork,
+};
 pub use nodes::{
-    Control, Drain, Health, Ingress, Learner, Member, Membership, Node, NodeHandle, Nodes,
-    Overcommit, Placement, Worker,
+    Control, Drain, EndpointSeen, Health, Ingress, Learner, LinkSeen, Member, Membership, Node,
+    NodeHandle, Nodes, Overcommit, Placement, Worker,
 };
 pub use point::{
     ListPoints, Point, PointDisk, PointHandle, PointState, Points, ReadyPoint, UpdatePoint,

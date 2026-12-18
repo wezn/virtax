@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Placed } from "@/api/types/cluster";
-import type { Network } from "@/api/types/model";
+import { connected, evpnOf, type Network } from "@/api/types/model";
 import { Button } from "@/ui/button";
 import { CopyText } from "@/ui/copy";
 import { Labels } from "@/ui/labels";
@@ -16,6 +16,12 @@ import { called, seen } from "../words";
 import { forEachNetwork, networkActions } from "./actions";
 import { NewNetwork } from "./new";
 import { NetworkSheet, describeOn } from "./sheet";
+
+function connectedTo(network: Network): string | undefined {
+  const evpn = evpnOf(network);
+  if (evpn) return `EVPN ${evpn.vni}`;
+  return connected(network) ? "Connected" : undefined;
+}
 
 export function Networks({ place }: { place: Extract<Place, { at: "networks" }> }) {
   const { narrowing, narrow, order, sort } = listed(place, { by: "Name", going: "up" });
@@ -50,6 +56,8 @@ export function Networks({ place }: { place: Extract<Place, { at: "networks" }> 
         columns={[
           { heading: "Name", shows: (network) => called(network, network.id), sorts: (network) => called(network, network.id), waits: "word" },
           { heading: "Id", shows: (network) => <CopyText value={network.id} shorten />, waits: "id", mono: true },
+          { heading: "Connected to", shows: (network) => connectedTo(network), sorts: (network) => evpnOf(network)?.vni ?? 0, waits: "word" },
+          { heading: "Routes learned", shows: (network) => evpnOf(network)?.routes.learned, sorts: (network) => evpnOf(network)?.routes.learned ?? -1, waits: "number", align: "end" },
           { heading: "Machines", shows: (network) => on(network), sorts: (network) => on(network), waits: "number", align: "end" },
           { heading: "Made", shows: (network) => <Moment at={new Date(network.made)} form="ago" />, sorts: (network) => new Date(network.made), waits: "word" },
           { heading: "Labels", shows: (network) => <Labels labels={network.labels} tags={network.tags} />, waits: "chips" },

@@ -12,7 +12,6 @@ use crate::write_starter_config;
 
 const EXAMPLE: &str = include_str!("../cluster.example.toml");
 const STORAGE_UNIT: &str = include_str!("../node/systemd/virtax-storage.service");
-const WORKER_UNIT: &str = include_str!("../node/systemd/virtax-worker.service");
 const CONSOLE_UNIT: &str = include_str!("../node/systemd/virtax-console.service");
 
 #[test]
@@ -831,33 +830,6 @@ fn storage_systemd_unit_timeout_covers_default_push_before_stop() {
         STORAGE_UNIT.contains("TimeoutStopSec=120s"),
         "virtax-storage.service TimeoutStopSec must exceed default push_before_stop_seconds (100s)"
     );
-}
-
-#[test]
-fn a_failed_storage_start_leaves_the_worker_able_to_retry() {
-    let storage_in = |directive: &str| {
-        WORKER_UNIT.lines().any(|line| {
-            line.strip_prefix(directive).is_some_and(|units| {
-                units
-                    .split_whitespace()
-                    .any(|unit| unit == "virtax-storage.service")
-            })
-        })
-    };
-    assert!(storage_in("Wants=") && storage_in("After="));
-    assert!(
-        storage_in("PartOf="),
-        "stopping storage must stop the worker"
-    );
-    assert!(
-        !storage_in("Requires="),
-        "a failed dependency cancels the start job before Restart= applies"
-    );
-    assert!(
-        WORKER_UNIT
-            .contains("ExecStartPre=/usr/bin/systemctl is-active --quiet virtax-storage.service")
-    );
-    assert!(WORKER_UNIT.contains("Restart=on-failure"));
 }
 
 #[test]

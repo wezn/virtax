@@ -71,9 +71,14 @@ struct Trial {
 }
 
 fn change_machine(local: &Local, change: &dyn Fn(&mut Machine)) {
+    change_named(local, "m", change);
+}
+
+/// Changes machine `name` in the state, as the cluster does.
+fn change_named(local: &Local, name: &str, change: &dyn Fn(&mut Machine)) {
     local
         .change(|state| {
-            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+            if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
                 change(m);
             }
         })
@@ -89,6 +94,13 @@ impl Trial {
 }
 
 async fn running(most: Option<crate::state::Most>) -> Trial {
+    running_named("m", most).await
+}
+
+/// A worker running machine `name` on the fake storage server: a name of
+/// its own for each test, since what holds a machine back is one map for
+/// the whole process, by machine.
+async fn running_named(name: &str, most: Option<crate::state::Most>) -> Trial {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -122,11 +134,11 @@ async fn running(most: Option<crate::state::Most>) -> Trial {
         })
     };
     let processes = Arc::new(FakeProcesses::default());
-    for volume in ["m.root", "m.data"] {
+    for volume in [format!("{name}.root"), format!("{name}.data")] {
         want(
             &local,
             Want::Volume {
-                volume: volume.into(),
+                volume: volume.as_str().into(),
                 size: 64 * MIB,
                 over: Vec::new(),
             },
@@ -136,7 +148,7 @@ async fn running(most: Option<crate::state::Most>) -> Trial {
     want(
         &local,
         Want::Create {
-            machine: "m".into(),
+            machine: name.into(),
             shape: Shape {
                 cpus: 1,
                 memory: 64 * MIB,
@@ -150,13 +162,13 @@ async fn running(most: Option<crate::state::Most>) -> Trial {
             },
             disks: vec![Disk {
                 name: "root".into(),
-                volume: "m.root".into(),
+                volume: format!("{name}.root").as_str().into(),
             }],
         },
     )
     .await;
-    change_machine(&local, &|m| {
-        m.begin = Some(begin_mounting("m", &[]));
+    change_named(&local, name, &|m| {
+        m.begin = Some(begin_mounting(name, &[]));
         m.most = most;
     });
     let worker = Worker::new(Parts {
@@ -179,7 +191,7 @@ async fn running(most: Option<crate::state::Most>) -> Trial {
     })
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
-    want(&local, phase_of("m", Phase::Running)).await;
+    want(&local, phase_of(name, Phase::Running)).await;
     Trial {
         directory,
         local,
@@ -299,6 +311,7 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
         m.shape.nets.push(Net {
             name: "eth1".into(),
             address: "10.64.1.3".into(),
+            scope: None,
         });
     });
     let plugged = Did::Plugged("eth1".into());
@@ -375,6 +388,7 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
         m.shape.nets.push(Net {
             name: "eth2".into(),
             address: "10.64.2.3".into(),
+            scope: None,
         });
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -453,5 +467,47 @@ async fn a_running_machine_is_resized_up_and_down_within_its_most_once_for_each_
     })
     .await
     .expect("the wait is said to be over");
+    trial.end().await;
+}
+
+/// A volume served at a new size, and the storage server started again:
+/// the size is given again on the new conversation, since the server may
+/// have ended before it took it.
+#[tokio::test]
+async fn a_size_given_before_a_storage_restart_is_given_again() {
+    let trial = running_named("m-grown", None).await;
+    let (local, here) = (trial.local.clone(), trial.here.clone());
+    local
+        .change(|state| {
+            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("m-grown.root")) {
+                volume.size = 128 * MIB;
+            }
+        })
+        .unwrap();
+    let grown = ("m-grown.root".to_owned(), 128 * MIB);
+    let count = || {
+        here.lock()
+            .unwrap()
+            .grown
+            .iter()
+            .filter(|order| **order == grown)
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while count() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the grown volume is ordered served at its new size");
+    restart_storage(&here);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while count() < 2 {
+            change_named(&local, "m-grown", &|_| {});
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the size is given again to the storage server started again");
     trial.end().await;
 }

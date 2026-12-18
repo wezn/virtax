@@ -44,6 +44,8 @@ impl Default for Record {
 
 #[path = "server/attach_again.rs"]
 mod attach_again;
+#[path = "server/known_store.rs"]
+mod known_store;
 
 #[derive(Clone, Default)]
 struct FakeCluster(Arc<Mutex<Record>>);
@@ -234,9 +236,33 @@ impl Server {
         serving: Arc<dyn Module>,
         pools: Option<String>,
     ) -> Self {
+        Self::start_in(module, serving, pools, None).await
+    }
+
+    /// A server whose local store is at `local`, as it is there; without it,
+    /// at a new place, with a store its worker already knows.
+    async fn start_in(
+        module: FakeModule,
+        serving: Arc<dyn Module>,
+        pools: Option<String>,
+        local: Option<PathBuf>,
+    ) -> Self {
         static LOGS: std::sync::Once = std::sync::Once::new();
         LOGS.call_once(virtax_program::logs);
         let directory = tempfile::tempdir().expect("the fixture works");
+        let local = match local {
+            Some(local) => local,
+            None => {
+                let local = directory.path().join("local");
+                std::fs::create_dir_all(&local).expect("the fixture works");
+                std::fs::write(
+                    local.join("store"),
+                    "id = \"a-store-the-worker-knows\"\nfresh = false\n\n[behind]\n",
+                )
+                .expect("the fixture works");
+                local
+            }
+        };
         let config = directory.path().join("storage.toml");
         let pools = pools.unwrap_or_else(|| {
             format!(
@@ -248,7 +274,7 @@ impl Server {
             &config,
             format!(
                 "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\npush_before_stop_seconds = 1\n\n{pools}",
-                directory.path().join("local").display(),
+                local.display(),
             ),
         )
         .expect("the fixture works");
@@ -827,6 +853,7 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
 
     worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
         volume: "disk-d".to_owned(),
+        removed: false,
     }));
     let dropped = told::Told::Dropped(virtax_storage::TellDropped {
         volume: "disk-d".to_owned(),
@@ -847,6 +874,7 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
     let mut again = server.talk().await;
     again.order(ordered::Order::Drop(virtax_storage::OrderDrop {
         volume: "never-here".to_owned(),
+        removed: false,
     }));
     let asked = again.asked().await;
     again.answer(

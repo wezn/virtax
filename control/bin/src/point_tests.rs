@@ -137,6 +137,8 @@ fn two_points_failed() -> Vec<proto::change::Change> {
             applies: Some(virtax_cluster::APPLIES),
         }),
         Change::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: String::from("net_1"),
             made: None,
             described: None,

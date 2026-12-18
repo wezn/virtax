@@ -52,6 +52,10 @@ pub enum Unusable {
     NotAName(#[from] NotAName),
     #[error(transparent)]
     OnlyMissing(#[from] virtax_cluster::configuration::OnlyMissing),
+    #[error(
+        "the configuration gives an endpoint in a fabric under [own.evpn], which only a worker's configuration has"
+    )]
+    OnlyAWorker,
 }
 
 impl Configuration {
@@ -72,6 +76,9 @@ impl Configuration {
     }
 
     fn read(cluster: virtax_cluster::Configuration) -> Result<Self, Unusable> {
+        if cluster.gives_an_endpoint() {
+            return Err(Unusable::OnlyAWorker);
+        }
         let ranges = cluster
             .common
             .ranges
@@ -196,6 +203,22 @@ mod tests {
             "#,
         );
         assert!(matches!(refused, Err(Unusable::InNoRange { .. })));
+    }
+
+    #[test]
+    fn refuses_an_endpoint_in_a_fabric_which_only_a_worker_has() {
+        let refused = parse(
+            r#"
+            name = "ingress-0"
+            at = "10.0.0.5"
+            addresses = ["198.51.100.0/30"]
+            [own.evpn]
+            as = 65000
+            endpoint = "192.0.2.21"
+            links = ["ens6f0np0"]
+            "#,
+        );
+        assert!(matches!(refused, Err(Unusable::OnlyAWorker)));
     }
 
     #[test]

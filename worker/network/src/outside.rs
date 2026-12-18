@@ -68,7 +68,7 @@ fn elements(listed: &str) -> BTreeSet<Ipv4Addr> {
         .collect()
 }
 
-fn nft(ruleset: &str) -> Result<(), Error> {
+pub(crate) fn nft(ruleset: &str) -> Result<(), Error> {
     let failed = |error: std::io::Error| Error::Nft(error.to_string());
     let mut child = Command::new("nft")
         .args(["-f", "-"])

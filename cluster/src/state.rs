@@ -182,7 +182,7 @@ pub use networks::{
     GatewayByAddress, GatewayByKey, GatewayByMachine, GatewayByRange, GatewayIndexes, Gateways,
     ListenerByAddress, ListenerByName, ListenerIndexes, Listeners, Networks, PortByAddress,
     PortByMachine, PortByRange, PortIndexes, Ports, RangeByAddress, RangeByHolder, RangeByUse,
-    RangeIndexes, Ranges,
+    RangeIndexes, Ranges, answered,
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
 pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};

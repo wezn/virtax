@@ -103,8 +103,15 @@ worker_joined_up() {
             read -r away_file away_size away_keep <<<"$put_away"
             echo "put_away = { file = \"$away_file\", size = \"$away_size\"${away_keep:+, keep = \"$away_keep\"} }"
         fi
+        if [ -n "${evpn:-}" ]; then
+            local number endpoint links
+            read -r number endpoint links <<<"$evpn"
+            # shellcheck disable=SC2086 # the links are words
+            echo "evpn = { as = $number, endpoint = \"$endpoint\", links = [$(printf '"%s", ' $links | sed 's/, $//')] }"
+        fi
     } >"$directory/node.toml"
     chmod 600 "$directory/node.toml"
+    [ -z "${evpn:-}" ] || speaker_kept "$node" "$directory"
     run_kept "virtax-worker-$node" "$directory/worker.log" "$directory/worker.pid" \
         "$bin/virtax-worker" --config "$directory/node.toml" \
         $(for given in ${stretches:-$(stretch "$node")}; do printf -- '--stretch %s ' "$given"; done) \
@@ -138,6 +145,32 @@ worker_joined_up() {
     say "$node joined the cluster: $(api cluster Node "{\"node\": \"$node\"}" | jq -c .)"
 }
 
+# The speaker of a worker that names an endpoint, started before the worker as the installer's unit runs it
+# (endpoint_speaker_unit, from installer/node/install-node.sh) with this node's program, configuration and worker unit,
+# under /run/systemd/system as the other units are transient; it must answer on its socket.
+speaker_kept() {
+    local node=$1 directory=$2 unit=virtax-speaker-$1
+    endpoint_speaker_unit "$bin/virtax-worker" "$directory/node.toml" "virtax-worker-$node.service" >"/run/systemd/system/$unit.service"
+    systemctl daemon-reload
+    systemctl reset-failed "$unit" 2>/dev/null || :
+    systemctl restart "$unit" || {
+        say "the speaker of $node does not start"
+        journalctl -u "$unit" -n 10 --no-pager -o cat >&2
+        return 1
+    }
+    for _ in $(seq 300); do
+        ss -xln | grep -q " /run/virtax/speaker/speaker.sock " && break
+        [ "$(systemctl show -p ActiveState --value "$unit")" = active ] || break
+        sleep 0.1
+    done
+    ss -xln | grep -q " /run/virtax/speaker/speaker.sock " || {
+        say "the speaker of $node does not answer (its begin refuses a host not brought to its endpoint: installer/try/endpoint up)"
+        journalctl -u "$unit" -n 10 --no-pager -o cat >&2
+        return 1
+    }
+    say "the speaker runs for $node (pid $(systemctl show -p MainPID --value "$unit")): $("$bin/virtax-worker" speaker-seen 2>&1)"
+}
+
 vmms_down() {
     local socket pid
     for socket in "$(worker_dir "$1")"/vmm/*.sock; do
@@ -148,9 +181,23 @@ vmms_down() {
     sleep 1
 }
 
+# Whether the worker holds a disk its storage server does not serve: its
+# store names each such disk until its machine is removed. Such a worker is
+# never asked to leave the cluster: leaving would let the disk go.
+holds_not_served() {
+    local store=$remote/run/$1/local/store
+    [ -f "$store" ] && awk '/^\[behind\]/ { b = 1; next } /^\[/ { b = 0 } b && /=/ { found = 1 } END { exit !found }' "$store"
+}
+
 worker_left() {
     local node=$1
     local left=""
+    if holds_not_served "$node"; then
+        say "$node stays a member of the cluster: this worker holds a disk whose newest writes are not served: remove its machine first"
+        ended "$(worker_dir "$node")/worker.pid"
+        vmms_down "$node"
+        return 1
+    fi
     for _ in $(seq 30); do
         api cluster Leave "{\"node\": \"$node\"}" >/dev/null 2>&1 && { left=1; break; }
         sleep 2

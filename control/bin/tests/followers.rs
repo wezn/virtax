@@ -65,6 +65,7 @@ async fn made_and_removed(api: &Channel, proof: &Proof) {
     let mut networks = NetworkClient::with_interceptor(api.clone(), proof.clone());
     let made = networks
         .create(network::CreateRequest {
+            extern_: None,
             described: None,
             range: None,
         })

@@ -93,6 +93,19 @@ pub struct Disk {
 pub struct Net {
     pub name: NetName,
     pub address: String,
+    /// The routed network the net's address is in, by its number; none for
+    /// the cluster's own. Given with the net and never changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<u32>,
+}
+
+impl Net {
+    /// Whether `other` is this net: the same name and address. Its scope,
+    /// given with the net and never changed, is not asked, since what a vmm
+    /// says it runs does not carry it.
+    pub fn is(&self, other: &Self) -> bool {
+        self.name == other.name && self.address == other.address
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

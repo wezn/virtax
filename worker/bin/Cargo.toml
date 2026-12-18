@@ -23,6 +23,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync", "fs"] }
 tokio-stream.workspace = true
 tokio-util.workspace = true
+hyper-util.workspace = true
 toml.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
@@ -30,6 +31,8 @@ tracing.workspace = true
 virtax-cluster = { workspace = true, features = ["telemetry"] }
 virtax-cluster-proto.workspace = true
 virtax-control-api.workspace = true
+virtax-fabric.workspace = true
+virtax-fabric-maps.workspace = true
 virtax-host-module.workspace = true
 virtax-images.workspace = true
 virtax-init-proto.workspace = true

@@ -192,11 +192,6 @@ pub trait Cluster: Send + Sync + 'static {
             .map(|machine| (machine.on.clone(), machine.phase))
     }
 
-    /// Once a worker has taken a surviving VMM back and checked its
-    /// devices, retire a wait left by the previous worker. The local
-    /// stand-in does not persist machine waiting reports.
-    fn clear_previous_wait(&self, _id: &MachineId) {}
-
     fn changes(&self) -> watch::Receiver<u64>;
 
     fn position(&self) -> u64;
@@ -314,6 +309,12 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn routes(&self, _tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
         None
+    }
+
+    /// Every network of the cluster connected to a routed network, as the
+    /// host's speaker is told of it, with no nets yet.
+    fn connected(&self) -> crate::speaker::Told {
+        crate::speaker::Told::new()
     }
 
     fn directory(&self) -> crate::dns::Directory {

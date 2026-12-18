@@ -56,7 +56,23 @@ pub fn sixth_number(rules: u32) -> bool {
     rules >= SIXTH
 }
 
-fn can(applies: Option<Applies>, rules: u32) -> bool {
+/// The number of the seventh rules: networks connected to a fabric, a
+/// worker's endpoint, and addresses that are one net's within a scope.
+pub const SEVENTH: u32 = 7;
+
+/// Whether `state` applies changes by the seventh rules or newer.
+pub fn seventh(state: &crate::state::State) -> bool {
+    seventh_number(crate::rules_of(state))
+}
+
+/// [`seventh`] for a number of rules that no state holds yet.
+pub fn seventh_number(rules: u32) -> bool {
+    rules >= SEVENTH
+}
+
+/// Whether a node whose build said `applies` can apply `rules`: one that
+/// said nothing cannot.
+pub fn can(applies: Option<Applies>, rules: u32) -> bool {
     applies.is_some_and(|applies| applies.from <= rules && rules <= applies.to)
 }
 
@@ -138,22 +154,6 @@ pub fn raisable(state: &State, controls: &[String]) -> Option<u32> {
         && nodes.iter().all(|(_, applies)| can(*applies, newest))
         && all_can(state, newest))
     .then_some(newest)
-}
-
-/// Whether every node that runs, each control node and each member that is
-/// alive, has said it runs `build`. Only then may a change carry what only
-/// this build knows: a node of another build would apply it without that
-/// part, and its copy of the state would differ from the others for good.
-pub fn all_run(state: &State, build: &str) -> bool {
-    state
-        .table::<Members>()
-        .in_order()
-        .filter(|member| member.health() == proto::Health::Alive)
-        .all(|member| member.build.as_deref() == Some(build))
-        && state
-            .table::<ControlBuilds>()
-            .in_order()
-            .all(|theirs| theirs.build == build)
 }
 
 /// Whether every node the state knows can apply `rules`, judged from the

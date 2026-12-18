@@ -1,4 +1,4 @@
-import type { Member, NodeName } from "@/api/types/cluster";
+import type { EndpointSeen, Member, NodeName } from "@/api/types/cluster";
 import type { Event } from "@/api/types/control";
 import type { OutsideAddress, RangeName } from "@/api/types/ingress";
 import { Button } from "@/ui/button";
@@ -144,6 +144,31 @@ export function NodeSheet({ name }: { name: NodeName }) {
               }}
             />
           </div>
+          {member?.kind === "worker" && member.endpoint && (
+            <Section title="Endpoint in the fabric" says="From this worker's own configuration; it cannot be changed here. Each link has a session of its own with the switch at its other end.">
+              <div className="flex flex-col gap-l">
+                <Details<EndpointSeen>
+                  of={member.endpoint}
+                  fields={{
+                    "Endpoint address": (one) => <CopyText value={one.endpoint} />,
+                    "AS number": (one) => one.as,
+                  }}
+                />
+                {member.endpoint.links.length === 0 ? (
+                  <p className="text-muted">It names no links.</p>
+                ) : (
+                  <ul className="flex flex-col gap-xs">
+                    {member.endpoint.links.map((one) => (
+                      <li key={one.link} className="flex items-center gap-m">
+                        <span className="font-mono">{one.link}</span>
+                        <StatusMark tone={one.up ? "good" : "bad"} label={one.up ? "Session up" : "Session down"} />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </Section>
+          )}
           {member?.kind === "worker" && (
             <Section title="Machines">
               <div>

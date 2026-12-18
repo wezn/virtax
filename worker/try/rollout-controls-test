@@ -1,0 +1,84 @@
+#!/bin/bash
+# rollout's gate before a worker's step (controls_lagging, controls_on_build), with stand-ins for the build's manifest
+# and control's vx node list, so that nothing here reaches a host: every control node reporting the commit's cluster
+# build lets the step begin; one that lags is named, and the step refused at once or once the wait is over; one that
+# comes onto the build within the wait lets it begin; a control that does not answer is named as such; a manifest from
+# before it named a cluster build asks nothing. And the roll places the gate before a worker is brought onto the build.
+#
+# usage: rollout-controls-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016,SC2034,SC2317 # the functions taken from rollout read these names and call these stand-ins
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+eval "$(sed -n '/^controls_lagging() {/,/^}$/p;/^controls_on_build() {/,/^}$/p' "$tool")"
+for function in controls_lagging controls_on_build; do
+    declare -f "$function" >/dev/null || { echo "FAIL: no $function in $tool"; exit 1; }
+done
+sha=0123456789abcdef0123456789abcdef01234567 dry_run="" built=new-build
+manifest_value() { [ "$2" = cluster ] && echo "$built"; }
+# The controls' builds, one listing a call, from $here/listings (the last one stays).
+vx_on_control() {
+    local listing
+    listing=$(head -n 1 "$here/listings")
+    [ "$(wc -l <"$here/listings")" -le 1 ] || sed -i 1d "$here/listings"
+    [ "$listing" != silent ] || return 1
+    printf '{"leader": "ctl-0", "controls": [%s], "members": []}\n' "$listing"
+}
+listings() { printf '%s\n' "$@" >"$here/listings"; }
+on() { printf '{"name": "%s", "build": "%s"}' "$1" "$2"; }
+sleep() { :; }
+failed=0
+result() {
+    if eval "$2"; then echo "ok: $1"; else
+        echo "FAILED: $1"
+        printf '%s\n' "$out" | sed 's/^/    /'
+        failed=1
+    fi
+}
+
+listings "$(on ctl-0 new-build), $(on ctl-1 new-build), $(on ctl-2 new-build)"
+out=$(controls_on_build "$sha" 0 2>&1)
+result "every control node on the commit's cluster build: the step begins" '[ $? = 0 ] && [ -z "$out" ]'
+
+listings "$(on ctl-0 new-build), $(on ctl-1 old-build), $(on ctl-2 new-build)"
+out=$(controls_on_build "$sha" 0 2>&1)
+code=$?
+result "one control node on another build: refused at once, naming it" '[ "$code" = 1 ] && grep -q "ctl-1 (on old-build); no worker is brought onto it" <<<"$out" && ! grep -q "ctl-0\|ctl-2" <<<"$out"'
+
+listings "$(on ctl-0 old-build), $(on ctl-1 old-build)" "$(on ctl-0 new-build), $(on ctl-1 old-build)" "$(on ctl-0 new-build), $(on ctl-1 new-build)"
+out=$(controls_on_build "$sha" 120 2>&1)
+result "control nodes that come onto the build within the wait: the step begins" '[ $? = 0 ] && [ -z "$out" ]'
+
+listings "$(on ctl-0 new-build), $(on ctl-1 old-build)"
+out=$(controls_on_build "$sha" 10 2>&1)
+result "one that is still behind when the wait is over: refused, naming it" '[ $? = 1 ] && grep -q "ctl-1 (on old-build)" <<<"$out"'
+
+listings silent
+out=$(controls_on_build "$sha" 0 2>&1)
+result "a control that does not answer: refused, saying so" '[ $? = 1 ] && grep -q "control (it does not answer vx node list)" <<<"$out"'
+
+built=""
+listings "$(on ctl-0 old-build)"
+out=$(controls_on_build "$sha" 0 2>&1)
+result "a manifest from before it named a cluster build: nothing is asked" '[ $? = 0 ] && [ -z "$out" ]'
+built=new-build
+
+dry_run=1
+out=$(controls_on_build "$sha" 120 2>&1)
+result "a dry run says the wait and asks nothing" '[ $? = 0 ] && grep -q "until every control node reports cluster build new-build" <<<"$out"'
+dry_run=""
+
+roll=$(sed -n '/^roll() {/,/^}$/p' "$tool")
+result "after control's roll, the gate comes before any worker is brought onto the build" \
+    '[ "$(grep -n "controls_on_build \"\$sha\" 120" <<<"$roll" | cut -d: -f1)" -lt "$(grep -n "worker_swap \$node" <<<"$roll" | head -n 1 | cut -d: -f1)" ]'
+result "a roll of workers alone asks before its first worker is changed" \
+    '[ "$(grep -n "controls_on_build \"\$sha\" 0" <<<"$roll" | cut -d: -f1)" -lt "$(grep -n "worker_down \$node \$node_dir \$sha; worker_swap" <<<"$roll" | cut -d: -f1)" ]'
+result "and a roll one by one asks before each worker is drained" \
+    'sed -n "/^roll_one_by_one() {/,/^}\$/p" "$tool" | grep -A2 "say \"--- \$worker\"" | grep -q "controls_on_build \"\$sha\" 0"'
+
+if [ "$failed" = 0 ]; then echo PASS; else
+    echo FAIL
+    exit 1
+fi

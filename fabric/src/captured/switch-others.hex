@@ -1,0 +1,5 @@
+# The other messages the same leaf sent to the node: a ROUTE-REFRESH (soft clear inward), the NOTIFICATION of a hard clear
+# and the OPEN of the session after it; read with tcpdump on the node's link, the leaf's side reassembled, one per line in hex.
+ffffffffffffffffffffffffffffffff00170500190046
+ffffffffffffffffffffffffffffffff0015030604
+ffffffffffffffffffffffffffffffff00a00104feb100030aff01018302060104000100010208050600010001000202060104001900460202020002024600020641040000feb102020600020a45080001010100194601020c4c0a000101000000194600000202430002084906046576706e000204400240780210470e000101800000000019468000000002134b11104652526f7574696e672f31302e352e31

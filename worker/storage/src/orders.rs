@@ -8,8 +8,8 @@ use virtax_machine::VolumeName;
 
 use crate::blocks::Blocks;
 use crate::engine::{
-    AnyLayer, Engine, EngineError, LayerName, LocalLayer, PointId, PoolName, Refused, SeenFile,
-    Tail, Told,
+    AnyLayer, DropFor, Engine, EngineError, LayerName, LocalLayer, PointId, PoolName, Refused,
+    SeenFile, Tail, Told,
 };
 use crate::link::Link;
 use crate::memory::Module;
@@ -44,13 +44,20 @@ enum Job {
         point: PointId,
         seen: bool,
     },
-    Drop(VolumeName),
+    Drop {
+        volume: VolumeName,
+        removed: bool,
+    },
     Grow {
         volume: VolumeName,
         size: u64,
     },
     Forget(Vec<AnyLayer>),
     Local,
+    KnownStore {
+        store: String,
+        volumes: Vec<VolumeName>,
+    },
     Release(VolumeName),
     Resume(VolumeName),
     GiveUp(VolumeName),
@@ -81,7 +88,7 @@ impl Job {
         match self {
             Self::Warm { volume, .. }
             | Self::Freeze { volume, .. }
-            | Self::Drop(volume)
+            | Self::Drop { volume, .. }
             | Self::Grow { volume, .. }
             | Self::Release(volume)
             | Self::Resume(volume)
@@ -92,7 +99,7 @@ impl Job {
             | Self::KeepLog { volume, .. } => Subject::Volume(volume.clone()),
             Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
             Self::Keep { point, .. } | Self::Fetch { point, .. } => Subject::Point(point.clone()),
-            Self::Forget(_) | Self::Local => Subject::Local,
+            Self::Forget(_) | Self::Local | Self::KnownStore { .. } => Subject::Local,
         }
     }
 
@@ -129,8 +136,9 @@ impl Job {
                     point: point.as_str().to_owned(),
                     seen: *seen,
                 }),
-                Self::Drop(volume) => crate::ordered::Order::Drop(crate::OrderDrop {
+                Self::Drop { volume, removed } => crate::ordered::Order::Drop(crate::OrderDrop {
                     volume: volume.as_str().to_owned(),
+                    removed: *removed,
                 }),
                 Self::Grow { volume, size } => crate::ordered::Order::Grow(crate::OrderGrow {
                     volume: volume.as_str().to_owned(),
@@ -140,6 +148,15 @@ impl Job {
                     layers: layers.iter().map(wire::any_layer_out).collect(),
                 }),
                 Self::Local => crate::ordered::Order::Local(crate::OrderLocal {}),
+                Self::KnownStore { store, volumes } => {
+                    crate::ordered::Order::KnownStore(crate::OrderKnownStore {
+                        store: store.clone(),
+                        volumes: volumes
+                            .iter()
+                            .map(|volume| volume.as_str().to_owned())
+                            .collect(),
+                    })
+                }
                 Self::Release(volume) => crate::ordered::Order::Release(crate::OrderRelease {
                     volume: volume.as_str().to_owned(),
                 }),
@@ -208,10 +225,10 @@ impl Job {
             Self::Bring(_) => Some("bring"),
             Self::Keep { .. } => Some("keep"),
             Self::Fetch { .. } => Some("fetch"),
-            Self::Drop(_) => Some("drop"),
+            Self::Drop { .. } => Some("drop"),
             Self::Grow { .. } => Some("grow"),
             Self::Forget(_) => Some("forget"),
-            Self::Local => None,
+            Self::Local | Self::KnownStore { .. } => None,
             Self::Release(_) => Some("release"),
             Self::Resume(_) => Some("resume"),
             Self::GiveUp(_) => Some("give up"),
@@ -305,10 +322,11 @@ impl Orders {
             Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
             Order::Keep { point, state, seen } => vec![Job::Keep { point, state, seen }],
             Order::Fetch { point, seen } => vec![Job::Fetch { point, seen }],
-            Order::Drop(volume) => vec![Job::Drop(volume)],
+            Order::Drop { volume, removed } => vec![Job::Drop { volume, removed }],
             Order::Grow { volume, size } => vec![Job::Grow { volume, size }],
             Order::Forget(layers) => vec![Job::Forget(layers)],
             Order::Local => vec![Job::Local],
+            Order::KnownStore { store, volumes } => vec![Job::KnownStore { store, volumes }],
             Order::Release(volume) => vec![Job::Release(volume)],
             Order::Resume(volume) => vec![Job::Resume(volume)],
             Order::GiveUp(volume) => vec![Job::GiveUp(volume)],
@@ -458,9 +476,13 @@ impl Orders {
             Job::Fetch { point, seen } => {
                 self.engine.fetch_state_seeing(point, *seen)?;
             }
-            Job::Drop(volume) => {
+            Job::Drop { volume, removed } => {
+                let dropping = match removed {
+                    true => DropFor::Removal,
+                    false => DropFor::Stop,
+                };
                 self.blocks.let_go(volume);
-                self.engine.drop_volume(volume)?;
+                self.engine.drop_volume_for(volume, dropping)?;
             }
             Job::Grow { volume, size } => {
                 if self.engine.grow(volume, *size)? {
@@ -571,6 +593,15 @@ impl Orders {
                 self.engine
                     .tell_in_hand(|layers| self.link.tell(Told::Local(layers)))?;
             }
+            Job::KnownStore { store, volumes } => match self.engine.known_store(store, volumes)? {
+                true => {
+                    tracing::info!(%store, "the worker knows this store: it is no longer new");
+                    self.link.store_known();
+                }
+                false => {
+                    tracing::warn!(%store, "a worker named another store as known: this one stays new")
+                }
+            },
             Job::Forget(layers) => {
                 let local: Vec<LocalLayer> = layers.iter().filter_map(local_layer).collect();
                 let refused = match local.is_empty() {
@@ -706,6 +737,7 @@ mod tests {
         .unwrap();
         let blocks = Arc::new(Blocks::new(
             engine.clone(),
+            link.clone(),
             vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
             directory.path().join("vhost"),
             1,
@@ -777,6 +809,7 @@ mod tests {
         .unwrap();
         let blocks = Arc::new(Blocks::new(
             engine.clone(),
+            link.clone(),
             vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
             directory.path().join("vhost"),
             1,

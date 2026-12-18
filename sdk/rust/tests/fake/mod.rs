@@ -298,6 +298,7 @@ pub fn placed(id: &str, phase: model::Phase) -> cluster::Placed {
                 },
                 model::Device {
                     kind: Some(model::device::Kind::Net(model::NetDevice {
+                        scope: None,
                         name: "main".to_owned(),
                         network: "net_1".to_owned(),
                         address: Some("10.0.0.2".to_owned()),
@@ -1039,7 +1040,31 @@ impl n::network_server::Network for Fake {
         request: Request<n::CreateRequest>,
     ) -> Result<Response<model::Network>, Status> {
         self.state.asked("Network.Create", request.get_ref())?;
-        Ok(Response::new(network("net_1")))
+        let request = request.into_inner();
+        let Some(model::Extern {
+            kind: Some(model::extern_::Kind::Evpn(evpn)),
+        }) = request.extern_
+        else {
+            return Ok(Response::new(network("net_1")));
+        };
+        // A connected network, as control answers it before any host has said anything of it.
+        let made = model::Network {
+            id: "net_1".to_owned(),
+            range: request.range,
+            extern_: Some(model::ExternSeen {
+                kind: Some(model::extern_seen::Kind::Evpn(model::EvpnSeen {
+                    vni: evpn.vni,
+                    import: evpn.import,
+                    export: evpn.export,
+                    routes: Some(model::Routes::default()),
+                    sessions: Some(model::Sessions::default()),
+                    said: None,
+                })),
+            }),
+            ..Default::default()
+        };
+        lock(&self.state.networks).insert(made.id.clone(), made.clone());
+        Ok(Response::new(made))
     }
 
     async fn get(
@@ -1067,7 +1092,37 @@ impl n::network_server::Network for Fake {
         request: Request<n::UpdateRequest>,
     ) -> Result<Response<model::Network>, Status> {
         self.state.asked("Network.Update", request.get_ref())?;
-        Ok(Response::new(network(&request.into_inner().network)))
+        let request = request.into_inner();
+        let Some(model::ExternChange {
+            kind: Some(model::extern_change::Kind::Evpn(change)),
+        }) = request.extern_
+        else {
+            return Ok(Response::new(network(&request.network)));
+        };
+        let mut networks = lock(&self.state.networks);
+        let connected = networks.get_mut(&request.network).and_then(|kept| {
+            match kept.extern_.as_mut()?.kind.as_mut()? {
+                model::extern_seen::Kind::Evpn(evpn) => Some(evpn),
+            }
+        });
+        let Some(evpn) = connected else {
+            return Err(failure(
+                Code::FailedPrecondition,
+                "the network is not connected to anything outside the cluster",
+                "virtax.machine.NotConnected",
+                model::NotConnected {
+                    network: request.network,
+                }
+                .encode_to_vec(),
+            ));
+        };
+        if let Some(import) = change.import {
+            evpn.import = import.targets;
+        }
+        if let Some(export) = change.export {
+            evpn.export = export.targets;
+        }
+        Ok(Response::new(networks[&request.network].clone()))
     }
 
     async fn remove(

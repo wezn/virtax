@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use virtax_cluster::NodeName;
 use virtax_network::{
     Block, CardName, Edge, Egress, HostKind, HostRoute, NetRoute, NetworkId, Place, Position,
-    PublicRoute, Routes, Settings, Target, Transport,
+    PublicRoute, Routes, Scope, Settings, Target, Transport,
 };
 
 use crate::state::{Learned, Protocol, RangeUse, View, Worker};
@@ -45,6 +45,13 @@ pub enum Unopened {
     #[error(transparent)]
     Network(#[from] virtax_network::Error),
 }
+
+/// The public ports said once to point at a net this node does not see:
+/// each is said again only when the program starts again.
+type Unseen = (IpAddr, u16, virtax_machine::MachineId, String);
+
+static UNSEEN_SAID: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<Unseen>>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
 
 fn v4(address: IpAddr) -> Option<Ipv4Addr> {
     match address.to_canonical() {
@@ -87,6 +94,7 @@ pub fn settings(
         edges: cards.into_iter().map(|card| Edge { card }).collect(),
         answered_from: v4,
         largest_segments: segments,
+        endpoint: None,
     })
 }
 
@@ -99,6 +107,7 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
             let worker = at(view.worker(machine.on.as_ref()?)?)?;
             Some(machine.nets.iter().filter_map(move |net| {
                 Some(NetRoute {
+                    scope: Scope::Cluster,
                     owner: String::new(),
                     name: String::new(),
                     address: v4(net.address?)?,
@@ -160,7 +169,17 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
         .filter_map(|port| {
             let to = port.to.as_ref()?;
             let machine = view.machine(&to.machine)?;
-            let net = machine.nets.iter().find(|net| net.name == to.net)?;
+            let Some(net) = machine.nets.iter().find(|net| net.name == to.net) else {
+                let unseen = (port.address, port.port, to.machine.clone(), to.net.clone());
+                if UNSEEN_SAID
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(unseen)
+                {
+                    tracing::warn!(address = %port.address, port = port.port, machine = %to.machine, net = %to.net, "a public port points at a net this node does not see, one of a connected network or none of that name; it is not carried");
+                }
+                return None;
+            };
             let from = port.from.as_ref().map(|blocks| {
                 blocks
                     .iter()
@@ -189,6 +208,7 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
         nodes: Vec::new(),
         replies: Vec::new(),
         public,
+        connected: Vec::new(),
     }
 }
 
@@ -310,6 +330,7 @@ mod tests {
         assert_eq!(
             routes.nets,
             vec![NetRoute {
+                scope: Scope::Cluster,
                 owner: String::new(),
                 name: String::new(),
                 address: Ipv4Addr::new(10, 0, 0, 2),

@@ -17,7 +17,7 @@ use crate::machine::answer;
 use crate::making::{described as describe, filtered, redescribed as redescribe};
 use crate::out::{Item, Shown, Status, Table, View};
 use crate::shown;
-use crate::words::{self, Describe, Filter, Redescribe, SecretRef};
+use crate::words::{self, Connect, Describe, Filter, Reconnect, Redescribe, SecretRef};
 
 pub fn described(flags: Describe) -> Described {
     Described {
@@ -73,11 +73,53 @@ fn about_of(labels: &BTreeMap<String, String>, tags: &[String]) -> [(&'static st
     ]
 }
 
+/// What a network is connected to, as its kind and its number there, such as
+/// evpn 10042; unknown for a kind this build does not know; nothing for a
+/// network of the cluster's own.
+fn connected_to(network: &virtax::Network) -> Shown {
+    match &network.r#extern {
+        Some(virtax::ExternSeen::Evpn(evpn)) => format!("evpn {}", evpn.vni).into(),
+        Some(_) => "unknown".into(),
+        None => Shown::None,
+    }
+}
+
+fn evpn(network: &virtax::Network) -> Option<&virtax::EvpnSeen> {
+    match &network.r#extern {
+        Some(virtax::ExternSeen::Evpn(evpn)) => Some(evpn),
+        _ => None,
+    }
+}
+
 fn network_item(network: &virtax::Network) -> View {
+    let evpn = evpn(network);
     let mut fields = vec![
         ("ID", network.id.as_str().into()),
         ("Name", named(&network.name)),
         ("Range", network.range.clone().into()),
+        ("Connected to", connected_to(network)),
+        ("Imports", evpn.map(|evpn| evpn.import.join(", ")).into()),
+        ("Exports", evpn.map(|evpn| evpn.export.join(", ")).into()),
+        (
+            "Routes learned",
+            evpn.map(|evpn| evpn.routes.learned.to_string()).into(),
+        ),
+        (
+            "Routes announced",
+            evpn.map(|evpn| evpn.routes.announced.to_string()).into(),
+        ),
+        (
+            "Fabric sessions",
+            evpn.map(|evpn| format!("{} of {} up", evpn.sessions.up, evpn.sessions.of))
+                .into(),
+        ),
+        (
+            "Last said",
+            evpn.and_then(|evpn| evpn.said)
+                .and_then(|said| jiff::Timestamp::try_from(said).ok())
+                .map(shown::when)
+                .into(),
+        ),
     ];
     fields.extend(about_of(&network.labels, &network.tags));
     View::Item(Item { fields })
@@ -85,10 +127,19 @@ fn network_item(network: &virtax::Network) -> View {
 
 fn network_table(networks: &[virtax::Network]) -> View {
     View::Table(Table {
-        headings: vec!["ID", "NAME"],
+        headings: vec!["ID", "NAME", "CONNECTED", "LEARNED"],
         rows: networks
             .iter()
-            .map(|network| vec![network.id.as_str().into(), named(&network.name)])
+            .map(|network| {
+                vec![
+                    network.id.as_str().into(),
+                    named(&network.name),
+                    connected_to(network),
+                    evpn(network)
+                        .map(|evpn| evpn.routes.learned.to_string())
+                        .into(),
+                ]
+            })
             .collect(),
         empty: "No networks.",
     })
@@ -245,10 +296,12 @@ pub struct NetworkId {
 pub struct NetworkCreate {
     #[command(flatten)]
     describe: Describe,
+    #[command(flatten)]
+    connect: Connect,
     #[arg(
         long,
         value_parser = words::block,
-        help = "the addresses its nets are given, such as 10.70.4.0/24; picked net by net from the cluster's addresses, unless given"
+        help = "the addresses its nets are given, such as 10.70.4.0/24; picked net by net from the cluster's addresses, unless given. A connected network needs one, from the routed network's own addresses"
     )]
     range: Option<String>,
 }
@@ -265,6 +318,8 @@ pub struct NetworkUpdate {
     id: String,
     #[command(flatten)]
     redescribe: Redescribe,
+    #[command(flatten)]
+    reconnect: Reconnect,
 }
 
 #[derive(Subcommand)]
@@ -275,7 +330,9 @@ pub enum Network {
     Get(NetworkId),
     #[command(about = "List networks")]
     List(NetworkList),
-    #[command(about = "Change a network's name, labels or tags")]
+    #[command(
+        about = "Change a network's name, labels or tags, or a connected network's route targets"
+    )]
     Update(NetworkUpdate),
     #[command(about = "Remove a network that no machine has a net on")]
     Remove(NetworkId),
@@ -287,9 +344,13 @@ impl Network {
         let client = cx.client().await?;
         match self {
             Self::Create(command) => {
+                let connected = words::connecting(command.connect)?;
                 let mut create = client.networks().create();
                 if let Some(range) = command.range {
                     create = create.range(range);
+                }
+                if let Some(to) = connected {
+                    create = create.r#extern(to);
                 }
                 let made = describe!(create, &command.describe).await?;
                 out.answer(answer(&made), network_item(&made));
@@ -306,7 +367,10 @@ impl Network {
                 );
             }
             Self::Update(command) => {
-                let update = client.network(command.id).update();
+                let mut update = client.network(command.id).update();
+                if let Some(change) = words::reconnecting(command.reconnect) {
+                    update = update.r#extern(change);
+                }
                 let network = redescribe!(update, &command.redescribe).await?;
                 out.answer(answer(&network), network_item(&network));
             }

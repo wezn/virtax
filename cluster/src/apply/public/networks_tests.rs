@@ -212,6 +212,8 @@ fn hold(node: &str, held: &[(&str, &str, proto::RangeUse)], dns: Option<(&str, &
 
 fn network(id: &str, range: Option<&str>) -> Change {
     Change::CreateNetwork(proto::CreateNetwork {
+        extern_: None,
+        own: None,
         id: String::from(id),
         made: None,
         described: None,
@@ -232,6 +234,7 @@ fn a_network_updated_keeps_its_place_and_one_removed_leaves_the_rest_in_theirs()
     done::<model::Network>(applied(
         &mut state,
         Change::UpdateNetwork(proto::UpdateNetwork {
+            extern_: None,
             network: String::from("n-c"),
             described: Some(model::Described {
                 name: Some(String::from("front")),
@@ -443,7 +446,7 @@ fn a_copy_of_a_state_shares_its_networks_ranges_ports_gateways_and_listeners() {
     let mut state = State::default();
     for n in 0..200u32 {
         let id = format!("{n:03}");
-        let Ok(_) = state.put::<Networks>(model::Network {
+        let Ok(_) = state.put::<Networks>(crate::proto::KeptNetwork {
             id: format!("n-{id}"),
             ..Default::default()
         });
@@ -530,7 +533,7 @@ fn to_change() -> State {
     let mut state = State::default();
     let Ok(_) = state.put::<Ports>(port("p-1", Some("m-1")));
     let Ok(_) = state.put::<Gateways>(kept_gateway("g-1", Some("m-1"), &["k-1", "k-2"]));
-    let Ok(_) = state.put::<Networks>(model::Network {
+    let Ok(_) = state.put::<Networks>(crate::proto::KeptNetwork {
         id: String::from("n-1"),
         ..Default::default()
     });
@@ -670,6 +673,7 @@ fn a_write_in_place_answers_the_row_it_wrote() {
         (
             "update_network",
             Change::UpdateNetwork(proto::UpdateNetwork {
+                extern_: None,
                 network: String::from("n-1"),
                 described: named("front"),
             }),
@@ -677,8 +681,11 @@ fn a_write_in_place_answers_the_row_it_wrote() {
                 let answered: model::Network = done(outcome);
                 assert_eq!(answered.name, "front");
                 assert_eq!(
-                    Some(&answered),
-                    state.table::<Networks>().get(&String::from("n-1"))
+                    Some(answered),
+                    state
+                        .table::<Networks>()
+                        .get(&String::from("n-1"))
+                        .map(crate::state::answered)
                 );
             }),
         ),

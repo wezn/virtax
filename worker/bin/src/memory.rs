@@ -95,6 +95,13 @@ pub trait Memory: Send + Sync + 'static {
         self.reader(memory)
     }
 
+    /// Whether a moving machine's last is read through the same kind of
+    /// reader as its rounds ([`Memory::reading_last`] as [`Memory::reading`]),
+    /// so that the rounds' reader may read the last.
+    fn last_reads_as_rounds(&self) -> bool {
+        true
+    }
+
     /// The memory of a machine held still, to read what it wrote since the
     /// last round out of: as [`Memory::reader`] does, unless the worker puts
     /// memory away, where it is read as [`Memory::reading`] does, so that
@@ -988,6 +995,10 @@ impl Memory for Module {
 
     fn reader(&self, memory: &str) -> anyhow::Result<std::sync::Arc<dyn PagesOut>> {
         Ok(std::sync::Arc::new(Mapped::take(memory)?))
+    }
+
+    fn last_reads_as_rounds(&self) -> bool {
+        self.put_away || self.reader == MoveReader::Mapping
     }
 
     fn reading_last(

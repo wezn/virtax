@@ -1,6 +1,7 @@
 mod blocks;
 pub mod config;
 pub mod engine;
+pub mod identity;
 mod link;
 pub mod memory;
 mod metered;
@@ -73,6 +74,8 @@ pub enum Error {
     Serve(#[from] virtax_program::Error),
     #[error("cannot start looking at the room for writes: {0}")]
     Room(#[source] std::io::Error),
+    #[error("cannot read or name the local store: {0}")]
+    Store(#[source] std::io::Error),
 }
 
 const SIZES: std::time::Duration = std::time::Duration::from_secs(60);
@@ -156,6 +159,29 @@ pub async fn serve(
     stop: CancellationToken,
 ) -> Result<(), Error> {
     let link = link::Link::new();
+    let (identity, came) = identity::Identity::open(&config.local).map_err(Error::Store)?;
+    let identity = Arc::new(identity);
+    match came {
+        identity::Came::Had => {
+            tracing::info!(
+                store = identity.id(),
+                fresh = identity.fresh(),
+                "the local store is the one this server had"
+            );
+        }
+        identity::Came::Adopted => {
+            tracing::info!(
+                store = identity.id(),
+                "the local store a build before kept is named"
+            );
+        }
+        identity::Came::New => tracing::warn!(
+            store = identity.id(),
+            local = %config.local.display(),
+            "the local store is new to this server: a disk the record has open on this worker whose live layer is not in this store is not served, and its machine is stopped. If a disk is to be mounted at this place and is not, stop this server, mount the disk and start the server again: that store serves its disks again. If this worker is new, or its store was emptied on purpose, there is nothing to do"
+        ),
+    }
+    link.keep_identity(identity.clone());
     let pools = pools::open(&config.pools)?;
     tokio::spawn(sizes(pools.clone(), link.clone(), stop.clone()));
     let engine = engine::Engine::new(engine::EngineConfig {
@@ -167,6 +193,7 @@ pub async fn serve(
         cluster: link.clone(),
         pieces: engine::PIECES,
     })?;
+    engine.keep_identity(identity);
     let watcher = vhost::Watcher::start(
         Arc::new(vhost::FileSystem(config.local.clone())),
         vhost::BUDGET,
@@ -182,6 +209,7 @@ pub async fn serve(
     }
     let blocks = Arc::new(blocks::Blocks::new(
         engine.clone(),
+        link.clone(),
         watcher.clone(),
         vhost_directory(&sockets.blocks),
         config.queues.get(),

@@ -1,6 +1,7 @@
 import type { Bytes, CertificateId, CredentialId, DiskId, GatewayId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, ServiceName, SshKeyId, StoreId, ZoneId } from "./common.js";
 import type { Rejection } from "./license.js";
 import type { Phase } from "./machine.js";
+import type { RouteTarget, Vni } from "./network.js";
 import type { SecretRef } from "./secret.js";
 
 export type FailureClass = "invalid" | "missing" | "conflict" | "exhausted" | "forbidden" | "unavailable";
@@ -78,7 +79,7 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "port-not-given"; range: string; port: number }
   | { class: "invalid"; code: "not-a-port"; port?: number; ports?: { from: number; to: number } }
   | { class: "invalid"; code: "not-a-key" }
-  | { class: "invalid"; code: "over-limit"; what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "rules" | "from" | "names" }
+  | { class: "invalid"; code: "over-limit"; what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "rules" | "from" | "names" | "targets" }
   | { class: "missing"; code: "no-such-gateway"; gateway: GatewayId }
   | { class: "invalid"; code: "not-a-block"; block: string }
   | { class: "unavailable"; code: "rules-not-agreed"; needs: number; agreed: number; waitsFor: NodeName[] }
@@ -96,7 +97,16 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "not-in-addresses"; range: string; addresses: string }
   | { class: "invalid"; code: "not-of-the-network"; address: string; range: string }
   | { class: "conflict"; code: "range-taken"; range: string; network?: NetworkId; address?: string }
-  | { class: "exhausted"; code: "no-room" }
+  | { class: "exhausted"; code: "no-room"; why?: string }
+  | { class: "invalid"; code: "not-a-vni"; vni: number }
+  | { class: "invalid"; code: "not-a-target"; target: string }
+  | { class: "invalid"; code: "no-targets"; missing: "import" | "export" }
+  | { class: "invalid"; code: "no-range-given" }
+  | { class: "invalid"; code: "in-own-addresses"; range: string; addresses: string }
+  | { class: "conflict"; code: "not-connected"; network: NetworkId }
+  | { class: "conflict"; code: "net-connected"; machine: MachineId; net: string }
+  | { class: "conflict"; code: "no-endpoint-there"; node: NodeName }
+  | { class: "forbidden"; code: "reserved-in-the-fabric"; vni?: Vni; targets: RouteTarget[] }
   | { class: "exhausted"; code: "no-free-port"; address?: string }
   | { class: "exhausted"; code: "no-address-free"; block: string }
   | { class: "forbidden"; code: "unproven" }

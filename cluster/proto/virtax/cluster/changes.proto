@@ -69,11 +69,19 @@ message CreateNetwork {
   virtax.machine.Described described = 3;
   // The addresses its nets are given, as an IPv4 block.
   optional string range = 4;
+  // From rules 7: what the network is connected to.
+  optional virtax.machine.Extern extern = 5;
+  // From rules 7: the block of addresses the cluster gives its own
+  // machines, as the proposing node's configuration has it, which a
+  // connected network's range shares nothing with.
+  optional string own = 6;
 }
 
 message UpdateNetwork {
   string network = 1;
   virtax.machine.Described described = 2;
+  // From rules 7: the route targets a connected network takes from now on.
+  optional virtax.machine.ExternChange extern = 3;
 }
 
 message RemoveNetwork {
@@ -784,6 +792,25 @@ message Built {
 message Sized {
   uint32 cpus = 1;
   uint64 memory_total = 2;
+}
+
+// From rules 7: a worker's endpoint in a fabric as it last said it, or none
+// when it has none.
+message EndpointSaid {
+  string node = 1;
+  optional EndpointSeen endpoint = 2;
+}
+
+// A host's endpoint in an EVPN fabric, with each link's session.
+message EndpointSeen {
+  uint32 as = 1;
+  string endpoint = 2;
+  repeated LinkSeen links = 3;
+}
+
+message LinkSeen {
+  string link = 1;
+  bool up = 2;
 }
 
 // From rules 6: the cluster's own id, drawn at random by the leader. A

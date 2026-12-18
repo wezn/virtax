@@ -215,7 +215,7 @@ fn everything() -> State {
     });
     assert!(
         state
-            .put::<Networks>(virtax_machine::proto::Network {
+            .put::<Networks>(virtax_cluster::proto::KeptNetwork {
                 id: String::from("net_1"),
                 ..Default::default()
             })
@@ -722,7 +722,7 @@ fn networks_changed_together_are_told_in_the_order_of_their_ids() {
     for id in ["net_d", "net_b", "net_c"] {
         assert!(
             before
-                .put::<Networks>(virtax_machine::proto::Network {
+                .put::<Networks>(virtax_cluster::proto::KeptNetwork {
                     id: String::from(id),
                     ..Default::default()
                 })
@@ -738,7 +738,7 @@ fn networks_changed_together_are_told_in_the_order_of_their_ids() {
     after.delete::<Networks>(&String::from("net_c"));
     assert!(
         after
-            .put::<Networks>(virtax_machine::proto::Network {
+            .put::<Networks>(virtax_cluster::proto::KeptNetwork {
                 id: String::from("net_a"),
                 ..Default::default()
             })

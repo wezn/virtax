@@ -12,6 +12,7 @@ restart_console=0
 restart_storage=0
 restart_worker=0
 restart_ingress=0
+restart_speaker=0
 daemon_reload=0
 
 usage() {
@@ -36,6 +37,9 @@ mark_restart() {
         ;;
     virtax-ingress.service)
         restart_ingress=1
+        ;;
+    virtax-speaker.service)
+        restart_speaker=1
         ;;
     *)
         echo "unknown service for --restart: $1" >&2
@@ -1151,6 +1155,498 @@ ensure_intel_apicv() {
     fi
 }
 
+# The host's endpoint in a fabric. The functions up to endpoint_unit are plain sh, as dash runs it: the installer runs endpoint_refused
+# and endpoint_differs on a host by themselves, and endpoint_up is what the host runs at each start, without the
+# installer, from /usr/local/lib/virtax/virtax-endpoint.
+
+# The cards the installer reaches this host through, one a line: the card of the address its SSH connection came in
+# on, and the one the host answers it by. Nothing without SSH_CONNECTION (under sudo, which drops it).
+endpoint_reached() {
+    [ -n "${SSH_CONNECTION:-}" ] || return 0
+    # shellcheck disable=SC2086 # SSH_CONNECTION is four words: client address and port, server address and port
+    set -- $SSH_CONNECTION
+    ip -o addr show to "$3" 2>/dev/null | awk '{print $2}'
+    ip route get "$1" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p'
+}
+
+# The kinds of card a link may be, as `ip -d -j link` names a card's kind: none, a plain card. A test gives its own.
+endpoint_kinds=${endpoint_kinds:-}
+
+# What of the host's own goes by the card LINK, one a line: every route by it, IPv4 or IPv6, but the link's own
+# link-local ones and the speaker's own (its protocol, 158).
+endpoint_routes() {
+    {
+        ip -4 route show table all dev "$1"
+        ip -6 route show table all dev "$1"
+    } 2>/dev/null | grep -v -e ' proto 158' -e '^fe80::/64 ' -e '^local fe80:' -e '^multicast ff00::/8 ' -e '^anycast fe80:' |
+        grep . || true
+}
+
+# How systemd-networkd stands to the card LINK when it configures it now, as networkd's own record of the card says it;
+# nothing when networkd leaves the card alone or does not run.
+endpoint_networkd() {
+    local index state
+    index=$(cat "/sys/class/net/$1/ifindex" 2>/dev/null) || return 0
+    state=$(sed -n 's/^ADMIN_STATE=//p' "/run/systemd/netif/links/$index" 2>/dev/null) || true
+    case "$state" in
+    '' | unmanaged) ;;
+    *) echo "its setup is $state" ;;
+    esac
+}
+
+# Why the cards LINK... cannot be this host's links to a fabric at ENDPOINT, for a node reached at AT, in words; nothing
+# when they can. The first fault in the order the spec names them, whichever link it is of: a card the host lacks; then
+# one in use: a member of anything (a bond, a bridge, a VRF, a switch of its own), the master of anything, one with a
+# device on it (a VLAN, a macvlan), one that is no plain card (it has a kind), or one that carries the node's address;
+# then the one the installer reaches the host through; then one that carries an address of its own, or by which a route
+# of the host's goes, which is refused and not freed. Then the host itself: an endpoint address that is already on one
+# of its cards is not moved, and a node address on none of them leaves the links' size untold.
+endpoint_refused() {
+    local at="$1" endpoint="$2" link reached own kind upper
+    shift 2
+    for link in "$@"; do
+        if [ ! -e "/sys/class/net/$link" ]; then
+            echo "the host has no card named $link (link-not-there)"
+            return 0
+        fi
+    done
+    for link in "$@"; do
+        kind=$(ip -d -j link show dev "$link" | sed -n 's/.*"info_kind":"\([^"]*\)".*/\1/p')
+        upper=$(find "/sys/class/net/$link/" -maxdepth 1 \( -name 'upper_*' -o -name 'lower_*' \) -printf '%f ')
+        # shellcheck disable=SC2086 # the kinds are words
+        if [ -n "$kind" ] && printf '%s\n' ${endpoint_kinds:-} | grep -qx "$kind"; then
+            kind=""
+        fi
+        if [ -e "/sys/class/net/$link/master" ] || [ -n "$upper" ] || [ -n "$kind" ] ||
+            ip -o -4 addr show dev "$link" | awk '{print $4}' | grep -qx "$at/[0-9]*"; then
+            echo "the card $link is a member or the master of another device, has a device on it, is no plain card${kind:+ (it is a $kind)}, or carries the address the node is reached at: it cannot be a link of its own to the fabric (link-in-use)"
+            return 0
+        fi
+    done
+    reached=$(endpoint_reached | tr '\n' ' ')
+    for link in "$@"; do
+        case " $reached " in
+        *" $link "*)
+            echo "the card $link is the one the installer reaches the host through: a link in use is never taken for the fabric (link-in-use)"
+            return 0
+            ;;
+        esac
+    done
+    for link in "$@"; do
+        own=$(ip -o addr show dev "$link" | awk '$3 == "inet" || ($3 == "inet6" && $0 !~ / scope link /) {printf "%s ", $4}')
+        if [ -n "$own" ]; then
+            echo "the card $link carries addresses of the host's own (${own% }): a link in use for something else is refused, not freed (link-in-use)"
+            return 0
+        fi
+        own=$(endpoint_routes "$link" | head -n 3 | tr '\n' ';')
+        if [ -n "$own" ]; then
+            echo "routes of the host's own go by the card $link (${own%;}): a link in use for something else is refused, not freed (link-in-use)"
+            return 0
+        fi
+        own=$(endpoint_networkd "$link")
+        if [ -n "$own" ]; then
+            echo "systemd-networkd configures the card $link now ($own): a link in use for something else is refused, not freed, and the installer reloads no network manager (link-in-use). What tells it to leave the card alone is a file such as /etc/systemd/network/05-virtax-endpoint-$link.network that says [Match] Name=$link and [Link] Unmanaged=yes; it takes effect when systemd-networkd next starts or the host's operator reloads it"
+            return 0
+        fi
+    done
+    own=$(ip -o -4 addr show | awk -v at="$endpoint" '{split($4, a, "/")} a[1] == at && $0 !~ / lo:virtax/ {print $2; exit}')
+    if [ -n "$own" ]; then
+        echo "the endpoint address $endpoint is already the host's, on $own: nothing of the host's is moved"
+        return 0
+    fi
+    if ! endpoint_carried "$at" >/dev/null; then
+        echo "no card of the host has the node's address $at, so what the links between hosts carry cannot be told"
+    fi
+}
+
+# How large the packets are that the links between hosts carry: the MTU of the card that has the node's address AT.
+endpoint_carried() {
+    local card
+    card=$(ip -o -4 addr show | awk -v at="$1" '{split($4, a, "/"); if (a[1] == at) {print $2; exit}}')
+    [ -n "$card" ] && cat "/sys/class/net/$card/mtu"
+}
+
+# What the host's kernel is set to for an endpoint with the links LINK..., one setting a line as its path under
+# /proc/sys and its value: the host sends one flow to one link, by its ports as well as its addresses; and on each
+# link IPv6 is on for the link's own address the sessions find each other by, nothing is taken from what the switch
+# advertises or redirects to (no address, no route), a route by a link that is down carries nothing, and the host's
+# check of a packet's way back is off, so that a packet is taken whichever link the answer to it leaves by (with the
+# check on in any mode, the kernel drops what arrives on a card that has no IPv4 address of its own unless the way
+# back is by that very card). The check for every card at once is endpoint_take_in's.
+endpoint_settings() {
+    local link
+    echo "net/ipv4/fib_multipath_hash_policy 1"
+    for link in "$@"; do
+        echo "net/ipv6/conf/$link/disable_ipv6 0"
+        echo "net/ipv6/conf/$link/accept_ra 0"
+        echo "net/ipv6/conf/$link/autoconf 0"
+        echo "net/ipv6/conf/$link/accept_redirects 0"
+        echo "net/ipv4/conf/$link/accept_redirects 0"
+        echo "net/ipv4/conf/$link/rp_filter 0"
+        echo "net/ipv4/conf/$link/ignore_routes_with_linkdown 1"
+        echo "net/ipv6/conf/$link/ignore_routes_with_linkdown 1"
+    done
+}
+
+# The settings as /etc/sysctl.d has them, which the host's own start and udev apply to each link as its card appears,
+# before anything can bring the link up.
+endpoint_sysctl() {
+    local path value
+    echo "# virtax: this host's endpoint in a fabric; written by virtax-install"
+    endpoint_settings "$@" | while read -r path value; do
+        echo "$path = $value"
+    done
+}
+
+# Sets the kernel's setting at PATH (under /proc/sys) to VALUE: the one place the endpoint's functions change a setting,
+# so that `installer/try/endpoint up --dry-run` can say each change instead of making it.
+endpoint_set() {
+    echo "$2" >"$1"
+}
+
+# The kernel checks a packet's way back by the larger of the check for every card ("all") and the card's own, so the
+# links' own check is off only with "all" off too. Turning "all" off changes no other card's check: each other card's
+# own, and the one cards made later are given ("default"), are first raised to what "all" was, where lower.
+endpoint_take_in() {
+    local all check name
+    all=$(cat /proc/sys/net/ipv4/conf/all/rp_filter)
+    [ "$all" != 0 ] || return 0
+    for check in /proc/sys/net/ipv4/conf/*/rp_filter; do
+        name=${check#/proc/sys/net/ipv4/conf/}
+        name=${name%/rp_filter}
+        case " all $* " in
+        *" $name "*) continue ;;
+        esac
+        [ "$(cat "$check")" -ge "$all" ] || endpoint_set "$check" "$all"
+    done
+    endpoint_set /proc/sys/net/ipv4/conf/all/rp_filter 0
+}
+
+# Brings the link LINK to what it is as one of the endpoint's, its card being there: its settings, packets of MTU bytes
+# at least, and up. What is so already is left alone.
+endpoint_link_up() {
+    local mtu="$1" link="$2" path value
+    endpoint_settings "$link" | sed 1d | while read -r path value; do
+        [ "$(cat "/proc/sys/$path")" = "$value" ] || endpoint_set "/proc/sys/$path" "$value"
+    done
+    [ "$(cat "/sys/class/net/$link/mtu")" -ge "$mtu" ] || ip link set dev "$link" mtu "$mtu"
+    ip link show "$link" up | grep -q . || ip link set dev "$link" up
+}
+
+# Brings the host to what an endpoint at ENDPOINT with the links LINK... needs, and changes nothing that already is so:
+# the host's own settings, then the endpoint address as the host's own on its loopback device, which is no card, under a
+# label of virtax's own that tells it from any address of the host's, then each link whose card is there. A link whose
+# card is not there holds nothing up: it is said, and brought up when its card appears (endpoint_udev).
+endpoint_up() {
+    local endpoint="$1" mtu="$2" path value other link
+    shift 2
+    endpoint_settings | while read -r path value; do
+        [ "$(cat "/proc/sys/$path")" = "$value" ] || endpoint_set "/proc/sys/$path" "$value"
+    done
+    endpoint_take_in "$@"
+    for other in $(ip -o -4 addr show label lo:virtax | awk '{print $4}'); do
+        [ "$other" = "$endpoint/32" ] || ip addr del "$other" dev lo label lo:virtax
+    done
+    ip -o -4 addr show label lo:virtax | awk '{print $4}' | grep -qx "$endpoint/32" ||
+        ip addr add "$endpoint/32" dev lo label lo:virtax
+    for link in "$@"; do
+        if [ -e "/sys/class/net/$link" ]; then
+            endpoint_link_up "$mtu" "$link"
+        else
+            echo "virtax-endpoint: the card of the link $link is not there; the link is brought up when it appears" >&2
+        fi
+    done
+}
+
+# What of an endpoint at ENDPOINT with the links LINK..., for a node reached at AT, the host is not, as the reasons a
+# worker is changed: the endpoint address, a link, or how the host sends through its links; nothing when it is all
+# so, and so again after a restart. ROOT is where the files that bring it back are.
+endpoint_differs() {
+    local root="$1" at="$2" endpoint="$3" mtu addresses link wrong path_value path value
+    shift 3
+    mtu=$(endpoint_carried "$at") || mtu=0
+    addresses=$(ip -o -4 addr show label lo:virtax | awk '{print $4}')
+    if [ "$addresses" != "$endpoint/32" ] ||
+        ! grep -qxF "    endpoint_up $endpoint $mtu $*" "$root/usr/local/lib/virtax/virtax-endpoint" 2>/dev/null ||
+        [ ! -e "$root/etc/systemd/system/virtax-endpoint.service" ] ||
+        [ ! -e "$root/etc/systemd/system/multi-user.target.wants/virtax-endpoint.service" ]; then
+        echo "the endpoint address"
+    fi
+    for link in "$@"; do
+        wrong=0
+        [ -e "/sys/class/net/$link" ] && [ "$(cat "/sys/class/net/$link/mtu")" -ge "$mtu" ] &&
+            ip link show "$link" up | grep -q . || wrong=1
+        for path_value in $(endpoint_settings "$link" | sed -n '2,$s/ /=/p'); do
+            path=${path_value%=*} value=${path_value##*=}
+            [ "$(cat "/proc/sys/$path" 2>/dev/null)" = "$value" ] &&
+                grep -qx "$path = $value" "$root/etc/sysctl.d/60-virtax-endpoint.conf" 2>/dev/null || wrong=1
+        done
+        [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter)" = 0 ] || wrong=1
+        grep -q "NAME==\"$link\"" "$root/etc/udev/rules.d/99-virtax-endpoint.rules" 2>/dev/null || wrong=1
+        [ -z "$(endpoint_routes "$link")" ] || wrong=1
+        [ "$wrong" = 0 ] || echo "the link $link"
+    done
+    for link in $(endpoint_links_marked "$root"); do
+        case " $* " in
+        *" $link "*) ;;
+        *) echo "the link $link" ;;
+        esac
+    done
+    if [ "$(cat /proc/sys/net/ipv4/fib_multipath_hash_policy)" != 1 ] ||
+        ! grep -qx "net/ipv4/fib_multipath_hash_policy = 1" "$root/etc/sysctl.d/60-virtax-endpoint.conf" 2>/dev/null; then
+        echo "how the host sends through its links"
+    fi
+}
+
+# The unit that brings the host back to its endpoint at each start, before the host's own network is brought up, and
+# again whenever the host's own settings are applied anew (systemd-sysctl), which would put the check of where a packet
+# came from back on the links. It waits for no card: a link whose card comes later is brought up by endpoint_udev.
+endpoint_unit() {
+    cat <<'UNIT'
+[Unit]
+Description=Virtax: this host as an endpoint in a fabric
+DefaultDependencies=no
+After=systemd-sysctl.service
+PartOf=systemd-sysctl.service
+Before=network-pre.target virtax-speaker.service virtax-worker.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/virtax/virtax-endpoint
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# The rules that bring each link up as its card appears, whenever that is, with the settings udev has already applied
+# from /etc/sysctl.d. They are read last and match the card's final name, NAME, which is the link's: a card that udev
+# renames as it appears (80-net-setup-link) has another name, the kernel's, until then.
+endpoint_udev() {
+    local link
+    echo "# virtax: this host's endpoint in a fabric; written by virtax-install"
+    for link in "$@"; do
+        echo "ACTION==\"add\", SUBSYSTEM==\"net\", NAME==\"$link\", RUN+=\"/usr/local/lib/virtax/virtax-endpoint $link\""
+    done
+}
+
+# What tells NetworkManager to leave the links alone: added to the host's own list of cards it leaves alone, never in
+# its place.
+endpoint_networkmanager() {
+    local link list=""
+    for link in "$@"; do
+        list="$list;interface-name:$link"
+    done
+    printf '[keyfile]\nunmanaged-devices+=%s\n' "${list#;}"
+}
+
+# The speaker's unit: the worker's own program PROGRAM as the speaker, given the worker's configuration CONFIG, started
+# once the host is as its endpoint needs and before the worker's unit WORKER, stopped after it and restarted with it.
+# The installer's own paths when none is given; worker/try/rollout and worker/try/node write their units with this
+# function too, with their own paths, so the speaker runs the same everywhere. It wants the endpoint's unit and starts
+# after it, and does not require it: the endpoint's unit is made again whenever the host's settings are (PartOf
+# systemd-sysctl.service), and a restart or a stop passed on through Requires would end every session with no drain.
+# A speaker on a host that is not brought to its endpoint refuses to begin, by itself.
+endpoint_speaker_unit() {
+    local program="${1:-/usr/local/bin/virtax-worker}" config="${2:-/etc/virtax/worker.toml}"
+    local worker="${3:-virtax-worker.service}"
+    cat <<UNIT
+[Unit]
+Description=Virtax fabric speaker
+Wants=virtax-endpoint.service
+After=network-online.target virtax-endpoint.service
+Wants=network-online.target
+Before=$worker
+PartOf=$worker
+
+[Service]
+Type=simple
+Environment=VIRTAX_LOG=info
+ExecStart=$program speaker --config $config
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# The links this host was last brought to as its endpoint's, one a line, as the marks that tell its network manager to
+# leave them alone name them.
+endpoint_links_marked() {
+    local root="$1" mark
+    for mark in "$root"/etc/systemd/network/05-virtax-endpoint-*.network; do
+        [ -e "$mark" ] || continue
+        mark=${mark##*/05-virtax-endpoint-}
+        echo "${mark%.network}"
+    done
+}
+
+# What of an endpoint is still on a host that has none, for a node's probe: the endpoint address, the speaker, or what
+# brings the endpoint back at a start. ROOT is where the files are.
+endpoint_left() {
+    local root="$1"
+    [ -z "$(ip -o -4 addr show label lo:virtax)" ] || echo "the endpoint address"
+    [ ! -e "$root/etc/systemd/system/virtax-speaker.service" ] || echo "the speaker"
+    if [ -e "$root/etc/systemd/system/virtax-endpoint.service" ] || [ -e "$root/usr/local/lib/virtax/virtax-endpoint" ] ||
+        [ -e "$root/etc/sysctl.d/60-virtax-endpoint.conf" ] || [ -e "$root/etc/NetworkManager/conf.d/virtax-endpoint.conf" ] ||
+        [ -e "$root/etc/udev/rules.d/99-virtax-endpoint.rules" ] ||
+        [ -n "$(endpoint_links_marked "$root")" ]; then
+        echo "what brings the endpoint back at a start"
+    fi
+}
+
+# Takes the link LINK back from being one of the endpoint's: the mark that tells the host's network manager to leave it
+# alone goes. The link is left up, as a card with nothing on it.
+endpoint_take_back_link() {
+    rm -f "$endpoint_root/etc/systemd/network/05-virtax-endpoint-$1.network"
+    say "the link $1 is no longer one of the endpoint's"
+}
+
+# Takes a host that no longer has an endpoint back from it, under the drain the worker is changed under: the speaker
+# stopped and its unit gone, the endpoint address taken off, and everything written for the endpoint removed, so that
+# after the host's next start nothing of an endpoint is left. The links stay up with nothing on them, and what the other
+# cards were given as their own check of a packet's way back stays. A host that never had one is left as it is.
+take_back_endpoint() {
+    local link address unit had=0
+    for unit in virtax-speaker.service virtax-endpoint.service; do
+        if [ -e "$endpoint_root/etc/systemd/system/$unit" ]; then
+            systemctl disable --now "$unit" >/dev/null 2>&1 || true
+            rm -f "$endpoint_root/etc/systemd/system/$unit"
+            had=1
+        fi
+    done
+    for link in $(endpoint_links_marked "$endpoint_root"); do
+        endpoint_take_back_link "$link"
+        had=1
+    done
+    for address in $(ip -o -4 addr show label lo:virtax | awk '{print $4}'); do
+        ip addr del "$address" dev lo label lo:virtax
+        had=1
+    done
+    for unit in /usr/local/lib/virtax/virtax-endpoint /etc/sysctl.d/60-virtax-endpoint.conf \
+        /etc/NetworkManager/conf.d/virtax-endpoint.conf /etc/udev/rules.d/99-virtax-endpoint.rules; do
+        if [ -e "$endpoint_root$unit" ]; then
+            rm -f "$endpoint_root$unit"
+            had=1
+        fi
+    done
+    if [ "$had" -eq 1 ]; then
+        systemctl daemon-reload
+        say "the host is taken back from its endpoint in a fabric"
+    fi
+}
+
+# Where the files that bring a host back to its endpoint are written: the host's own root, or a directory a test
+# gives.
+endpoint_root=${VIRTAX_ENDPOINT_ROOT:-}
+
+# The functions the host's own start runs, as they stand.
+endpoint_program_functions() {
+    declare -f endpoint_settings endpoint_set endpoint_take_in endpoint_link_up endpoint_up
+}
+
+# The program the host runs at each start for an endpoint at ENDPOINT with links of MTU bytes at least, LINK...: the
+# whole endpoint, or with a link's name the one link whose card has just appeared.
+endpoint_program() {
+    local endpoint="$1" mtu="$2"
+    shift 2
+    printf '#!/bin/bash\n# virtax: brings this host back to its endpoint in a fabric at each start; written by virtax-install\nset -euo pipefail\n'
+    # The functions as they stand here, or as a dry run kept them before it put its own in their place.
+    if [ -n "${endpoint_functions:-}" ]; then
+        printf '%s\n' "$endpoint_functions"
+    else
+        endpoint_program_functions
+    fi
+    # shellcheck disable=SC2016 # expanded by the program
+    printf 'if [ "$#" -eq 0 ]; then\n    endpoint_up %s %s %s\nelse\n    endpoint_link_up %s "$1"\nfi\n' \
+        "$endpoint" "$mtu" "$*" "$mtu"
+}
+
+# Lets NetworkManager, when it runs, go of each link LINK... at once: it lets go of one card alone, with nothing else
+# changed. systemd-networkd is never reloaded, since a reload applies whatever else of the host's waits to be applied: a
+# link it configures was refused (endpoint_networkd), and its mark only keeps a later start from taking the link.
+endpoint_release() {
+    local link
+    if pidof NetworkManager >/dev/null 2>&1; then
+        for link in "$@"; do
+            nmcli device set "$link" managed no
+        done
+    fi
+}
+
+# Brings this host to what the endpoint /etc/virtax/endpoint.env gives needs, before the speaker starts, so that it is
+# so again after each start without the installer; a host that already is so is left as it is. Links in use are
+# refused, and nothing else of the host's network is touched: no network manager is restarted or reloaded, and only one
+# that lets go of one link alone is asked to; then no route of the host's own may go by a link.
+ensure_endpoint() {
+    local refused carried link unit marked=0
+    # shellcheck source=/dev/null
+    . "${endpoint_env:-$endpoint_root/etc/virtax/endpoint.env}"
+    # shellcheck disable=SC2086 # the links are words
+    refused=$(endpoint_refused "$VIRTAX_NODE_AT" "$VIRTAX_ENDPOINT" $VIRTAX_LINKS)
+    if [ -n "$refused" ]; then
+        echo "the host cannot be this worker's endpoint in a fabric, and nothing of its network is changed: $refused" >&2
+        exit 1
+    fi
+    carried=$(endpoint_carried "$VIRTAX_NODE_AT")
+    for link in $(endpoint_links_marked "$endpoint_root"); do
+        case " $VIRTAX_LINKS " in
+        *" $link "*) ;;
+        *) endpoint_take_back_link "$link" ;;
+        esac
+    done
+    # shellcheck disable=SC2086 # the links are words
+    put_text "$endpoint_root/etc/sysctl.d/60-virtax-endpoint.conf" 0644 "$(endpoint_sysctl $VIRTAX_LINKS)"$'\n'
+    for link in $VIRTAX_LINKS; do
+        unit="$endpoint_root/etc/systemd/network/05-virtax-endpoint-$link.network"
+        [ -e "$unit" ] || marked=1
+        put_text "$unit" 0644 "[Match]"$'\n'"Name=$link"$'\n\n'"[Link]"$'\n'"Unmanaged=yes"$'\n'
+    done
+    if [ -d "$endpoint_root/etc/NetworkManager" ]; then
+        # shellcheck disable=SC2086 # the links are words
+        put_text "$endpoint_root/etc/NetworkManager/conf.d/virtax-endpoint.conf" 0644 "$(endpoint_networkmanager $VIRTAX_LINKS)"$'\n'
+    fi
+    if [ "$marked" -eq 1 ]; then
+        # shellcheck disable=SC2086 # the links are words
+        endpoint_release $VIRTAX_LINKS
+    fi
+    # shellcheck disable=SC2086 # the links are words
+    put_text "$endpoint_root/usr/local/lib/virtax/virtax-endpoint" 0755 "$(endpoint_program "$VIRTAX_ENDPOINT" "$carried" $VIRTAX_LINKS)"$'\n'
+    # shellcheck disable=SC2086 # the links are words
+    put_text "$endpoint_root/etc/udev/rules.d/99-virtax-endpoint.rules" 0644 "$(endpoint_udev $VIRTAX_LINKS)"$'\n'
+    unit=$(endpoint_unit)$'\n'
+    if ! cmp -s <(printf '%s' "$unit") "$endpoint_root/etc/systemd/system/virtax-endpoint.service"; then
+        put_text "$endpoint_root/etc/systemd/system/virtax-endpoint.service" 0644 "$unit"
+        systemctl daemon-reload
+    fi
+    # The speaker's unit of an installed worker; `installer/try/endpoint up` brings a host to its endpoint alone, for
+    # a speaker that is run another way (worker/try/rollout's), and writes none.
+    if [ "${endpoint_speaker:-1}" = 1 ]; then
+        unit=$(endpoint_speaker_unit)$'\n'
+        if ! cmp -s <(printf '%s' "$unit") "$endpoint_root/etc/systemd/system/virtax-speaker.service"; then
+            put_text "$endpoint_root/etc/systemd/system/virtax-speaker.service" 0644 "$unit"
+            systemctl daemon-reload
+            restart_speaker=1
+        fi
+    fi
+    systemctl enable virtax-endpoint.service >/dev/null 2>&1
+    # shellcheck disable=SC2086 # the links are words
+    endpoint_up "$VIRTAX_ENDPOINT" "$carried" $VIRTAX_LINKS
+    systemctl start virtax-endpoint.service
+    for link in $VIRTAX_LINKS; do
+        refused=$(endpoint_routes "$link" | head -n 3 | tr '\n' ';')
+        if [ -n "$refused" ]; then
+            echo "routes of the host's own still go by the link $link (${refused%;}): the speaker is not started" >&2
+            exit 1
+        fi
+    done
+    say "the host is as its endpoint $VIRTAX_ENDPOINT needs, on the links $VIRTAX_LINKS"
+}
+
 # A drained worker that still holds anything of a machine (a machine held still for a move another worker has not
 # run yet, a region, a tap) is refused before anything on it is stopped or changed.
 if [ "$role" = "worker" ] && [ "$drained" -eq 1 ]; then
@@ -1198,6 +1694,11 @@ if [ "$role" = "worker" ]; then
     fi
     ensure_bpffs
     install_guest_bundle
+    if [ -s /etc/virtax/endpoint.env ]; then
+        ensure_endpoint
+    else
+        take_back_endpoint
+    fi
 fi
 
 if [ "$role" = "ingress" ]; then
@@ -1255,6 +1756,11 @@ worker)
         else
             ensure_service virtax-worker.service "$restart_worker"
         fi
+    fi
+    # The speaker is one of the worker's programs: the same program, given the same configuration, so it is
+    # changed when the worker is; a worker without an endpoint has none.
+    if [ -s /etc/virtax/endpoint.env ]; then
+        ensure_service virtax-speaker.service "$((restart_worker | restart_speaker))"
     fi
     programs_down=0
     ;;

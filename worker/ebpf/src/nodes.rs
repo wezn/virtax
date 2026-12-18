@@ -60,22 +60,29 @@ pub fn answers_what_this_node_opened(packet: &Packet) -> bool {
             .is_some_and(|flow| maps::answered(&flow, packet.tcp_flags()))
 }
 
-/// Whether `address` is every address at once (the limited broadcast), every
-/// address of the machines' network (its broadcast) or a group of addresses
-/// (multicast): what a machine sends there reaches nobody, its question for
-/// its settings aside.
+/// Whether `address` is every address at once (the limited broadcast) or a
+/// group of addresses (multicast), in any scope: the one place these are
+/// told.
+pub fn reaches_every(address: [u8; 4]) -> bool {
+    address == [255; 4] || matches!(address[0], 224..=239)
+}
+
+/// Whether `address`, in the cluster's own scope, is [`reaches_every`] or
+/// every address of the machines' network (its broadcast): what a machine
+/// sends there reaches nobody, its question for its settings aside. A net
+/// of a connected network asks [`reaches_every`] alone, since the cluster's
+/// broadcast is an address like any other in its routed network.
 pub fn reaches_many(address: [u8; 4], config: &Config) -> bool {
     let broadcast = u32::from_ne_bytes(config.gateway) | !u32::from_ne_bytes(config.mask);
-    address == [255; 4]
-        || u32::from_ne_bytes(address) == broadcast
-        || matches!(address[0], 224..=239)
+    reaches_every(address) || u32::from_ne_bytes(address) == broadcast
 }
 
 /// Whether `address` is one the host never sends out: its loopback, the
-/// unspecified block, the link-local block, multicast and broadcast. Taken
-/// for the host's own, but for a host service's address, asked first.
+/// unspecified block, the link-local block, [`reaches_every`], and the
+/// addresses kept back from use. Taken for the host's own, but for a host
+/// service's address, asked first.
 pub fn never_outside(address: [u8; 4]) -> bool {
-    matches!(address, [0 | 127 | 224.., ..] | [169, 254, ..])
+    reaches_every(address) || matches!(address, [0 | 127 | 240.., ..] | [169, 254, ..])
 }
 
 /// Whether `packet` asks the names the worker answers at the gateway.

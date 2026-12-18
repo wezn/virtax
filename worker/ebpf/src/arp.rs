@@ -10,6 +10,8 @@ const HARDWARE_LENGTH: u8 = 6;
 const ADDRESS_LENGTH: u8 = 4;
 const UNSPECIFIED: Address = [0; 4];
 
+// Inlined into each program that answers, as with one such program: called, its frame on top of theirs goes over the verifier's 512 bytes.
+#[inline(always)]
 pub fn answer(frame: Frame, config: &Config, own: Address, ifindex: u32) -> Decision {
     let (Some(ethernet), Some(arp)) = (frame.ethernet(), frame.arp()) else {
         return Decision::Drop(Reason::Short);

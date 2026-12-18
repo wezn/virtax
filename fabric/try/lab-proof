@@ -1,0 +1,218 @@
+#!/bin/bash
+# The proof of fabric/try/lab on one machine: namespaces stand for the helper host and for two workers, on a routed
+# network of 1500 bytes between them (the helper on one segment, the workers on another, a router between). The lab
+# is made in the helper's namespace exactly as an operator makes it on a helper host; in each worker's namespace the
+# commands the lab printed for it make its two links, and the speaker runs as the installer's unit runs it (systemd,
+# the unit's own command line, environment and restart, its default paths given to it by bind mounts: the node's own
+# /etc/virtax, /run/virtax and /sys/fs/bpf/virtax-net, and the program at /usr/local/bin/virtax-worker).
+# machine-stand-in stands for each worker's machine, as in fabric/try/stand-in, and speaker-ask tells each speaker
+# its connected network and its machine. So what is under test here is the tunnels as cables, their fragmenting, the
+# leaves as VTEPs of VPCs, and the VPC hosts.
+#
+# The cases: both workers' sessions and BFD come up over the tunnels; each worker learns its VPC's block from the leaf
+# that has it, by that leaf's VTEP, and never the other VPC's; that leaf learns the worker's machine in the VPC's VRF;
+# each machine is answered by its VPC's host and the VPC's host by the machine; a 1500-byte wrapped packet crosses
+# each way, its tunnel packets fragmented on the routed network; the VPC host answers ping and TCP; and the sessions
+# and BFD stay up after the fragments. Then `lab down` and nothing of the lab is left.
+#
+# usage: lab-proof [WORKER] [SPEAKER_ASK] [MACHINE]     as root; one line per case, then PASS or FAIL
+#   As fabric/try/stand-in: target/debug/virtax-worker, speaker-ask and machine-stand-in by default, FRR's bgpd,
+#   zebra and bfdd, bpftool, jq, nft, python3 and systemd.
+#   From a clean machine (Ubuntu 26.04, FRR 10.5.1 of Ubuntu's archive):
+#     sudo apt-get install -y frr bpftool jq nftables iproute2 python3
+#     ./setup; cargo build -p virtax-worker -p virtax-fabric-try; sudo fabric/try/lab-proof
+#   A run killed with SIGKILL leaves namespaces lp<pid>-…, the lab's (lab<pid>-…, cleared by fabric/try/lab down
+#   lab<pid>), systemd units lp<pid>-n1-speaker and -n2-speaker (systemctl stop) and /tmp/lp<pid>.… with a bpffs.
+set -uo pipefail
+try=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$try/../.." && pwd)
+. "$try/parts"
+worker=$(realpath "${1:-$repo/target/debug/virtax-worker}")
+ask_bin=$(realpath "${2:-$repo/target/debug/speaker-ask}")
+machine_bin=$(realpath "${3:-$repo/target/debug/machine-stand-in}")
+[ "$(id -u)" = 0 ] || { echo "lab-proof: run as root"; exit 2; }
+for need in "$worker" "$ask_bin" "$machine_bin" /usr/lib/frr/bgpd /usr/lib/frr/bfdd; do
+    [ -x "$need" ] || { echo "lab-proof: $need is missing"; exit 2; }
+done
+
+run=lp$$
+helper=$run-h
+router=$run-r
+workers=("$run-w1" "$run-w2")
+here=$(mktemp -d "/tmp/lp$$.XXXXXX")
+chmod 711 "$here"
+lab=""
+made_bin="" made_pins=""
+if name=$(taken "$helper" "$router" "${workers[@]}"); then
+    echo "lab-proof: $name already exists"
+    rm -rf "$here"
+    exit 2
+fi
+
+end() {
+    if [ -n "${STAND_IN_KEEP:-}" ]; then echo "kept: $here, lab $lab, namespaces $run-…"; return; fi
+    for i in 1 2; do
+        systemctl stop "$run-n$i-speaker" 2>/dev/null
+        [ -f "$here/n$i.machine.pid" ] && kill -9 "$(cat "$here/n$i.machine.pid")" 2>/dev/null
+    done
+    [ -n "$lab" ] && on_helper "$try/lab" down "$lab" 2>/dev/null
+    for name in "${workers[@]}" "$router" "$helper"; do ip netns del "$name" 2>/dev/null; done
+    umount "$here/bpf" 2>/dev/null
+    [ -n "$made_bin" ] && rm -f /usr/local/bin/virtax-worker
+    [ -n "$made_pins" ] && rmdir /sys/fs/bpf/virtax-net 2>/dev/null
+    rm -rf "$here"
+}
+trap end EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The routed network: the helper on 203.0.113.0/24, the workers on 198.51.100.0/24, the router between; 1500 bytes.
+for name in "$helper" "$router" "${workers[@]}"; do
+    ip netns add "$name"
+    ns "$name" ip link set lo up
+done
+ip link add up0 netns "$helper" type veth peer name r-h netns "$router"
+ip -n "$helper" addr add 203.0.113.2/24 dev up0
+ip -n "$helper" link set up0 up
+ip -n "$helper" route add default via 203.0.113.1
+ip -n "$router" addr add 203.0.113.1/24 dev r-h
+ip -n "$router" link set r-h up
+ip -n "$router" link add br0 type bridge
+ip -n "$router" addr add 198.51.100.1/24 dev br0
+ip -n "$router" link set br0 up
+ns "$router" sysctl -qw net.ipv4.ip_forward=1
+for i in 1 2; do
+    node=${workers[$((i - 1))]}
+    ip link add eth0 netns "$node" type veth peer name "r-w$i" netns "$router"
+    ip -n "$router" link set "r-w$i" master br0 up
+    ip -n "$node" addr add "198.51.100.1$i/24" dev eth0
+    ip -n "$node" link set eth0 up
+    ip -n "$node" route add default via 198.51.100.1
+done
+ns "$router" nft -f - <<'RULES'
+table inet watch {
+  counter fragments {}
+  chain passed {
+    type filter hook forward priority 0; policy accept;
+    ip protocol gre ip frag-off & 0x3fff != 0 counter name fragments
+  }
+}
+RULES
+fragments() { ns "$router" nft list counter inet watch fragments | awk '$1 == "packets" { print $2 }'; }
+
+# On the helper: its network namespace alone, as on a host of its own. Not `ip netns exec`, whose private mount
+# namespace would keep the namespaces the lab makes from being seen outside it.
+on_helper() { nsenter --net="/run/netns/$helper" "$@"; }
+
+# The lab, made on the helper as an operator makes it there.
+on_helper "$try/lab" up --here 203.0.113.2 --worker n1=198.51.100.11 --worker n2=198.51.100.12 --vpcs 2 \
+    >"$here/lab.out" 2>&1
+lab=$(grep -m1 -x "lab[0-9]*" "$here/lab.out")
+[[ "$lab" =~ ^lab[0-9]+$ ]] || { echo "FAIL the lab did not come up:"; cat "$here/lab.out"; exit 1; }
+echo "ok   the lab $lab is up on the helper"
+
+# Each worker as the installer leaves it: its links made by the lab's commands, the endpoint address on the host,
+# the links up and taking nothing from advertisements, the hash and link-down settings; then its speaker's unit.
+mkdir -p "$here/bpf"
+mount -t bpf bpf "$here/bpf"
+[ -e /usr/local/bin/virtax-worker ] || { touch /usr/local/bin/virtax-worker; made_bin=1; }
+[ -e /sys/fs/bpf/virtax-net ] || { mkdir /sys/fs/bpf/virtax-net; made_pins=1; }
+for i in 1 2; do
+    node=${workers[$((i - 1))]}
+    # The lab's printed steps 1 and 2, as an operator runs them on the worker; step 3's line in its node.toml.
+    while read -r line; do ns "$node" $line; done <"/run/fabric-lab/$lab/n$i.make"
+    while read -r line; do ns "$node" $line; done <"/run/fabric-lab/$lab/n$i.host"
+    mkdir -p "$here/n$i/etc" "$here/n$i/run" "$here/n$i/keep" "$here/bpf/n$i"
+    {
+        printf '[common]\naddresses = "10.64.0.0/10"\n\n[own]\nname = "n%s"\nat = "198.51.100.1%s"\nkeep = "%s"\n' \
+            "$i" "$i" "$here/n$i/keep"
+        cat "/run/fabric-lab/$lab/n$i.own"
+    } >"$here/n$i/etc/worker.toml"
+    # The installer's unit (installer/node/install-node.sh, endpoint_speaker_unit): its ExecStart, Environment,
+    # Restart and RestartSec, here as a transient unit in the worker's namespace.
+    systemd-run --quiet --collect --unit="$run-n$i-speaker" \
+        -p NetworkNamespacePath="/run/netns/$node" \
+        -p Environment=VIRTAX_LOG=info -p Restart=on-failure -p RestartSec=2s \
+        -p BindReadOnlyPaths="$worker:/usr/local/bin/virtax-worker" \
+        -p BindPaths="$here/n$i/etc:/etc/virtax" -p BindPaths="$here/n$i/run:/run/virtax" \
+        -p BindPaths="$here/bpf/n$i:/sys/fs/bpf/virtax-net" \
+        /usr/local/bin/virtax-worker speaker --config /etc/virtax/worker.toml
+done
+ask() { local i=$1; shift; ns "${workers[$((i - 1))]}" "$ask_bin" --at "$here/n$i/run/speaker/speaker.sock" "$@"; }
+both_links_up() { ask "$1" seen | grep -q 'up: true }, LinkSeen { link: "[^"]*", up: true'; }
+bfd_up() { [ "$(vtysh -N "$lab-l$1" -c 'show bfd peers brief' | grep -c ' up ')" = 2 ]; }
+learned() { # learned NODE VNI A.B.C.D/LEN ENDPOINT: the worker's learned map has that key, reached by ENDPOINT
+    local i=$1 vni=$2 net=${3%/*} length=${3#*/} endpoint=$4 key value
+    key=$(printf '"0x%02x","0x00","0x00","0x00",' "$((32 + length))")
+    key+=$(printf '"0x%02x","0x%02x","0x%02x","0x00",' $((vni & 255)) $(((vni >> 8) & 255)) $(((vni >> 16) & 255)))
+    key+=$(printf '"0x%02x",' ${net//./ } | sed 's/,$//')
+    value=$(printf '"0x%02x",' ${endpoint//./ } | sed 's/,$//')
+    bpftool map dump pinned "$here/bpf/n$i/fabric_learned" -j |
+        jq -e --argjson key "[$key]" --argjson endpoint "[$value]" \
+            'any(.[]; .key == $key and .value[0] != "0x00" and .value[4:8] == $endpoint)'
+}
+not_learned_block() { # not_learned_block NODE BLOCK: no key of the learned map is for BLOCK, whatever its VNI
+    local i=$1 net=${2%/*}
+    ! bpftool map dump pinned "$here/bpf/n$i/fabric_learned" -j |
+        jq -e --argjson net "[$(printf '"0x%02x",' ${net//./ } | sed 's/,$//')]" 'any(.[]; .key[8:12] == $net)'
+}
+in_vrf() { ip -n "$lab-l$1" route show vrf "vpc$2" "$3" | grep -q .; } # in_vrf LEAF K ADDRESS
+answers() { grep -c "^answered by $2" "$here/n$1.machine"; }
+answered_since() { [ "$(answers "$1" "$2")" -gt "$3" ]; }
+asked_by() { "$try/lab" ask "$lab" "vpc$1" "$2" "${3:-64}" | grep -q "^answered by $2: ${4:-62} bytes"; }
+
+case_ "n1's speaker, started as the installer's unit, has a session up on both tunnels" 90 both_links_up 1
+case_ "  and n2's" 30 both_links_up 2
+case_ "each leaf checks both workers with BFD over the tunnels" 30 bfd_up 1
+case_ "  and the other leaf too" 10 bfd_up 2
+
+ask 1 connect net-a --vni 5001 --import 65100:5001 --export 65100:5001 --range 10.50.8.0/24 >/dev/null
+ask 2 connect net-b --vni 5002 --import 65100:5002 --export 65100:5002 --range 10.60.8.0/24 >/dev/null
+ask 1 hold net-a 10.50.8.6 >/dev/null
+ask 2 hold net-b 10.60.8.5 >/dev/null
+case_ "n1 learns VPC 1's block (VNI 5001) by leaf 1's VTEP" 30 learned 1 5001 172.16.1.0/24 10.255.1.1
+case_ "n2 learns VPC 2's block (VNI 5002) by leaf 2's VTEP" 30 learned 2 5002 172.16.2.0/24 10.255.1.2
+case_ "n1 never learns VPC 2's block" 1 not_learned_block 1 172.16.2.0/24
+case_ "  nor n2 VPC 1's" 1 not_learned_block 2 172.16.1.0/24
+case_ "leaf 1 has n1's machine in VPC 1's VRF" 30 in_vrf 1 1 10.50.8.6
+case_ "leaf 2 has n2's machine in VPC 2's VRF" 30 in_vrf 2 2 10.60.8.5
+
+machine_up() { # machine_up I VNI RANGE MACHINE ASK
+    local i=$1 node=${workers[$(($1 - 1))]}
+    ns "$node" "$machine_bin" --pins "$here/bpf/n$i" --this "198.51.100.1$i" --endpoint "10.255.0.1$i" \
+        --links lab-l1,lab-l2 --vni "$2" --range "$3" --machine "$4" --tap "vx-m$i" --ask "$5" \
+        </dev/null >>"$here/n$i.machine" 2>&1 &
+    echo $! >"$here/n$i.machine.pid"
+}
+machine_up 1 5001 10.50.8.0/24 10.50.8.6 172.16.1.10
+machine_up 2 5002 10.60.8.0/24 10.60.8.5 172.16.2.10
+case_ "n1's machine is answered by VPC 1's host, through a leaf as VTEP and the tunnel" 30 answered_since 1 172.16.1.10 0
+case_ "n2's machine is answered by VPC 2's host" 30 answered_since 2 172.16.2.10 0
+case_ "VPC 1's host opens a connection to n1's machine and is answered" 10 asked_by 1 10.50.8.6
+case_ "VPC 2's host to n2's machine" 10 asked_by 2 10.60.8.5
+before=$(fragments)
+case_ "a 1450-byte packet from VPC 1's host, 1500 bytes wrapped, reaches n1's machine and its answer comes back" 10 \
+    asked_by 1 10.50.8.6 1450 1448
+case_ "  and VPC 2's to n2's" 10 asked_by 2 10.60.8.5 1450 1448
+gre_fragmented() { [ "$(fragments)" -gt "$before" ]; }
+case_ "  their tunnel packets crossed the routed network in fragments" 1 gre_fragmented
+vrf_reaches() { # vrf_reaches K: VPC K's host answers ping and TCP 7777, asked from its leaf's VRF
+    local j=$(( ($1 - 1) % 2 + 1 ))
+    ns "$lab-l$j" ip vrf exec "vpc$1" ping -c1 -W1 "172.16.$1.10" &&
+        ns "$lab-l$j" ip vrf exec "vpc$1" python3 -c "import socket; s = socket.create_connection(('172.16.$1.10', 7777), 2); s.sendall(b'question 1\n'); assert s.recv(64) == b'answer 1\n'"
+}
+case_ "VPC 1's host answers ping and TCP 7777" 5 vrf_reaches 1
+case_ "  and VPC 2's" 5 vrf_reaches 2
+case_ "the sessions stay up after the fragments" 1 both_links_up 1
+case_ "  and n2's" 1 both_links_up 2
+case_ "  and BFD on both leaves" 1 bfd_up 1
+case_ "    on the other too" 1 bfd_up 2
+
+[ -n "${STAND_IN_KEEP:-}" ] && { echo "kept: the lab $lab and namespaces $run-…, unchecked: lab down"; exit "$failed"; }
+on_helper "$try/lab" down "$lab" >/dev/null 2>&1
+gone() { ! ip netns list | grep -q "^$lab-" && ! ls /etc/frr /run/frr | grep -q "^$lab-" && [ ! -e "/run/fabric-lab/$lab" ]; }
+case_ "lab down leaves nothing of the lab" 5 gone
+lab=""
+
+[ "$failed" = 0 ] && echo PASS || echo FAIL
+exit "$failed"

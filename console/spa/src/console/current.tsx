@@ -118,7 +118,7 @@ export function shared<T>(before: unknown, after: T): T {
   return after;
 }
 
-export type Kept<T> = Loading<T> & { again: () => void; behind?: Date; lately?: Failure };
+export type Kept<T> = Loading<T> & { again: () => void; refresh: () => void; behind?: Date; lately?: Failure };
 
 export function useKept<Answer>(ask: () => Promise<Answer>, about: readonly About[], keys: readonly unknown[]): Kept<Exclude<Answer, Failure>> {
   type Value = Exclude<Answer, Failure>;
@@ -204,7 +204,8 @@ export function useKept<Answer>(ask: () => Promise<Answer>, about: readonly Abou
   useEffect(() => () => window.clearTimeout(pending.current), []);
 
   const again = useCallback(() => run(true), [run]);
-  return { ...state.loading, again, behind: state.behind, lately: state.lately } as Kept<Value>;
+  const refresh = useCallback(() => run(false), [run]);
+  return { ...state.loading, again, refresh, behind: state.behind, lately: state.lately } as Kept<Value>;
 }
 
 export function settled<T>(wait: () => Promise<T | Failure>): void {

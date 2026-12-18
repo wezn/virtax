@@ -230,19 +230,32 @@ impl Api {
     /// while the cluster applies older ones: the nodes that hold the raise
     /// back.
     pub fn rules_not_agreed(&self, state: &virtax_cluster::state::State, needs: u32) -> Status {
-        let controls: Vec<String> = self
-            .cluster
+        rules_not_agreed(state, &self.control_names(), needs)
+    }
+
+    /// The control nodes the configuration names, by name.
+    pub fn control_names(&self) -> Vec<String> {
+        self.cluster
             .controls()
             .iter()
             .map(|control| control.name.to_string())
-            .collect();
-        crate::failure::failure(
-            tonic::Code::Unavailable,
-            "the cluster's nodes do not all run a build that can do this yet",
-            "virtax.control.machine.RulesNotAgreed",
-            &not_agreed(state, &controls, needs),
-        )
+            .collect()
     }
+}
+
+/// [`Api::rules_not_agreed`], `controls` being the control nodes the
+/// configuration names.
+pub fn rules_not_agreed(
+    state: &virtax_cluster::state::State,
+    controls: &[String],
+    needs: u32,
+) -> Status {
+    crate::failure::failure(
+        tonic::Code::Unavailable,
+        "the cluster's nodes do not all run a build that can do this yet",
+        "virtax.control.machine.RulesNotAgreed",
+        &not_agreed(state, controls, needs),
+    )
 }
 
 /// What a refusal for rules not agreed says, `controls` being the control

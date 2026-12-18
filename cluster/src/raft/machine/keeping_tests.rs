@@ -206,6 +206,8 @@ async fn hands_laid_over_one_another_keep_what_the_last_left() {
 fn network(id: String) -> proto::Change {
     proto::Change {
         change: Some(Kind::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id,
             made: None,
             described: None,

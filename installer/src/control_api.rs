@@ -100,6 +100,28 @@ pub fn check_can_drain_worker(
     Ok(())
 }
 
+/// The refusal of a run that would change the cluster's only worker while it runs machines: `name` has to be
+/// drained (`changes`), holds `machines`, and no other member is a worker serving, alive and taking machines. A run
+/// that changes nothing of the worker is never refused, whatever runs there.
+pub fn nowhere_to_move(
+    name: &str,
+    changes: bool,
+    members: &[Member],
+    machines: &[String],
+) -> Option<crate::failure::Failure> {
+    let elsewhere = members.iter().any(|member| {
+        member_name_and_kind(member).is_some_and(|(other, _)| other != name)
+            && is_worker_available_for_placement(member)
+    });
+    match changes && !machines.is_empty() && !elsewhere {
+        true => Some(crate::failure::Failure::NowhereToMove {
+            worker: name.to_owned(),
+            machines: machines.len(),
+        }),
+        false => None,
+    }
+}
+
 fn format_machine_list(ids: &[String]) -> String {
     const LIMIT: usize = 5;
     if ids.len() <= LIMIT {

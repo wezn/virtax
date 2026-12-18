@@ -27,6 +27,7 @@ tonic.workspace = true
 virtax-client.workspace = true
 virtax-cluster-proto.workspace = true
 virtax-control-api.workspace = true
+virtax-fabric-names.workspace = true
 virtax-machine.workspace = true
 virtax-program.workspace = true
 virtax = { workspace = true, features = ["tool", "serde"] }

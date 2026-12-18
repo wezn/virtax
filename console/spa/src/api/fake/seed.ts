@@ -81,8 +81,8 @@ function seedWorld(): World {
   };
 
   const members: Member[] = [
-    { kind: "worker", name: "wrk-0", at: "10.0.1.10", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 61 * GiB, memoryReclaimable: 23 * GiB, memoryGiven: 180 * GiB, overcommit: 2, pool: 1.8 * 1024 * GiB, poolFree: 0.2 * 1024 * GiB, disk: 1.75 * 1024 * GiB, diskUsed: 610 * GiB, diskUnpushed: 12 * GiB, diskCached: 540 * GiB, memoryPutAway: 6 * GiB, putAwayRoom: 250 * GiB },
-    { kind: "worker", name: "wrk-1", at: "10.0.1.11", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 44 * GiB, memoryReclaimable: 31 * GiB, memoryGiven: 96 * GiB, overcommit: "disabled", pool: 1.8 * 1024 * GiB, poolFree: 0.3 * 1024 * GiB, disk: 1.75 * 1024 * GiB, diskUsed: 1.2 * 1024 * GiB, diskUnpushed: 140 * GiB, diskCached: 960 * GiB, memoryPutAway: 0, putAwayRoom: 256 * GiB },
+    { kind: "worker", name: "wrk-0", at: "10.0.1.10", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 61 * GiB, memoryReclaimable: 23 * GiB, memoryGiven: 180 * GiB, overcommit: 2, pool: 1.8 * 1024 * GiB, poolFree: 0.2 * 1024 * GiB, disk: 1.75 * 1024 * GiB, diskUsed: 610 * GiB, diskUnpushed: 12 * GiB, diskCached: 540 * GiB, memoryPutAway: 6 * GiB, putAwayRoom: 250 * GiB, endpoint: { as: 4200001021, endpoint: "10.255.0.10", links: [{ link: "ens6f0np0", up: true }, { link: "ens6f1np1", up: true }] } },
+    { kind: "worker", name: "wrk-1", at: "10.0.1.11", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 44 * GiB, memoryReclaimable: 31 * GiB, memoryGiven: 96 * GiB, overcommit: "disabled", pool: 1.8 * 1024 * GiB, poolFree: 0.3 * 1024 * GiB, disk: 1.75 * 1024 * GiB, diskUsed: 1.2 * 1024 * GiB, diskUnpushed: 140 * GiB, diskCached: 960 * GiB, memoryPutAway: 0, putAwayRoom: 256 * GiB, endpoint: { as: 4200001022, endpoint: "10.255.0.11", links: [{ link: "ens6f0np0", up: true }, { link: "ens6f1np1", up: false }] } },
     { kind: "worker", name: "wrk-2", at: "10.0.1.12", membership: "serving", placement: "excluded", health: "alive", cpus: 16, memoryTotal: 64 * GiB, memoryInUse: 9 * GiB, memoryGiven: 12 * GiB, overcommit: 1.5, pool: 0.9 * 1024 * GiB, poolFree: 0.2 * 1024 * GiB, disk: 900 * GiB, diskUsed: 120 * GiB, diskUnpushed: 0, diskCached: 90 * GiB },
     { kind: "worker", name: "wrk-3", at: "10.0.1.13", membership: "draining", placement: "included", health: "alive" },
     { kind: "ingress", name: "ing-0", at: "10.0.2.10", membership: "serving", health: "alive" },
@@ -94,6 +94,24 @@ function seedWorld(): World {
     { id: id("net"), name: "prod", labels: { env: "prod" }, made: ago(86400 * 41) },
     { id: id("net"), name: "staging", labels: { env: "staging" }, tags: ["preview"], made: ago(86400 * 33) },
     { id: id("net"), name: "build", labels: { team: "ci" }, made: ago(86400 * 12) },
+    {
+      id: id("net"),
+      name: "tenant-fabric",
+      labels: { team: "platform" },
+      made: ago(86400 * 4),
+      range: "10.50.8.0/24",
+      extern: {
+        kind: "evpn",
+        evpn: {
+          vni: 10042,
+          import: ["65000:10042"],
+          export: ["65000:10042"],
+          routes: { learned: 12, announced: 3 },
+          sessions: { up: 3, of: 4 },
+          said: ago(7),
+        },
+      },
+    },
   ];
   world.networks = networks;
   const network = (name: string): string => networks.find((each) => each.name === name)!.id;

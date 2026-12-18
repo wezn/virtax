@@ -17,7 +17,7 @@ function now(): { seconds: number; nanos: number } {
   return { seconds: Math.floor(Date.now() / 1000), nanos: 0 };
 }
 
-const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63, rules: 32, names: 16 } as const;
+const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63, rules: 32, names: 16, targets: 16 } as const;
 
 const overLimit = (what: string) => new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
 
@@ -793,12 +793,23 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       throw new Failed("invalid", "the change does not carry what applying it needs", { what: "a port from 1 to 65535" }, "virtax.cluster.Malformed");
     }
   };
+  /** Whether a net is on a connected network, which the outside reaches through its fabric and never through the cluster's ingress nodes. */
+  const onConnected = (net: W | undefined): boolean => net !== undefined && state.networks.get(net["network"])?.["extern"] !== undefined;
+  const netConnected = (m: W, net: W) => new Failed("conflict", "the net is on a connected network, which the outside reaches through the fabric it is connected to", { machine: m["id"], net: net["name"] }, "virtax.machine.NetConnected");
+  /** What control refuses of a host or an SSH gateway pointed at a machine (cluster/src/apply/public.rs first_not_connected): they reach it by its first net. */
+  const firstNotConnected = (m: W) => {
+    const first: W | undefined = m["shape"]["devices"].find((device: W) => device["net"])?.["net"];
+    if (first !== undefined && onConnected(first)) throw netConnected(m, first);
+  };
+
   const target = (to: W | null): W | null => {
     if (!to) return null;
     const m = machine(to["machine"]);
-    if (to["net"] !== undefined && !m["shape"]["devices"].some((device: W) => device["net"]?.["name"] === to["net"])) {
+    const net: W | undefined = m["shape"]["devices"].find((device: W) => device["net"]?.["name"] === to["net"])?.["net"];
+    if (to["net"] !== undefined && net === undefined) {
       throw new Failed("missing", "the machine has no block or net of this name", { name: to["net"] });
     }
+    if (net !== undefined && onConnected(net)) throw netConnected(m, net);
     portNumber(to["port"]);
     return to;
   };
@@ -1005,20 +1016,57 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       }),
 
     "Network.Create": ({ request }) => {
-      limited(request["described"]);
       const range: string | undefined = request["range"] ?? undefined;
+      const evpn: W | undefined = request["extern"]?.["evpn"] ?? undefined;
+      // A network's scope: the cluster's own, or the routed network a connected one is part of (machine/model.ts scope).
+      const scope = (network: W) => network["extern"]?.["evpn"]?.["vni"] ?? "cluster";
+      // In control's order: the routed network's form at its door (fabric.rs evpn_form), then where the change is applied (apply.rs create_network) the name, labels and tags, the range given, the range free in its scope, then clear of the cluster's own addresses.
+      // What the cluster's configuration reserves of a fabric (ReservedInTheFabric) is not judged: this control has no configuration.
+      if (evpn !== undefined) {
+        const vni = Number(evpn["vni"] ?? 0);
+        if (!(vni >= 1 && vni <= 16777215)) throw new Failed("invalid", "this is not a number a fabric knows a routed network by", { vni }, "virtax.machine.NotAVni");
+        targetsGiven(evpn["import"] ?? [], "MISSING_IMPORT");
+        targetsGiven(evpn["export"] ?? [], "MISSING_EXPORT");
+      }
+      limited(request["described"]);
+      if (evpn !== undefined) {
+        if (range === undefined) throw new Failed("invalid", "a connected network needs a range of its own", {}, "virtax.machine.NoRangeGiven");
+      }
       if (range !== undefined) {
-        const taken = [...state.networks.values()].find((other) => other["range"] !== undefined && overlap(other["range"], range));
+        const taken = [...state.networks.values()].find((other) => scope(other) === (evpn?.["vni"] ?? "cluster") && other["range"] !== undefined && overlap(other["range"], range));
         if (taken !== undefined) throw new Failed("conflict", "the range shares addresses with another network's range, or holds an address a net already has", { range, network: taken["id"] });
       }
-      const network = { id: newId("net"), ...describedOf(request), made: now(), ...(range !== undefined ? { range } : {}) };
+      if (evpn !== undefined && range !== undefined && overlap(range, ownAddresses)) {
+        throw new Failed("invalid", "the range of a connected network shares addresses with the addresses the cluster gives its own machines", { range, addresses: ownAddresses }, "virtax.machine.InOwnAddresses");
+      }
+      const network = {
+        id: newId("net"),
+        ...describedOf(request),
+        made: now(),
+        ...(range !== undefined ? { range } : {}),
+        ...(evpn !== undefined ? { extern: { evpn: { vni: evpn["vni"], import: evpn["import"] ?? [], export: evpn["export"] ?? [], routes: { learned: 0, announced: 0 }, sessions: { up: 0, of: 0 } } } } : {}),
+      };
       state.networks.set(network.id, network);
       happen({ network_created: { network: network.id } });
       return network;
     },
     "Network.Get": ({ request }) => get("network", state.networks, request["network"]),
     "Network.List": ({ request }) => ({ networks: listOf(state.networks, request) }),
-    "Network.Update": ({ request }) => redescribe(get("network", state.networks, request["network"]), request),
+    "Network.Update": ({ request }) => {
+      // In control's order: the targets' form at its door (fabric.rs change_form), then where the change is applied the network, its name, labels and tags, then whether it is connected (apply.rs UpdateNetwork).
+      const change: W | undefined = request["extern"]?.["evpn"] ?? undefined;
+      if (change?.["import"]) targetsGiven(change["import"]["targets"] ?? [], "MISSING_IMPORT");
+      if (change?.["export"]) targetsGiven(change["export"]["targets"] ?? [], "MISSING_EXPORT");
+      const network = get("network", state.networks, request["network"]);
+      limited(request["described"]);
+      if (change !== undefined) {
+        const evpn: W | undefined = network["extern"]?.["evpn"];
+        if (evpn === undefined) throw new Failed("conflict", "the network is not connected to anything outside the cluster", { network: request["network"] }, "virtax.machine.NotConnected");
+        if (change["import"]) evpn["import"] = change["import"]["targets"] ?? [];
+        if (change["export"]) evpn["export"] = change["export"]["targets"] ?? [];
+      }
+      return redescribe(network, request);
+    },
     "Network.Remove": ({ request }) => {
       get("network", state.networks, request["network"]);
       const using = [...state.machines.values()].filter((m: W) => (m["shape"]?.["devices"] ?? []).some((d: W) => d["net"]?.["network"] === request["network"]));
@@ -1078,6 +1126,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return { removed: request["disk"] };
     },
 
+    // A net of a connected network is no different here: this control gives no net an address, so none is taken in a scope (AddressTaken), and it has no
+    // fabric, so it places such a machine as any other rather than refuse it for want of an endpoint (NoRoom), which would leave every connected machine unplaceable.
     "Machine.Create": ({ request }) => {
       if (!request["start"]?.["from"]) throw new Failed("invalid", "the request leaves out start", { field: "start" }, "virtax.NotGiven");
       devicesWithin(request["devices"], (index) => `devices[${index}]`);
@@ -1222,6 +1272,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       devicesWithin([request["device"]], () => "device");
       givenAddressesFit([request["device"]]);
       const m = machine(request["machine"]);
+      // A connected net may become a machine's first only while no host and no SSH gateway reaches the machine by it (cluster/src/apply.rs way_in_by_first_net).
+      const net: W | undefined = request["device"]?.["net"];
+      const reached = [...state.hosts.values()].some((h) => h["to"]?.["machine"] === m["id"]) || [...state.gateways.values()].some((g) => g["to"] === m["id"]);
+      if (net !== undefined && onConnected(net) && reached && !m["shape"]["devices"].some((device: W) => device["net"])) throw netConnected(m, net);
       plugDevice(m, request["device"]);
       return m;
     },
@@ -1594,7 +1648,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       const range = rangeOf(request);
       if ((request["keys"] ?? []).some((key: W) => !aKey(key["key"]))) throw notAKey();
       limited(request["described"]);
-      if (request["to"]) oci(machine(request["to"]));
+      if (request["to"]) {
+        const m = machine(request["to"]);
+        oci(m);
+        firstNotConnected(m);
+      }
       for (const key of request["keys"] ?? []) limited(key["name"] === undefined || key["name"] === null ? undefined : { name: key["name"] });
       const { address, port } = allocate(range, request, "PROTOCOL_TCP");
       const made = {
@@ -1621,7 +1679,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Gateway.Point": ({ request }) => {
       const g = get("gateway", state.gateways, request["gateway"]);
-      if (request["to"]) oci(machine(request["to"]));
+      if (request["to"]) {
+        const m = machine(request["to"]);
+        oci(m);
+        firstNotConnected(m);
+      }
       g["to"] = request["to"];
       return g;
     },
@@ -1663,7 +1725,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       limited(request["described"]);
       if ([...state.hosts.values()].some((h) => h["hostname"] === request["hostname"])) throw new Failed("conflict", "another host has this name in DNS", { hostname: request["hostname"] });
       if (request["to"]) {
-        machine(request["to"]["machine"]);
+        firstNotConnected(machine(request["to"]["machine"]));
         portNumber(request["to"]["port"]);
       }
       let certificate: string | undefined;
@@ -1703,7 +1765,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       pointedAPort(request["to"]);
       const h = get("host", state.hosts, request["host"]);
       if (request["to"]) {
-        machine(request["to"]["machine"]);
+        firstNotConnected(machine(request["to"]["machine"]));
         portNumber(request["to"]["port"]);
       }
       h["to"] = request["to"] ?? null;
@@ -1906,6 +1968,30 @@ function block(range: string): [number, number] {
   const size = 2 ** (32 - Number(bits));
   const first = start - (start % size);
   return [first, first + size - 1];
+}
+
+/** The addresses the cluster gives its own machines, as control has them when the configuration names none. */
+const ownAddresses = "10.64.0.0/10";
+
+/** A route target: a number up to 65535 and then one up to 4294967295, or a number up to 4294967295 and then one up to 65535. */
+function isTarget(target: string): boolean {
+  const parts = /^(\d+):(\d+)$/.exec(target);
+  if (!parts) return false;
+  const [one, other] = [Number(parts[1]), Number(parts[2])];
+  return (one <= 65535 && other <= 4294967295) || (one <= 4294967295 && other <= 65535);
+}
+
+/** How many targets a list names, by value as control counts them (fabric.rs distinct): two spellings of one target, such as 65000:1 and 065000:1, are one; what is no target counts once for each way it is written. */
+function distinctTargets(given: readonly string[]): number {
+  return new Set(given.map((target) => (isTarget(target) ? target.split(":").map((part) => String(Number(part))).join(":") : `not ${target}`))).size;
+}
+
+/** What control refuses of one list of a connected network's targets (cluster/src/apply/fabric.rs targets): none, more than limits.targets, then the first that is not one. */
+function targetsGiven(given: readonly string[], missing: "MISSING_IMPORT" | "MISSING_EXPORT"): void {
+  if (given.length === 0) throw new Failed("invalid", "a connected network imports at least one route target and exports at least one", { missing }, "virtax.machine.NoTargets");
+  if (distinctTargets(given) > limits.targets) throw overLimit("WHAT_TARGETS");
+  const wrong = given.find((target) => !isTarget(target));
+  if (wrong !== undefined) throw new Failed("invalid", "this is not a route target", { target: wrong }, "virtax.machine.NotATarget");
 }
 
 function overlap(one: string, other: string): boolean {
