@@ -103,6 +103,10 @@ say() {
     printf 'virtax-node[%s]: %s\n' "$role" "$*"
 }
 
+# The script's own output, kept apart, for what is said from inside a command whose output its caller sends elsewhere
+# (apt_get's lines, under an apt whose output goes to /dev/null or a log).
+exec 4>&1
+
 # What this worker itself still holds of any machine, from the host alone, one
 # line each: the machines its held.json names, the regions in the host module,
 # and the taps of machines (named with the worker's --taps; the worker's own
@@ -379,25 +383,107 @@ on_exit() {
 }
 trap on_exit EXIT
 
-ensure_packages() {
-    local packages=(ca-certificates curl)
-    case "$role" in
-    worker) packages+=(kmod nftables e2fsprogs) ;;
-    ingress) packages+=(nftables) ;;
+# The packages a node of ROLE $1 needs from the host's distribution, beside the module's. POSIX sh, as the
+# preflight runs it.
+base_packages() {
+    case "$1" in
+    worker) echo ca-certificates curl kmod nftables e2fsprogs ;;
+    ingress) echo ca-certificates curl nftables ;;
+    # A single node's network is made by whichever node's run comes first, with nft: not every distribution has it.
+    *) if [ -s "${single_node_root:-}/etc/virtax/single-node.env" ]; then
+        echo ca-certificates curl nftables
+    else
+        echo ca-certificates curl
+    fi ;;
     esac
+}
+
+# Of packages $@, those this host does not have installed. POSIX sh, as the preflight runs it.
+not_installed() {
+    for package in "$@"; do
+        if [ "$(packaging)" = deb ]; then
+            [ "$(dpkg-query -W -f '${db:Status-Abbrev}' "$package" 2>/dev/null)" = "ii " ] || echo "$package"
+        else
+            rpm -q "$package" >/dev/null 2>&1 || echo "$package"
+        fi
+    done
+}
+
+# Of a package manager's dry run on stdin, apt-get -s's when $1 is deb and dnf --assumeno's otherwise, what it would
+# also bring the host that no run needs: a kernel, or a newer C library, one name each; nothing when none. POSIX sh,
+# as the preflight runs it.
+side_upgrades() {
+    if [ "$1" = deb ]; then
+        awk '
+            $1 == "Inst" && $2 ~ /^linux-image-/ { print $2 }
+            $1 == "Inst" && $2 ~ /^libc6(:|$)/ && $3 ~ /^\[/ { print $2 }'
+    else
+        awk '
+            /^[A-Z][a-z ]*:$/ { section = $0; next }
+            /^ / && section ~ /^(Installing|Upgrading)/ && $1 ~ /^kernel(-[a-z0-9]+)*$/ && $1 !~ /devel/ &&
+                ($1 == "kernel" || $1 ~ /-core$/ || $1 ~ /-modules/ || $1 ~ /-uki-/) { print $1 }
+            /^ / && section ~ /^Upgrading/ && $1 == "glibc" { print $1 }'
+    fi | sort -u | paste -sd ' ' -
+}
+
+# Refuses, before the host is changed, a run whose packages $@ would bring the host a kernel or a newer C library
+# with them. POSIX sh, as the preflight runs it.
+no_side_upgrade() {
+    [ "$#" -gt 0 ] || return 0
+    kind=$(packaging)
+    # The dry run is the package manager's whole answer, or a refusal: dnf 4 says nothing of a transaction to a user,
+    # so it is asked under sudo, as the install is made.
+    if [ "$kind" = deb ]; then
+        # With no lists apt can say nothing yet; the run asks again once its update has made them.
+        listed=0
+        for list in "${aptlists:-/var/lib/apt/lists}"/*_Packages*; do
+            [ ! -e "$list" ] || listed=1
+        done
+        [ "$listed" -eq 1 ] || return 0
+        if ! plan=$(LC_ALL=C apt-get -s install --no-install-recommends "$@" 2>&1); then
+            echo "apt cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 '^E:' | sed 's/^E: //')); nothing on the host is changed: see to what it says, and run up again" >&2
+            return 1
+        fi
+        update="sudo apt-get update && sudo apt-get upgrade"
+    else
+        plan=$(LC_ALL=C sudo -n dnf install --assumeno --setopt=install_weak_deps=False "$@" 2>&1) || true
+        if ! printf '%s\n' "$plan" | grep -qE 'Operation aborted|Nothing to do'; then
+            echo "dnf cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 -iE 'error|no match|problem' || printf '%s\n' "$plan" | tail -n 1)); nothing on the host is changed: see to what it says, and run up again" >&2
+            return 1
+        fi
+        update="sudo dnf upgrade --refresh"
+    fi
+    also=$(printf '%s\n' "$plan" | side_upgrades "$kind")
+    [ -n "$also" ] || return 0
+    echo "installing what the run needs ($*) would also bring this host $also, and a run never upgrades a host by the way: bring the host up to date ($update), restart it, and run up again" >&2
+    return 1
+}
+
+ensure_packages() {
+    local packages
+    read -r -a packages <<<"$(base_packages "$role")"
 
     local missing=()
-    local pkg
+    local pkg kind
+    kind=$(packaging)
     for pkg in "${packages[@]}"; do
-        if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+        if { [ "$kind" = deb ] && ! dpkg -s "$pkg" >/dev/null 2>&1; } ||
+            { [ "$kind" = rpm ] && ! rpm -q "$pkg" >/dev/null 2>&1; }; then
             missing+=("$pkg")
         fi
     done
     if [ "${#missing[@]}" -gt 0 ]; then
         say "installing packages: ${missing[*]}"
+        if [ "$kind" = rpm ]; then
+            no_side_upgrade "${missing[@]}" || exit 1
+            dnf_do install "${missing[@]}" >/dev/null
+            return 0
+        fi
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
+        apt_get update -qq
+        # The lists are new now: what the preflight's dry run found on the old ones is asked again.
+        no_side_upgrade "${missing[@]}" || exit 1
+        apt_get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
     fi
 }
 
@@ -416,6 +502,99 @@ check_architecture() {
     if [ "$2" = worker ] && [ "$(getconf PAGESIZE)" != 4096 ]; then
         echo "Virtax workers require a kernel with 4 KiB pages" >&2
         return 1
+    fi
+}
+
+# How long apt waits for another apt or dpkg on the host to let go of its locks, in seconds: a host just made runs
+# unattended-upgrades in its first minutes.
+apt_lock_wait=300
+
+# How often update is tried again while the lock of apt's lists is held, in seconds.
+apt_lock_again=5
+
+# apt-get with ARGS, waiting up to apt_lock_wait seconds for the host's package locks at each step; it says once that it
+# waits, and for which program, when another apt, dpkg or unattended-upgrades runs, and says when it gave up. apt runs
+# under LC_ALL=C, since its words are read here. Nothing of the other program is changed.
+apt_get() {
+    local others said status started=$SECONDS
+    if [ -z "${apt_wait_said:-}" ]; then
+        others=$(pgrep -a -x 'apt|apt-get|dpkg|unattended-upgr' 2>/dev/null |
+            awk '{ program = ($2 ~ /python/ && $3 != "") ? $3 : $2; print program " (" $1 ")" }' | paste -sd, - || true)
+        if [ -n "$others" ]; then
+            say "another package manager runs on the host ($others): apt waits up to $((apt_lock_wait / 60)) minutes for it at each step" >&4
+            apt_wait_said=1
+        fi
+    fi
+    # apt waits for the dpkg lock as it is told, but not for the lock of its lists, which update takes: that one is
+    # waited for here, update tried again while apt names it, and any other failure ends it at once.
+    while :; do
+        status=0
+        said=$(LC_ALL=C apt-get -o DPkg::Lock::Timeout="$apt_lock_wait" "$@" 2>&1 >&3) || status=$?
+        if [ "$status" -ne 0 ] && [ "${1:-}" = "update" ] &&
+            grep -q 'Could not get lock /var/lib/apt/lists/lock' <<<"$said" &&
+            [ $((SECONDS - started)) -lt "$apt_lock_wait" ]; then
+            sleep "$apt_lock_again"
+            continue
+        fi
+        [ -z "$said" ] || printf '%s\n' "$said" >&2
+        if [ "$status" -ne 0 ] && grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock' <<<"$said"; then
+            say "gave up after $((apt_lock_wait / 60)) minutes: another package manager still holds the host's package locks; run up again once it has finished" >&4
+        fi
+        return "$status"
+    done 3>&1
+}
+
+# How this host installs packages: deb (apt and dpkg, Debian's family) or rpm (dnf and rpm, Fedora's and RHEL's), by
+# the family the preflight's check finds in /etc/os-release (the first id it knows), and by its tools only where it
+# names none. POSIX sh, as module_buildable, which calls it.
+packaging() {
+    family=""
+    # shellcheck source=/dev/null
+    for word in $(. "${osrelease:-/etc/os-release}" 2>/dev/null && echo "${ID:-} ${ID_LIKE:-}"); do
+        case $word in
+        debian | ubuntu) [ -n "$family" ] || family=deb ;;
+        fedora | rhel) [ -n "$family" ] || family=rpm ;;
+        esac
+    done
+    if [ -z "$family" ]; then
+        if command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+            family=deb
+        else
+            family=rpm
+        fi
+    fi
+    echo "$family"
+}
+
+# dnf with ARGS, answering yes, quietly, and bringing nothing a package only recommends.
+dnf_do() {
+    LC_ALL=C dnf -y -q --setopt=install_weak_deps=False "$@"
+}
+
+# Whether version $1 is $2 or later, compared as versions. POSIX sh, as module_buildable.
+version_at_least() {
+    [ "$(printf '%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2" ]
+}
+
+# The newest version of package $1 that dnf can install, or nothing. POSIX sh, as module_buildable.
+dnf_has() {
+    dnf -q repoquery --available --latest-limit=1 --qf '%{version}\n' "$1" 2>/dev/null | grep . | tail -n 1
+}
+
+# The package dnf can install that holds the headers of kernel $1, by what it provides (kernel-devel-uname-r), as
+# Fedora's kernel-devel and ELRepo's kernel-ml-devel both say; nothing when none. POSIX sh, as module_buildable.
+dnf_headers() {
+    dnf -q repoquery --available --latest-limit=1 --qf '%{name}-%{version}-%{release}.%{arch}\n' \
+        --whatprovides "kernel-devel-uname-r = $1" 2>/dev/null | grep . | tail -n 1
+}
+
+# The release's package of the host module's source for this host: the .rpm beside the .deb the manifest names on a
+# host that takes the .rpm.
+module_package_for_host() {
+    if [ "$(packaging)" = deb ]; then
+        echo "$1"
+    else
+        printf '%s\n' "$1" | sed 's/^virtax-host-dkms_\(.*\)_all\.deb$/virtax-host-dkms-\1.noarch.rpm/'
     fi
 }
 
@@ -537,19 +716,58 @@ install_unit() {
     mark_restart "$name"
 }
 
+# The worker's program $1 (the release's, unpacked, or the one in place) reads the storage server's and the worker's
+# configurations as a start does, before anything of the worker is stopped, its module swapped, kvm loaded again or a
+# unit enabled: one it cannot read stops the run in its words, the programs running as they were. A program of a
+# release before check-config is not asked; one that cannot even say how it is asked is refused.
+programs_read_their_configurations() {
+    local program help said etc=${virtax_etc:-/etc/virtax} place left
+    # Run from a directory of the run's own under /var/lib/virtax, not from /tmp, which a hardened host mounts noexec.
+    place=$(mktemp -d -p "${virtax_lib:-/var/lib/virtax}" .reading.XXXXXX)
+    program="$place/virtax-worker"
+    cp "$1" "$program"
+    chmod 0755 "$program"
+    left="the storage server and the worker are not started again, and run as they were, though this run's storage.toml and worker.toml are in place in $etc and a later start of either reads them: put the cluster file back as it was and run up again"
+    if ! help=$("$program" check-config --help 2>&1); then
+        if grep -qiE "unrecognized subcommand|unexpected argument 'check-config'" <<<"$help"; then
+            rm -rf "$place"
+            return 0
+        fi
+        rm -rf "$place"
+        echo "the worker's program $1 does not run ($(printf '%s\n' "$help" | head -n 1)): $left" >&2
+        exit 1
+    fi
+    if ! grep -q -- '--as' <<<"$help"; then
+        rm -rf "$place"
+        return 0
+    fi
+    if ! said=$("$program" check-config --as storage --config "$etc/storage.toml" 2>&1); then
+        rm -rf "$place"
+        echo "the storage server's program cannot read $etc/storage.toml ($said): $left" >&2
+        exit 1
+    fi
+    if ! said=$("$program" check-config --as worker --config "$etc/worker.toml" 2>&1); then
+        rm -rf "$place"
+        echo "the worker's program cannot read $etc/worker.toml ($said): $left" >&2
+        exit 1
+    fi
+    rm -rf "$place"
+}
+
 install_server_bundle() {
     local stamp="/var/lib/virtax/installed-server-version-$role"
     if record_holds "$stamp" "$version"; then
         case "$role" in
         control)
-            if [ -x /usr/local/bin/virtax-control ] && [ -x /usr/local/bin/virtax-console ]; then
+            if [ -x /usr/local/bin/virtax-control ] && [ -x /usr/local/bin/virtax-console ] && single_node_has_its_program; then
                 say "control binaries $version are already installed"
                 return 0
             fi
             ;;
         worker)
             if [ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] &&
-                /sbin/modinfo -n virtax_host >/dev/null 2>&1; then
+                /sbin/modinfo -n virtax_host >/dev/null 2>&1 && single_node_has_its_program; then
+                programs_read_their_configurations /usr/local/bin/virtax-worker
                 say "worker binaries $version are already installed"
                 return 0
             fi
@@ -600,6 +818,7 @@ install_server_bundle() {
             echo "release $version's manifest names no package of the host module's source, or not its source" >&2
             exit 1
         fi
+        programs_read_their_configurations "$unpack/bin/virtax-worker"
         if ! module_swap_waited "$holds_wait" "$source"; then
             exit 1
         fi
@@ -622,13 +841,151 @@ install_server_bundle() {
         ;;
     esac
 
+    # A single node's network is made by the ingress program before control, the storage server and the worker
+    # start, and up installs control and the worker before the ingress node: each role of a single node installs it.
+    if [ "$role" != "ingress" ] && [ -s /etc/virtax/single-node.env ]; then
+        install_binary "$unpack/bin/virtax-ingress" virtax-ingress
+        note_installed "$lines" "$unpack/bin/virtax-ingress" /usr/local/bin/virtax-ingress
+    fi
+
     write_record "$stamp" "$version" "$lines"
 }
 
+# Whether a single node's host has the program that makes its network, where it is one.
+single_node_has_its_program() {
+    ! [ -s /etc/virtax/single-node.env ] || [ -x /usr/local/bin/virtax-ingress ]
+}
+
+# The units a single node's network goes before: each waits for it (Wants= and After=, never Requires=, so that a
+# stop or a restart of the network is not carried to them).
+single_node_units="virtax-control.service virtax-console.service virtax-storage.service virtax-worker.service virtax-ingress.service"
+
+# The unit that makes a single node's network, as /etc/virtax/single-node.env says, after the host's network and
+# before the nodes start, at every start of the host; stopped, it takes all of it off the host, given the same
+# arguments (down gives the spans' reserved ports back).
+single_node_unit() {
+    cat <<'UNIT'
+[Unit]
+Description=Virtax: a single node's network, the ingress node set apart from the worker on this host
+Wants=network-online.target
+After=network-online.target
+Before=virtax-control.service virtax-console.service virtax-storage.service virtax-worker.service virtax-ingress.service
+# Docker turns the host's forwarding policy to DROP when it is the one that turns forwarding on: this goes first.
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/virtax/single-node.env
+ExecStart=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS
+ExecReload=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS
+ExecStop=/usr/local/bin/virtax-ingress single-node down $VIRTAX_SINGLE_NODE_ARGS
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# What each unit of a single node's nodes is given beside its own: it waits for the network, and the ingress node
+# runs in the namespace it is set apart in.
+single_node_dropin() {
+    printf '[Unit]\nWants=virtax-single-node.service\nAfter=virtax-single-node.service\n'
+    if [ "$1" = "virtax-storage.service" ]; then
+        return 0
+    fi
+    # A node that listens at an address the network gives would fail to bind it, again and again, without naming why.
+    # shellcheck disable=SC2016 # the line is the unit's
+    printf '\n[Service]\nExecStartPre=/bin/sh -c %s\n' \
+        "'systemctl is-active --quiet virtax-single-node.service || { echo \"the network of this single node is not made, so this node has no address of its own to listen at: systemctl status virtax-single-node.service says why\" >&2; exit 1; }'"
+    if [ "$1" = "virtax-ingress.service" ]; then
+        printf 'NetworkNamespacePath=/run/netns/vx-ingress\n'
+    fi
+}
+
+# Where a single node's files are written: the host's own root, or a directory a test gives.
+single_node_root=${VIRTAX_SINGLE_NODE_ROOT:-}
+
+# Puts TEXT in place as DEST, saying in single_node_changed that something changed.
+single_node_put() {
+    local dest=$1 text=$2
+    if [ -f "$dest" ] && printf '%s' "$text" | cmp -s - "$dest"; then
+        return 0
+    fi
+    put_text "$dest" 0644 "$text"
+    single_node_changed=1
+}
+
+# Brings the host to the single node's network /etc/virtax/single-node.env says: the unit that makes it, each node
+# unit's drop-in, and the network itself, made again when what it is given changed.
+ensure_single_node() {
+    local unit applied program record
+    single_node_changed=0
+    single_node_put "$single_node_root/etc/systemd/system/virtax-single-node.service" "$(single_node_unit)"$'\n'
+    for unit in $single_node_units; do
+        single_node_put "$single_node_root/etc/systemd/system/$unit.d/50-virtax-single-node.conf" \
+            "$(single_node_dropin "$unit")"$'\n'
+    done
+    if [ "$single_node_changed" -eq 1 ]; then
+        systemctl daemon-reload
+    fi
+    systemctl enable virtax-single-node.service >/dev/null
+    applied=$(sha256sum <"$single_node_root/etc/virtax/single-node.env" | awk '{print $1}')
+    program=$(sha256sum 2>/dev/null <"$single_node_root/usr/local/bin/virtax-ingress" | awk '{print $1}' || true)
+    record="$single_node_root/var/lib/virtax/single-node.applied"
+    if systemctl is-active --quiet virtax-single-node.service &&
+        [ "$(sed -n 1p "$record" 2>/dev/null || true)" = "$applied" ]; then
+        if [ "$(sed -n 2p "$record" 2>/dev/null || true)" = "$program" ]; then
+            say "the single node's network is already up to date"
+            return 0
+        fi
+        # Made by another program: made again in place by the release's, which keeps what is there, so that nothing
+        # of the nodes' network is taken from under them.
+        systemctl reload virtax-single-node.service
+        put_text "$record" 0644 "$applied"$'\n'"$program"$'\n'
+        say "the single node's network is made again by the release's program"
+        return 0
+    fi
+    systemctl restart virtax-single-node.service
+    put_text "$record" 0644 "$applied"$'\n'"$program"$'\n'
+    say "the single node's network is made"
+}
+
+# Takes a single node's network off a host that is no longer one: the unit stopped, which takes the network off,
+# and every file of it removed.
+take_back_single_node() {
+    local unit had=0
+    if [ -e "$single_node_root/etc/systemd/system/virtax-single-node.service" ]; then
+        systemctl disable --now virtax-single-node.service >/dev/null 2>&1 || true
+        rm -f "$single_node_root/etc/systemd/system/virtax-single-node.service"
+        had=1
+    fi
+    for unit in $single_node_units; do
+        if [ -e "$single_node_root/etc/systemd/system/$unit.d/50-virtax-single-node.conf" ]; then
+            rm -f "$single_node_root/etc/systemd/system/$unit.d/50-virtax-single-node.conf"
+            rmdir "$single_node_root/etc/systemd/system/$unit.d" 2>/dev/null || true
+            had=1
+        fi
+    done
+    rm -f "$single_node_root/var/lib/virtax/single-node.applied"
+    if [ "$had" -eq 1 ]; then
+        systemctl daemon-reload
+        say "the single node's network is taken off the host"
+    fi
+}
+
+# Whether kernel $1 is new enough for the host module, saying where a newer one comes from when it is not. POSIX sh,
+# as module_buildable, which calls it.
 kernel_new_enough() {
-    local running=$1
-    if [ "$(printf '%s\n' 6.17 "${running%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
-        echo "this host runs kernel $running, and the host module needs 6.17 or later" >&2
+    if [ "$(printf '%s\n' 6.17 "${1%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
+        # shellcheck source=/dev/null
+        ids=" $(. "${osrelease:-/etc/os-release}" 2>/dev/null && echo "${ID:-} ${ID_LIKE:-}") "
+        case $ids in
+        *" amzn "*) hint="Amazon Linux 2023 ships 6.18 as its kernel6.18 package" ;;
+        *" rhel "*) hint="RHEL 10 and the distributions built on it ship 6.12, so a newer one comes only from outside them, such as ELRepo's kernel-ml" ;;
+        *" fedora "*) hint="Fedora 43 and later ship one: bring the host up to date (sudo dnf upgrade --refresh) and restart it" ;;
+        *) hint="start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (with trixie-backports in apt's sources: apt install -t trixie-backports linux-image-amd64)" ;;
+        esac
+        echo "this host runs kernel $1, and the host module needs 6.17 or later: $hint" >&2
         return 1
     fi
 }
@@ -660,10 +1017,7 @@ apt_has() {
 # missing when it cannot. POSIX sh, so that the installer's preflight runs it as it stands.
 module_buildable() {
     running=$1
-    if [ "$(printf '%s\n' 6.17 "${running%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
-        echo "this host runs kernel $running, and the host module needs 6.17 or later" >&2
-        return 1
-    fi
+    kernel_new_enough "$running" || return 1
     headers=/lib/modules/$running/build/include/config/auto.conf
     if [ -f "$headers" ]; then
         config=$headers
@@ -673,28 +1027,62 @@ module_buildable() {
         echo "this host runs kernel $running, and the host module cannot be built for it: its configuration is in neither /lib/modules/$running/build nor /boot/config-$running" >&2
         return 1
     fi
+    if [ "$(packaging)" = rpm ]; then
+        module_buildable_rpm "$running" "$config" "$headers"
+        return
+    fi
+    # What is here already: the kernel's compiler (its kind and major version; a clang kernel is refused below), and
+    # dkms new enough. What is not is looked up in apt.
+    compiler_here=1
+    if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" != y ]; then
+        major=$(($(sed -n 's/^CONFIG_GCC_VERSION=//p' "$config") / 10000))
+        own=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$config" | sed 's/^"//' | cut -d' ' -f1)
+        if ! { command -v "$own" >/dev/null 2>&1 && [ "$("$own" -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ]; } &&
+            ! command -v "gcc-$major" >/dev/null 2>&1 &&
+            [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" != "$major" ]; then
+            compiler_here=0
+        fi
+    fi
+    # dkms installed is dkms dpkg says is installed (ii): one removed but not purged (rc) still has a version.
+    installed=""
+    if [ "$(dpkg-query -W -f '${db:Status-Abbrev}' dkms 2>/dev/null)" = "ii " ]; then
+        installed=$(dpkg-query -W -f '${Version}' dkms 2>/dev/null) || installed=""
+    fi
+    dkms_here=0
+    if [ -n "$installed" ] && dpkg --compare-versions "$installed" ge 3.0.11; then
+        dkms_here=1
+    fi
+    # With no lists apt knows of no package at all, and would be said to lack each one it is asked for.
+    if [ ! -f "$headers" ] || [ "$compiler_here" -eq 0 ] || [ "$dkms_here" -eq 0 ]; then
+        listed=0
+        for list in "${aptlists:-/var/lib/apt/lists}"/*_Packages*; do
+            [ ! -e "$list" ] || listed=1
+        done
+        if [ "$listed" -eq 0 ]; then
+            echo "this host runs kernel $running, and what the host module's build needs cannot be looked up here: apt has no lists of packages (apt-get update has not run on this host); run apt-get update, and up again" >&2
+            return 1
+        fi
+    fi
     missing=""
+    # The module write-protects a mapping and records its dirty pages with the kernel's helpers for dirty shared
+    # mappings, which a kernel has only when something it carries selects them (vmwgfx does): a distribution's generic
+    # kernel has them, a cloud or minimal flavour may not.
+    if [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
+        missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be, such as Debian's linux-image-cloud-amd64: the distribution's generic kernel has it)"
+    fi
     if [ ! -f "$headers" ] && ! apt_has "linux-headers-$running"; then
-        missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have: the build needs the kernel's build directory at /lib/modules/$running/build, as the kernel's own build made it, with the compiler that built the kernel)"
+        missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have: the build needs the kernel's build directory at /lib/modules/$running/build, as the kernel's own build made it, with the compiler that built the kernel; a distribution whose archive keeps only its newest kernel's headers, as a rolling one does, wants the host started on that kernel first)"
     fi
     if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" = y ]; then
         # A clang kernel's build needs lld and llvm's tools of the same version too, and the package has not been
         # tried with one.
         missing="$missing; a kernel built by gcc (this one was built by clang, which the host module's package is not yet tried with)"
-    else
-        major=$(($(sed -n 's/^CONFIG_GCC_VERSION=//p' "$config") / 10000))
-        own=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$config" | sed 's/^"//' | cut -d' ' -f1)
-        if ! { command -v "$own" >/dev/null 2>&1 && [ "$("$own" -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ]; } &&
-            ! command -v "gcc-$major" >/dev/null 2>&1 &&
-            [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" != "$major" ] && ! apt_has "gcc-$major"; then
-            missing="$missing; gcc $major, which built the kernel (gcc-$major, which apt does not have)"
-        fi
+    elif [ "$compiler_here" -eq 0 ] && ! apt_has "gcc-$major"; then
+        missing="$missing; gcc $major, which built the kernel (gcc-$major, which apt does not have)"
     fi
     # dkms 3.0.11 or later, installed or to be had from apt (the package asks apt for it).
-    installed=$(dpkg-query -W -f '${Version}' dkms 2>/dev/null) || installed=""
     candidate=$(apt-cache policy dkms 2>/dev/null | sed -n 's/^ *Candidate: //p' | grep -v '(none)') || candidate=""
-    if ! { [ -n "$installed" ] && dpkg --compare-versions "$installed" ge 3.0.11; } &&
-        ! { [ -n "$candidate" ] && dpkg --compare-versions "$candidate" ge 3.0.11; }; then
+    if [ "$dkms_here" -eq 0 ] && ! { [ -n "$candidate" ] && dpkg --compare-versions "$candidate" ge 3.0.11; }; then
         missing="$missing; dkms 3.0.11 or later (installed: ${installed:-none}; apt has: ${candidate:-none})"
     fi
     # What the run installs from the distribution's archive: the headers and the kernel's compiler when they are not
@@ -722,6 +1110,53 @@ module_buildable() {
         echo "this host runs kernel $running, and the host module cannot be built for it here: it lacks ${missing#; }" >&2
         return 1
     fi
+    # shellcheck disable=SC2086
+    [ -z "${fetched:-}" ] || no_side_upgrade $fetched
+}
+
+# module_buildable on a host that takes the .rpm, for kernel $1 whose configuration is $2 and whose build directory's
+# is $3: what is not here is looked up in dnf's repositories, which dnf reads itself. POSIX sh, as module_buildable.
+module_buildable_rpm() {
+    running=$1 config=$2 headers=$3
+    if ! dnf -q repoquery --available --latest-limit=1 dkms >/dev/null 2>&1; then
+        echo "this host runs kernel $running, and what the host module's build needs cannot be looked up here: dnf cannot read its repositories (dnf repoquery fails); run dnf makecache to see why, and up again" >&2
+        return 1
+    fi
+    missing=""
+    if [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
+        missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be: the distribution's generic kernel has it)"
+    fi
+    if [ ! -f "$headers" ] && [ -z "$(dnf_headers "$running")" ]; then
+        missing="$missing; the kernel's headers (a package that provides kernel-devel-uname-r = $running, which dnf's enabled repositories do not have: Fedora's keep only its first and its newest kernel's, so start the host on its newest kernel first; for a kernel from ELRepo, enable its repository: sudo dnf config-manager --set-enabled elrepo-kernel)"
+    fi
+    if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" = y ]; then
+        missing="$missing; a kernel built by gcc (this one was built by clang, which the host module's package is not yet tried with)"
+    else
+        major=$(($(sed -n 's/^CONFIG_GCC_VERSION=//p' "$config") / 10000))
+        if [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" != "$major" ]; then
+            candidate=$(dnf_has gcc)
+            [ "${candidate%%.*}" = "$major" ] ||
+                missing="$missing; gcc $major, which built the kernel (dnf has gcc ${candidate:-none})"
+        fi
+    fi
+    installed=$(rpm -q --qf '%{VERSION}' dkms 2>/dev/null) || installed=""
+    if ! { [ -n "$installed" ] && version_at_least "$installed" 3.0.11; }; then
+        candidate=$(dnf_has dkms)
+        { [ -n "$candidate" ] && version_at_least "$candidate" 3.0.11; } ||
+            missing="$missing; dkms 3.0.11 or later (installed: ${installed:-none}; dnf has: ${candidate:-none}; RHEL and the distributions built on it have it from EPEL: sudo dnf install epel-release)"
+    fi
+    if [ -n "$missing" ]; then
+        echo "this host runs kernel $running, and the host module cannot be built for it here: it lacks ${missing#; }" >&2
+        return 1
+    fi
+    # dkms asks for the newest kernel's headers, and they for that kernel (kernel-devel-matched), so on a host that does
+    # not run its newest kernel dkms would bring one: what the build needs is asked of dnf as a whole.
+    needed=""
+    [ -f "$headers" ] || needed="$needed $(dnf_headers "$running")"
+    [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" = "${major:-}" ] || needed="$needed gcc"
+    rpm -q dkms >/dev/null 2>&1 || needed="$needed dkms"
+    # shellcheck disable=SC2086
+    no_side_upgrade $needed
 }
 
 # Of the files apt says it would fetch ($1, apt-get --print-uris' lines: 'URI' name size hash), the places that do not
@@ -763,6 +1198,10 @@ module_compiler_package() {
         return 0
     fi
     major=$(($(sed -n 's/^CONFIG_GCC_VERSION=//p' "$config") / 10000))
+    if [ "$(packaging)" = rpm ]; then
+        [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ] || echo gcc
+        return 0
+    fi
     own=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$config" | sed 's/^"//' | cut -d' ' -f1)
     { command -v "$own" >/dev/null 2>&1 && [ "$("$own" -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ]; } ||
         command -v "gcc-$major" >/dev/null 2>&1 || [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ] ||
@@ -859,9 +1298,55 @@ package_plan_others() {
     fi
 }
 
+# What dnf would remove or downgrade, but the module's own package, to install the .rpm $1, refused before anything
+# changes as package_plan_others refuses it of apt.
+rpm_plan_others() {
+    local plan others
+    plan=$(LC_ALL=C dnf install --assumeno --setopt=install_weak_deps=False "$1" 2>&1) || true
+    if ! grep -qE 'Operation aborted|Nothing to do' <<<"$plan"; then
+        printf '%s\n' "$plan" >&2
+        echo "dnf cannot say what installing the host module's package would do; nothing on the worker is changed" >&2
+        exit 1
+    fi
+    others=$(printf '%s\n' "$plan" | awk '
+        /^(Removing|Downgrading|Removing dependent packages|Removing unused dependencies):/ { listing = 1; next }
+        listing && /^ / { if ($1 != "virtax-host-dkms") print $1; next }
+        { listing = 0 }' | sort -u | paste -sd ' ' -)
+    if [ -n "$others" ]; then
+        echo "installing the host module's package would downgrade or remove other packages too ($others); only virtax-host-dkms is ever downgraded, so nothing on the worker is changed" >&2
+        exit 1
+    fi
+}
+
+# Installs the release's .rpm $1 of the module's source when the host has another version: a downgrade where it holds
+# a later one, as a preview's or a dated build's sorts above every release. DKMS builds the module in its %post.
+install_module_rpm() {
+    local file=$1 have want verb=install
+    have=$(rpm -q --qf '%{VERSION}' virtax-host-dkms 2>/dev/null) || have=""
+    want=$(rpm -qp --qf '%{VERSION}' "$file" 2>/dev/null)
+    [ "$have" != "$want" ] || return 0
+    say "installing $(basename "$file"): DKMS builds the host module for kernel $running"
+    rpm_plan_others "$file"
+    no_side_upgrade "$file" || exit 1
+    if [ -n "$have" ] && ! version_at_least "$want" "$have"; then
+        verb=downgrade
+    fi
+    if ! dnf_do "$verb" "$file" >"$scratch/package.log" 2>&1; then
+        cat "$scratch/package.log" >&2
+        echo "the host module could not be built for kernel $running from $(basename "$file"); the package is left as dnf left it, and the module loaded is not changed" >&2
+        exit 1
+    fi
+}
+
 install_package_module() {
-    local package=$1 source=$2 running deb needed=() compiler built said parameters old="" kept=no
+    local package=$1 source=$2 running deb needed=() compiler built said parameters old="" kept=no loaded_before=no
     running=$(uname -r)
+    # Whether a module was loaded before the package: one loaded while it installs (a package of the transaction that
+    # restarts systemd-modules-load loads the module the package just built, as Fedora's do) is the new one, not one
+    # to swap.
+    if grep -q '^virtax_host ' /proc/modules; then
+        loaded_before=yes
+    fi
     # Whether the loaded module stays is told before anything changes: once the package's module is installed and
     # extra/'s is gone, the loaded module's file may be none of them.
     if grep -q '^virtax_host ' /proc/modules && module_kept_for_source "$source"; then
@@ -876,30 +1361,45 @@ install_package_module() {
             exit 1
         fi
     fi
+    package=$(module_package_for_host "$package")
     deb="$scratch/$package"
     fetch_verified "$package" "$deb"
     export DEBIAN_FRONTEND=noninteractive
-    [ -f "/lib/modules/$running/build/include/config/auto.conf" ] || needed+=("linux-headers-$running")
+    if [ ! -f "/lib/modules/$running/build/include/config/auto.conf" ]; then
+        case $(packaging) in
+        deb) needed+=("linux-headers-$running") ;;
+        rpm) needed+=("kernel-devel-uname-r = $running") ;;
+        esac
+    fi
     compiler=$(module_compiler_package "$running")
     [ -z "$compiler" ] || needed+=("$compiler")
     if [ "${#needed[@]}" -gt 0 ]; then
         say "installing ${needed[*]} to build the host module for kernel $running"
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends "${needed[@]}" >/dev/null
+        if [ "$(packaging)" = rpm ]; then
+            no_side_upgrade "${needed[@]}" || exit 1
+            dnf_do install "${needed[@]}" >/dev/null
+        else
+            apt_get update -qq
+            no_side_upgrade "${needed[@]}" || exit 1
+            apt_get install -y -qq --no-install-recommends "${needed[@]}" >/dev/null
+        fi
     fi
     put_text /etc/modules-load.d/virtax.conf 0644 $'virtax_host\n'
+    if [ "$(packaging)" = rpm ]; then
+        install_module_rpm "$deb"
     # The package is installed when it is not this version, or when this version's install did not finish (a build
     # that failed leaves it half-configured): then DKMS builds the module again.
-    if [ "$(dpkg-query -W -f '${Version}' virtax-host-dkms 2>/dev/null)" != "$(dpkg-deb -f "$deb" Version)" ]; then
+    elif [ "$(dpkg-query -W -f '${Version}' virtax-host-dkms 2>/dev/null)" != "$(dpkg-deb -f "$deb" Version)" ]; then
         say "installing $package: DKMS builds the host module for kernel $running"
         # Exactly the release's package, whatever version is there: a host given a preview or a dated build holds one
         # that sorts above every release, so a release's may be a downgrade, which apt makes only when allowed to. It
         # allows it for its whole transaction, so apt is asked first (-s) what that transaction would do, and it is
         # refused before anything changes when it would downgrade or remove any package but this one.
         package_plan_others "$deb"
+        no_side_upgrade "$deb" || exit 1
         # Only what the package depends on: dkms, and through it gcc and make; not the compilers of other languages
         # and the build tools dkms and dpkg-dev only recommend.
-        if ! apt-get install -y -qq --no-install-recommends --allow-downgrades "$deb" >"$scratch/package.log" 2>&1; then
+        if ! apt_get install -y -qq --no-install-recommends --allow-downgrades "$deb" >"$scratch/package.log" 2>&1; then
             cat "$scratch/package.log" >&2
             echo "the host module could not be built for kernel $running from $package; the package is left as apt left it, and the module loaded is not changed" >&2
             exit 1
@@ -925,7 +1425,7 @@ install_package_module() {
     fi
     # An earlier release's module in extra/ goes only once nothing can refuse the swap any more (a loaded module of
     # the same source stays; another is unloaded first), so that a refusal leaves the disk as it was.
-    if grep -q '^virtax_host ' /proc/modules; then
+    if [ "$loaded_before" = yes ] && grep -q '^virtax_host ' /proc/modules; then
         if [ "$kept" = yes ]; then
             drop_prebuilt_module "$running"
             say "the loaded host module is built from the release's source $source: it stays loaded"
@@ -1705,9 +2205,34 @@ if [ "$role" = "ingress" ]; then
     ensure_bpffs
 fi
 
+if [ -s /etc/virtax/single-node.env ]; then
+    ensure_bpffs
+    ensure_single_node
+else
+    take_back_single_node
+fi
+
 if [ "$daemon_reload" -eq 1 ]; then
     systemctl daemon-reload
 fi
+
+# Whether UNIT runs another program than FILE: its main process's program is not FILE's bytes. A run before, or another
+# node's run on the same host, may have put FILE in place under it without starting it again.
+runs_another() {
+    local pid
+    pid=$(systemctl show -p MainPID --value "$1" 2>/dev/null || true)
+    [ -n "$pid" ] && [ "$pid" != 0 ] && [ -e "/proc/$pid/exe" ] && ! cmp -s "/proc/$pid/exe" "$2"
+}
+
+# Says that UNIT runs another program than FILE, and whether it does.
+restarts_for_its_program() {
+    if runs_another "$1" "$2"; then
+        say "$1 runs another program than the release's $2"
+        return 0
+    fi
+    return 1
+}
+
 
 ensure_service() {
     local unit=$1 should_restart=$2
@@ -1722,6 +2247,36 @@ ensure_service() {
         say "$unit is already up to date"
     fi
 }
+
+# A service is started again by what it runs, not by whether this run changed its file: on a single node each node's
+# run puts the ingress node's program in place for the network, and only the ingress node's run starts it again.
+case "$role" in
+control)
+    if restarts_for_its_program virtax-control.service /usr/local/bin/virtax-control; then
+        restart_control=1
+    fi
+    if restarts_for_its_program virtax-console.service /usr/local/bin/virtax-console; then
+        restart_console=1
+    fi
+    ;;
+worker)
+    if restarts_for_its_program virtax-storage.service /usr/local/bin/virtax-worker; then
+        restart_storage=1
+        restart_worker=1
+    fi
+    if restarts_for_its_program virtax-worker.service /usr/local/bin/virtax-worker; then
+        restart_worker=1
+    fi
+    if restarts_for_its_program virtax-speaker.service /usr/local/bin/virtax-worker; then
+        restart_speaker=1
+    fi
+    ;;
+ingress)
+    if restarts_for_its_program virtax-ingress.service /usr/local/bin/virtax-ingress; then
+        restart_ingress=1
+    fi
+    ;;
+esac
 
 case "$role" in
 control)

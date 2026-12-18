@@ -67,6 +67,9 @@ const MAPS: [&str; 34] = [
     names::FROM_WORKER,
     names::SEGMENTS,
 ];
+/// A single node's maps, which the worker's programs read: pinned where
+/// `single-node up` pinned them, or the worker's own elsewhere.
+const SINGLE_NODE_MAPS: [&str; 2] = [names::SINGLE_NODE_CONFIG, names::SINGLE_NODE_PORTS];
 const GONE: [&str; 2] = ["VIRTAX_REPLIES", "VIRTAX_BACK"];
 pub(crate) const TAPS: &str = "taps";
 /// Where the links of the devices for names are pinned, each by its device's
@@ -75,7 +78,7 @@ pub(crate) const NAMES: &str = "names";
 pub(crate) const EDGES: &str = "edges";
 
 #[derive(Clone, Copy, Debug)]
-enum Program {
+pub(crate) enum Program {
     AtTheMachine,
     AtTheConnectedMachine,
     FromTheFabric,
@@ -84,6 +87,8 @@ enum Program {
     FromThisHost,
     AtTheEdge,
     BackOut,
+    ToTheIngress,
+    FromTheIngress,
 }
 
 impl Program {
@@ -110,7 +115,7 @@ impl Program {
         }
     }
 
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::AtTheMachine => "at_the_machine",
             Self::AtTheConnectedMachine => "at_the_connected_machine",
@@ -120,6 +125,8 @@ impl Program {
             Self::FromThisHost => "from_this_host",
             Self::AtTheEdge => "at_the_edge",
             Self::BackOut => "back_out",
+            Self::ToTheIngress => "to_the_ingress",
+            Self::FromTheIngress => "from_the_ingress",
         }
     }
 }
@@ -153,6 +160,9 @@ const SLOW_APPLY: std::time::Duration = std::time::Duration::from_millis(5);
 
 pub struct Network {
     settings: Settings,
+    /// The lock on the pin directory, held for the network's life: a second
+    /// network over the same directory would take this one's programs away.
+    _held: std::fs::File,
     pub(crate) ebpf: Ebpf,
     pub(crate) edge: Option<Ebpf>,
     pub(crate) netlink: Netlink,
@@ -222,6 +232,9 @@ pub struct Network {
     /// How many times the translation was written, for the tests.
     pub(crate) translations: u64,
     _watch: Watch,
+    /// A test's way to have every link update refused.
+    #[cfg(test)]
+    pub(crate) refuse_updates: bool,
 }
 
 /// What the packet programs counted over a while.
@@ -266,6 +279,15 @@ struct Tapped {
     address: Ipv4Addr,
 }
 
+/// A tap of a machine that ran on through the worker's restart, as the
+/// worker found it: the tap's name, and its net's scope and address.
+#[derive(Debug, Clone)]
+pub struct FoundTap {
+    pub tap: TapName,
+    pub scope: Scope,
+    pub address: Ipv4Addr,
+}
+
 /// The addresses whose connections are to be forgotten once `routes` apply
 /// over `before`: those that no longer have a net in the routes, and those
 /// whose net now belongs to another machine. An owner nobody named is
@@ -302,12 +324,16 @@ impl Network {
         if settings.answered_from.len() > MOST_BLOCKS {
             return Err(Error::AnsweredFrom(settings.answered_from.len()));
         }
+        if settings.single_node.is_some() && !settings.answered_from.is_empty() {
+            return Err(Error::AnsweredFromOnASingleNode);
+        }
         if !settings.addresses.holds_host(settings.gateway) {
             return Err(Error::Gateway {
                 gateway: settings.gateway,
                 addresses: settings.addresses,
             });
         }
+        let held = hold_the_pins(&settings.pins)?;
         let mut netlink = Netlink::open()?;
         system::look_at_the_host();
         let tunnel = device(&mut netlink, TUNNEL, Kind::Tunnel { port: GENEVE_PORT })?;
@@ -330,7 +356,12 @@ impl Network {
         if !system::is_bpf(&settings.pins)? {
             return Err(Error::NotBpf(settings.pins));
         }
-        let mut ebpf = load(&settings.pins, object, &Program::WORKER)?;
+        let mut ebpf = load(
+            &settings.pins,
+            object,
+            &Program::WORKER,
+            settings.single_node.as_deref(),
+        )?;
         let connected = match Program::CONNECTED.iter().try_for_each(|program| {
             classifier(&mut ebpf, *program)?
                 .load()
@@ -355,6 +386,7 @@ impl Network {
         );
         let watch = Watch::start(Arc::clone(&nodes), changes);
         let mut network = Self {
+            _held: held,
             ebpf,
             edge: None,
             netlink,
@@ -383,6 +415,8 @@ impl Network {
             translated: None,
             translations: 0,
             _watch: watch,
+            #[cfg(test)]
+            refuse_updates: false,
         };
         network.configure()?;
         attach(
@@ -399,7 +433,7 @@ impl Network {
         )?;
         network.fabric = network.open_fabric()?;
         if let Some(outside) = &network.settings.outside {
-            outside::keep(&outside.card)?;
+            outside::keep(outside)?;
         }
         network.edge = match network.settings.edges.as_slice() {
             [] => {
@@ -410,6 +444,156 @@ impl Network {
         };
         info!(pins = %network.settings.pins.display(), tunnel, device, "the network is open");
         Ok(network)
+    }
+
+    /// Puts this build's program on the tap of every machine that ran on
+    /// through the worker's restart, as `found` says them: their entries in
+    /// the taps' maps first (made anew empty when a build changed their
+    /// layout), then the program in each tap's pinned link, updated in place
+    /// so that no packet of the machine meets a tap with no program. A tap
+    /// this network set up itself has its program already. A pinned tap that
+    /// no machine found has, or whose entry or link cannot be written, keeps
+    /// the program it had, said as an error: a running machine's tap is
+    /// never left without one.
+    pub fn take_the_taps(&mut self, found: &[FoundTap]) {
+        let pinned = match pinned_in(&self.settings.pins.join(TAPS)) {
+            Ok(pinned) => pinned,
+            Err(error) => {
+                error!(error = %error, "the taps' pins cannot be read: every running machine keeps the program it had");
+                return;
+            }
+        };
+        for pin in pinned {
+            let Some(name) = pin.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if self.tapped.keys().any(|tapped| tapped.as_str() == name) {
+                continue;
+            }
+            let Some(index) = system::index(name) else {
+                continue;
+            };
+            let Some(tap) = found.iter().find(|tap| tap.tap.as_str() == name) else {
+                error!(
+                    tap = name,
+                    index, "no machine found running has this tap: it keeps the program it had"
+                );
+                continue;
+            };
+            if matches!(tap.scope, Scope::Evpn(_)) && !self.connected {
+                error!(
+                    tap = name,
+                    index,
+                    "the tap carries a net of a connected network, whose program the kernel refused: it keeps the program it had"
+                );
+                continue;
+            }
+            if let Err(error) = self.enter_tap(index, tap.scope, tap.address) {
+                error!(tap = name, index, error = %error, "the tap's entry cannot be written: it keeps the program it had");
+                continue;
+            }
+            let program = Program::at_the_tap(tap.scope);
+            match self.update(
+                program,
+                Hook::new(index, TcAttachType::Ingress, Order::Last),
+                &pin,
+            ) {
+                Ok(()) => {
+                    self.tapped.insert(
+                        tap.tap.clone(),
+                        Tapped {
+                            index,
+                            scope: tap.scope,
+                            address: tap.address,
+                        },
+                    );
+                    info!(
+                        tap = name,
+                        index,
+                        program = program.name(),
+                        "the tap of a machine that ran on runs this worker's program"
+                    );
+                }
+                Err(error) => {
+                    error!(tap = name, index, error = %error, "the tap's link cannot take this worker's program: it keeps the program it had");
+                }
+            }
+        }
+        self.share_taps();
+    }
+
+    /// Puts `program` in the link pinned at `pin`, in place: the link is
+    /// opened and left pinned, so that whatever fails, the device keeps the
+    /// program it had.
+    fn update(&mut self, program: Program, hook: Hook, pin: &Path) -> Result<(), Error> {
+        #[cfg(test)]
+        if self.refuse_updates {
+            return Err(Error::Link {
+                path: pin.to_owned(),
+                source: aya::programs::links::LinkError::InvalidLink,
+            });
+        }
+        let link = FdLink::from(PinnedLink::from_pin(pin).map_err(|source| Error::Link {
+            path: pin.to_owned(),
+            source,
+        })?);
+        if !hook.holds(program, &link, pin)? {
+            return Err(Error::NoDevice(format!(
+                "{} is pinned for another device than {}",
+                pin.display(),
+                hook.index
+            )));
+        }
+        let classifier = classifier(&mut self.ebpf, program)?;
+        let failed = |source| Error::Program {
+            name: program.name(),
+            source,
+        };
+        let id = SchedClassifierLink::try_from(link)
+            .map_err(aya::programs::ProgramError::from)
+            .and_then(|link| classifier.attach_to_link(link))
+            .map_err(failed)?;
+        // The pin holds the link: this handle on it is let go, not detached.
+        drop(classifier.take_link(id).map_err(failed)?);
+        Ok(())
+    }
+
+    /// Writes the entry of the tap at `index` for its net's `scope` and
+    /// `address`, and takes away one in the other scope's map.
+    fn enter_tap(&mut self, index: u32, scope: Scope, address: Ipv4Addr) -> Result<(), Error> {
+        match scope {
+            Scope::Cluster => {
+                forget::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS, &index)?;
+            }
+            Scope::Evpn(_) => forget::<u32, maps::Tap>(&mut self.ebpf, names::TAPS, &index)?,
+        }
+        match scope {
+            Scope::Cluster => table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?
+                .insert(
+                    &index,
+                    &maps::Tap {
+                        address: address.octets(),
+                    },
+                    0,
+                )
+                .map_err(|source| Error::Map {
+                    name: names::TAPS,
+                    source,
+                }),
+            Scope::Evpn(vni) => table::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS)?
+                .insert(
+                    &index,
+                    &maps::Scoped {
+                        vni: vni.get(),
+                        address: address.octets(),
+                    },
+                    0,
+                )
+                .map_err(|source| Error::Map {
+                    name: names::SCOPED_TAPS,
+                    source,
+                }),
+        }
     }
 
     /// The tunnel device to the fabric, made and given its program when this
@@ -731,39 +915,7 @@ impl Network {
             Hook::new(index, TcAttachType::Ingress, Order::Last),
             &pin,
         )?;
-        match scope {
-            Scope::Cluster => {
-                forget::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS, &index)?;
-            }
-            Scope::Evpn(_) => forget::<u32, maps::Tap>(&mut self.ebpf, names::TAPS, &index)?,
-        }
-        match scope {
-            Scope::Cluster => table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?
-                .insert(
-                    &index,
-                    &maps::Tap {
-                        address: address.octets(),
-                    },
-                    0,
-                )
-                .map_err(|source| Error::Map {
-                    name: names::TAPS,
-                    source,
-                })?,
-            Scope::Evpn(vni) => table::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS)?
-                .insert(
-                    &index,
-                    &maps::Scoped {
-                        vni: vni.get(),
-                        address: address.octets(),
-                    },
-                    0,
-                )
-                .map_err(|source| Error::Map {
-                    name: names::SCOPED_TAPS,
-                    source,
-                })?,
-        }
+        self.enter_tap(index, scope, address)?;
         self.tapped.insert(
             name.clone(),
             Tapped {
@@ -1119,7 +1271,7 @@ impl Network {
         let (Some(outside), Some(nets)) = (&self.settings.outside, &self.translated) else {
             return Ok(());
         };
-        outside::keep(&outside.card)?;
+        outside::keep(outside)?;
         self.translations += 1;
         outside::translate(nets.iter().copied())
     }
@@ -1907,6 +2059,13 @@ impl Network {
         for name in MAPS.iter().chain(&GONE) {
             unpin(&self.settings.pins.join(name))?;
         }
+        // A single node's maps are the worker's own only when it has no
+        // single node: otherwise they are `single-node down`'s to take.
+        if self.settings.single_node.is_none() {
+            for name in SINGLE_NODE_MAPS {
+                unpin(&self.settings.pins.join(name))?;
+            }
+        }
         for directory in [&taps, &names_pins, &self.settings.pins] {
             std::fs::remove_dir(directory).map_err(|source| Error::File {
                 action: "removing",
@@ -1939,11 +2098,76 @@ fn pinned_meanwhile(error: &MapError) -> bool {
     )
 }
 
-fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error> {
+/// How long a network waits for another to let go of its pin directory, as
+/// the program it replaces ends: an upgrade or a restart of the same node.
+#[cfg(not(test))]
+const PINS_WAIT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const PINS_WAIT: Duration = Duration::from_millis(500);
+
+/// Takes the pin directory, made when it is not there, for this network
+/// alone: two networks over one directory take each other's programs away
+/// with no error (one with no edge detaches the other's). The lock goes with
+/// the process, a crash too. One held by another is waited for a moment, as
+/// the program it replaces ends, and is then refused, naming the directory.
+fn hold_the_pins(pins: &Path) -> Result<std::fs::File, Error> {
+    std::fs::create_dir_all(pins).map_err(|source| Error::File {
+        action: "making",
+        path: pins.to_owned(),
+        source,
+    })?;
+    let directory = std::fs::File::open(pins).map_err(|source| Error::File {
+        action: "opening",
+        path: pins.to_owned(),
+        source,
+    })?;
+    let started = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        // SAFETY: flock takes a descriptor that stays open across the call and touches no memory.
+        let locked = unsafe {
+            libc::flock(
+                std::os::fd::AsRawFd::as_raw_fd(&directory),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+        };
+        if locked == 0 {
+            return Ok(directory);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(Error::File {
+                action: "locking",
+                path: pins.to_owned(),
+                source: error,
+            });
+        }
+        if started.elapsed() >= PINS_WAIT {
+            return Err(Error::PinsHeld {
+                path: pins.to_owned(),
+            });
+        }
+        if !std::mem::replace(&mut said, true) {
+            info!(pins = %pins.display(), "another network holds the pin directory: waited for, as a program it replaces ends");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn load(
+    pins: &Path,
+    object: &[u8],
+    programs: &[Program],
+    single_node: Option<&Path>,
+) -> Result<Ebpf, Error> {
     for name in GONE {
         unpin(&pins.join(name))?;
     }
-    let paths: Vec<(&str, PathBuf)> = MAPS.iter().map(|name| (*name, pins.join(name))).collect();
+    let mut paths: Vec<(&str, PathBuf)> =
+        MAPS.iter().map(|name| (*name, pins.join(name))).collect();
+    for name in SINGLE_NODE_MAPS {
+        paths.push((name, single_node.unwrap_or(pins).join(name)));
+    }
     let mut replaced = Vec::new();
     let mut raced = 0;
     let mut ebpf = loop {
@@ -1960,6 +2184,19 @@ fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error>
                 actual,
             })) if SPEAKERS.contains(&name.as_str()) => {
                 return Err(Error::SpeakersMap {
+                    map: name,
+                    property,
+                    expected,
+                    actual,
+                });
+            }
+            Err(EbpfError::MapError(MapError::IncompatiblePinnedMap {
+                name,
+                property,
+                expected,
+                actual,
+            })) if single_node.is_some() && SINGLE_NODE_MAPS.contains(&name.as_str()) => {
+                return Err(Error::SingleNodeMap {
                     map: name,
                     property,
                     expected,
@@ -2007,7 +2244,7 @@ fn open_edge(pins: &Path, edges: &[Edge], tunnel: u32) -> Result<Ebpf, Error> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     system::look_at_the_tunnel(TUNNEL);
-    let mut edge = load(pins, crate::edge_programs(), &Program::EDGE)?;
+    let mut edge = load(pins, crate::edge_programs(), &Program::EDGE, None)?;
     attach(
         &mut edge,
         Program::BackOut,
@@ -2104,7 +2341,7 @@ fn take_the_edge_away(pins: &Path) -> Result<(), Error> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Order {
+pub(crate) enum Order {
     First,
     Last,
 }
@@ -2119,14 +2356,14 @@ impl Order {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Hook {
+pub(crate) struct Hook {
     index: u32,
     kind: TcAttachType,
     order: Order,
 }
 
 impl Hook {
-    const fn new(index: u32, kind: TcAttachType, order: Order) -> Self {
+    pub(crate) const fn new(index: u32, kind: TcAttachType, order: Order) -> Self {
         Self { index, kind, order }
     }
 
@@ -2173,7 +2410,12 @@ fn pinned(program: Program, hook: Hook, pin: &Path) -> Result<Option<FdLink>, Er
     Ok(None)
 }
 
-fn attach(ebpf: &mut Ebpf, program: Program, hook: Hook, pin: &Path) -> Result<(), Error> {
+pub(crate) fn attach(
+    ebpf: &mut Ebpf,
+    program: Program,
+    hook: Hook,
+    pin: &Path,
+) -> Result<(), Error> {
     let link = pinned(program, hook, pin)?;
     let classifier = classifier(ebpf, program)?;
     let failed = |source| Error::Program {
@@ -2245,7 +2487,7 @@ fn device(netlink: &mut Netlink, name: &str, kind: Kind) -> Result<u32, Error> {
     Ok(index)
 }
 
-fn classifier(ebpf: &mut Ebpf, program: Program) -> Result<&mut SchedClassifier, Error> {
+pub(crate) fn classifier(ebpf: &mut Ebpf, program: Program) -> Result<&mut SchedClassifier, Error> {
     ebpf.program_mut(program.name())
         .ok_or(Error::NoProgram(program.name()))?
         .try_into()

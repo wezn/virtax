@@ -45,7 +45,25 @@ impl Room for FileSystem {
 /// What the local file system keeps free for the worker's own state: 20 GiB or
 /// 2% of it, whichever is more.
 pub fn reserve(total: u64) -> u64 {
+    #[cfg(feature = "testing")]
+    {
+        let set = RESERVE_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed);
+        if set > 0 {
+            return set;
+        }
+    }
     LEAST_RESERVE.max(total / 50)
+}
+
+/// The reserve a test sets in place of the usual, for a test whose local
+/// store is on a file system smaller than the usual reserve; 0 for none.
+#[cfg(feature = "testing")]
+static RESERVE_FOR_TESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sets the reserve every storage server of this process keeps, for tests.
+#[cfg(feature = "testing")]
+pub fn reserve_for_tests(bytes: u64) {
+    RESERVE_FOR_TESTS.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

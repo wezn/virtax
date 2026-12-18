@@ -24,6 +24,15 @@ darwin | linux) ;;
     ;;
 esac
 
+# vx for Linux is built against the GNU C library and needs 2.34 or later (Ubuntu 22.04, Debian 12 and later).
+if [ "$os" = linux ]; then
+    glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')
+    if [ -z "$glibc" ] || [ "$(printf '%s\n' 2.34 "$glibc" | sort -V | head -n 1)" != 2.34 ]; then
+        echo "vx needs the GNU C library 2.34 or later, and this computer has ${glibc:-none that getconf can tell}" >&2
+        exit 1
+    fi
+fi
+
 case "$arch" in
 x86_64 | amd64) arch=x86_64 ;;
 arm64 | aarch64) arch=arm64 ;;

@@ -159,7 +159,12 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
         outside: host
             .outside
             .as_deref()
-            .map(|card| card.parse::<CardName>().map(|card| Outside { card }))
+            .map(|card| {
+                card.parse::<CardName>().map(|card| Outside {
+                    card,
+                    source_ports: None,
+                })
+            })
             .transpose()?,
         edges: host
             .edge
@@ -171,6 +176,7 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
         endpoint: None,
+        single_node: None,
     })
 }
 

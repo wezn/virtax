@@ -16,7 +16,7 @@ x86_64)
     bun_arch=x64
     node_arch=x64
     go_arch=amd64
-    qemu=qemu-system-x86
+    qemu='qemu-system-x86'
     zig_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
     bpf_linker_sha256=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
     bun_sha256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
@@ -27,7 +27,7 @@ aarch64)
     bun_arch=aarch64
     node_arch=arm64
     go_arch=arm64
-    qemu=qemu-system-arm
+    qemu='qemu-system-arm'
     zig_sha256=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
     bpf_linker_sha256=248e25f5c6a7242b054bd8f705470abb7a5a79b2b7c07df347c5d7049b783452
     bun_sha256=baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e
@@ -92,7 +92,7 @@ esac
 say "packages from Ubuntu"
 as_root apt-get update -qq
 as_root apt-get install -y -qq --no-install-recommends \
-    bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex git gnupg golang-go libelf-dev libssl-dev \
+    bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex genisoimage git gnupg golang-go libelf-dev libssl-dev \
     iproute2 linux-headers-generic nftables "$qemu" rpm unzip xz-utils zstd \
     util-linux python3-venv busybox-static file \
     >/dev/null

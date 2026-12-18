@@ -48,6 +48,10 @@ pub(crate) struct ReleaseManifest {
     /// worker gets its module from; none before releases carried one.
     #[serde(default)]
     host_module_deb: Option<String>,
+    /// The GNU C library the release's programs need at the least: the highest version any of them requires of
+    /// it, weak requirements left out; none before releases said it, and then nothing is asked of the host's.
+    #[serde(default)]
+    pub(crate) glibc: Option<String>,
     /// The rules the release's build applies, as its built program says
     /// them; none before releases said it, taken as from the first rules to
     /// rules not known.
@@ -72,6 +76,9 @@ pub(crate) const OWN_EVPN: &str = "own.evpn";
 
 /// The key of a control node's configuration that names what of a fabric no network may name.
 pub(crate) const RESERVED: &str = "common.reserved";
+
+/// The key a release's control node must know before a control node's own part is given `api_listen`.
+pub(crate) const OWN_API_LISTEN: &str = "own.api_listen";
 
 /// A key of the cluster file that a node of an older release refuses: how the
 /// manifest's `knows` names it, what the cluster file sets, and the key as a
@@ -138,6 +145,13 @@ pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
             key: "reserved",
         });
     }
+    if spec.control.iter().any(|node| node.api_listen.is_some()) {
+        keys.push(Strict {
+            knows: OWN_API_LISTEN,
+            sets: "a control node sets api_listen",
+            key: "api_listen",
+        });
+    }
     keys
 }
 
@@ -160,6 +174,32 @@ impl ReleaseManifest {
     }
 }
 
+/// The worker host's check that it has the card the file names as its way to the outside: refused, before anything on
+/// any host is changed, with the cards the host has (its own and virtax's left out) and the one its own traffic leaves
+/// by. A card's other name (an altname) is refused with its own name, the one the worker's rules match it by. The
+/// cards are read under `$sysnet` (the host's /sys/class/net unless a test gives another).
+pub(crate) fn outside_check(name: &str, outside: &str) -> String {
+    format!(
+        r#"outside={outside}
+worker={name}
+net=${{sysnet:-/sys/class/net}}
+if [ ! -e "$net/$outside" ]; then
+    own=$(ip -o link show dev "$outside" 2>/dev/null | awk -F': ' 'NF > 2 {{ sub(/@.*/, "", $2); print $2; exit }}')
+    if [ -n "$own" ]; then
+        echo "worker '$worker' says outside = \"$outside\", another name of the card $own: write $own, the name the worker's rules match the card by" >&2
+        exit 1
+    fi
+    cards=$(ls "$net" | grep -vxE 'lo|virtax-.*|vx-.*' | paste -sd, - | sed 's/,/, /g')
+    leaves=$(ip -4 route show default 2>/dev/null | awk '{{for (i = 1; i < NF; i++) if ($i == "dev") {{ print $(i + 1); exit }}}}')
+    echo "worker '$worker' says outside = \"$outside\", and the host has no such card: it has ${{cards:-none}}; its own traffic leaves by ${{leaves:-no card (it has no default route)}}" >&2
+    exit 1
+fi
+"#,
+        outside = shell_quote(outside),
+        name = shell_quote(name),
+    )
+}
+
 /// The worker's check that the host module can be built on it from the
 /// release's package, the one way a worker gets its module (install-node.sh's
 /// own `module_buildable`), or, for a release that carries no package, its
@@ -174,10 +214,22 @@ exit 1
 "#
         );
     }
-    let functions = ["apt_has", "archive_unanswered", "module_buildable"]
-        .iter()
-        .map(|name| install_node_function(name).unwrap_or_default())
-        .collect::<String>();
+    let functions = [
+        "apt_has",
+        "archive_unanswered",
+        "dnf_has",
+        "dnf_headers",
+        "kernel_new_enough",
+        "module_buildable",
+        "module_buildable_rpm",
+        "no_side_upgrade",
+        "packaging",
+        "side_upgrades",
+        "version_at_least",
+    ]
+    .iter()
+    .map(|name| install_node_function(name).unwrap_or_default())
+    .collect::<String>();
     format!(
         r#"running=$(uname -r)
 version={version}
@@ -287,7 +339,10 @@ pub async fn run(
     drain_timeout: Duration,
     license: Option<&str>,
 ) -> Result<()> {
-    let spec = ClusterSpec::load(cluster_path)?;
+    let mut spec = ClusterSpec::load(cluster_path)?;
+    for warning in spec.example_name_warnings() {
+        println!("virtax-install: warning: {warning}");
+    }
     let state_path = match state_dir {
         Some(path) => path.to_path_buf(),
         None => default_state_dir(cluster_path),
@@ -295,7 +350,7 @@ pub async fn run(
 
     let need_default_ca = spec.cluster.issuers.is_empty();
     let mut state = ClusterState::load_or_init(&state_path, need_default_ca)?;
-    let rendered = render_all(&spec, &state)?;
+    let mut rendered = render_all(&spec, &state)?;
     if let Some(text) = license {
         virtax_license::read_for_any_cluster(text)
             .map_err(|why| crate::failure::Failure::NotTaken { why })?;
@@ -304,12 +359,13 @@ pub async fn run(
     if dry_run {
         print_dry_run(&spec, &state, &rendered);
         println!(
-            "virtax-install: a dry run reaches no host: the hosts were not looked at, and the cluster's rules were not asked, so whether the release can follow them is not known"
+            "virtax-install: a dry run reaches no host: the hosts were not looked at, nor whether each service runs its file's program, and the cluster's rules were not asked, so whether the release can follow them is not known"
         );
         return Ok(());
     }
 
-    let base_url = spec.release.url.trim_end_matches('/');
+    let base_url = spec.release.url.trim_end_matches('/').to_owned();
+    let base_url = base_url.as_str();
     let manifest = fetch_manifest(base_url, &spec.release.version).await?;
     println!(
         "virtax-install: target release {} (the host module built on each worker from {})",
@@ -320,10 +376,30 @@ pub async fn run(
             .unwrap_or("no package: this installer refuses its workers")
     );
 
-    let changes_a_running_cluster = preflight(&spec, &manifest, &state).await?;
+    let (changes_a_running_cluster, hosts, ours) = preflight(&spec, &manifest, &state).await?;
+    if let Some(one) = crate::one_host::look(&spec, &hosts).await? {
+        crate::one_host::place(&mut spec, one)?;
+        spec.validate()?;
+        rendered = render_all(&spec, &state)?;
+        println!(
+            "virtax-install: every node is on one host, a single node: each takes an address of its own from {} (worker {}, ingress {}, control {}); the API is reached at {}",
+            one.range,
+            one.worker(),
+            one.ingress(),
+            one.control(),
+            spec.control
+                .first()
+                .and_then(|node| node.api_listen)
+                .map(|at| at.to_string())
+                .unwrap_or_default()
+        );
+    }
+    let changes_a_running_cluster =
+        first_run_or_lost_key(&spec, &mut state, changes_a_running_cluster, &ours).await?;
     rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
     somewhere_to_move(&spec, &rendered, &manifest.version, &state).await?;
 
+    single_node_files(&spec).await?;
     install_controls(&spec, &rendered, base_url, &manifest.version).await?;
     ensure_operator_key(&spec, &mut state).await?;
 
@@ -483,7 +559,7 @@ async fn preflight(
     spec: &ClusterSpec,
     manifest: &ReleaseManifest,
     state: &ClusterState,
-) -> Result<bool> {
+) -> Result<(bool, BTreeMap<String, String>, Vec<String>)> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
     let mut asked = asking(spec)?;
@@ -510,7 +586,9 @@ async fn preflight(
     for node in &spec.control {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("control");
+        let check = strict_checks("control")
+            + &glibc_check(manifest.glibc.as_deref())
+            + &packages_check("control");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -528,7 +606,12 @@ async fn preflight(
             check.push_str(&links_check(node.at, &endpoint));
             endpoints.insert(name.clone(), endpoint);
         }
-        let strict = strict_checks("worker");
+        if let Some(outside) = &node.outside {
+            check.push_str(&outside_check(&name, outside));
+        }
+        let strict = strict_checks("worker")
+            + &glibc_check(manifest.glibc.as_deref())
+            + &packages_check("worker");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, Some(&check), &strict).await?;
@@ -540,7 +623,9 @@ async fn preflight(
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("ingress");
+        let check = strict_checks("ingress")
+            + &glibc_check(manifest.glibc.as_deref())
+            + &packages_check("ingress");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -552,13 +637,17 @@ async fn preflight(
 
     let mut others = Vec::new();
     let mut running = Vec::new();
+    let mut ours = Vec::new();
     let mut hosts = BTreeMap::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
             Ok(((name, said, asked), host)) => {
                 match judge(&said, &asked.salt, state, asked.authority) {
                     Identity::Other => others.push(name.clone()),
-                    Identity::Same => running.push(installed_release(&said)),
+                    Identity::Same => {
+                        running.push(installed_release(&said));
+                        ours.push(name.clone());
+                    }
                     Identity::Fresh => {}
                 }
                 hosts.insert(name, host);
@@ -567,10 +656,117 @@ async fn preflight(
         }
     }
     failed.extend(endpoints_by_host(&hosts, &endpoints));
+    failed.extend(addresses_by_host(&hosts, &addresses(spec)));
     preflight_refusal(failed)?;
-    not_this_cluster(others)?;
-    Ok(changes_release(&running, &manifest.version))
+    if !others.is_empty() {
+        let leftovers = leftovers_of(spec, &others).await;
+        not_this_cluster(others, leftovers)?;
+    }
+    Ok((changes_release(&running, &manifest.version), hosts, ours))
 }
+
+/// What a run says when the cluster the nodes `ours` run, with the keys of a state that held no API key, has no key
+/// of whoever runs it and no member but its control nodes: a first run made them and stopped before the cluster was
+/// whole.
+pub(crate) fn first_run_left(mut ours: Vec<String>) -> String {
+    ours.sort();
+    ours.dedup();
+    format!(
+        "virtax-install: {} {} this state's keys, and the cluster has no key of whoever runs it and no worker or ingress node: a first run stopped before the cluster was whole, and this run carries it on",
+        ours.join(", "),
+        if ours.len() == 1 { "holds" } else { "hold" }
+    )
+}
+
+/// How the run takes hosts `ours` that run with the keys of a state holding no API key, before it changes anything:
+/// whether it changes a running cluster, as the preflight found (`changes`), or carries a first run on. A first
+/// control node that was installed and never started made no cluster, and the run begins again on its host. One that
+/// ran is asked, as it runs, whether the cluster has a key of whoever runs it and whether it has a member (a worker or
+/// an ingress node). Neither, and a first run stopped before the cluster was whole (a run makes that key before any
+/// other node joins), so no rules are asked. Either, and it is a whole cluster, its key lost, its nodes gone or its
+/// keys all revoked: its rules are asked as any running cluster's. Both readings have a key made through it: the
+/// members are asked with it. A first control node that ran and does not answer is refused: whether the cluster was
+/// ever whole cannot be asked.
+async fn first_run_or_lost_key(
+    spec: &ClusterSpec,
+    state: &mut ClusterState,
+    changes: bool,
+    ours: &[String],
+) -> Result<bool> {
+    if state.api_key.is_some() || ours.is_empty() {
+        return Ok(changes);
+    }
+    let first = spec
+        .control
+        .first()
+        .context("cluster has no control nodes")?;
+    let looked = ssh::run(&first.ssh, CONTROL_STARTED)
+        .await
+        .with_context(|| format!("failed to look at control node '{}'", first.name))?;
+    if looked.stdout.trim() != "started" {
+        println!(
+            "virtax-install: control node '{}' was installed and never started, so it made no cluster: this run begins again on its host",
+            first.name
+        );
+        return Ok(false);
+    }
+    let Ok(keys) = ssh::run(&first.ssh, OPERATOR_KEYS).await else {
+        bail!(
+            "preflight refused the rollout before any node was changed:\n  {}: the state holds no API key, and the control node ran and does not answer now, so whether a first run stopped there or a whole cluster lost its key cannot be asked of it; look at the control node (systemctl status virtax-control on {}) and run up again",
+            first.name,
+            first.ssh
+        );
+    };
+    let none = keys.stdout.trim() == "0";
+    // Both readings need the key: the first run's own step makes it, and a whole cluster's has it made anew.
+    let key = mint_key(first, 30).await?;
+    state.save_api_key(&key)?;
+    if none {
+        let session = ControlSession::connect_leader(&spec.control, &key).await?;
+        let nodes = session.nodes().await;
+        session.close().await;
+        let members: Vec<String> = nodes?
+            .members
+            .iter()
+            .filter_map(|member| {
+                crate::control_api::member_name_and_kind(member).map(|(name, _)| name.to_owned())
+            })
+            .collect();
+        if members.is_empty() {
+            println!("{}", first_run_left(ours.to_vec()));
+            return Ok(false);
+        }
+        println!(
+            "virtax-install: the cluster has no key of whoever runs it but has members ({}): a whole cluster whose keys were all revoked; one is made anew through control node '{}' and saved to {}, and the cluster's rules are asked as any running cluster's",
+            members.join(", "),
+            first.name,
+            state.api_key_path().display()
+        );
+        return Ok(changes);
+    }
+    println!(
+        "virtax-install: the cluster has a key of whoever runs it, lost from the state: one is made anew through control node '{}' and saved to {}, and the cluster's rules are asked as any running cluster's",
+        first.name,
+        state.api_key_path().display()
+    );
+    Ok(changes)
+}
+
+/// Says how many keys of whoever runs the cluster the control node on this host has ever made and still lists, read
+/// as it runs and changing nothing; tried for up to 30 s, and fails when it does not answer.
+const OPERATOR_KEYS: &str = r#"sudo bash -euo pipefail -c '
+for _ in $(seq 1 30); do
+    if keys=$(/usr/local/bin/virtax-control --config /etc/virtax/control.toml keys 2>/dev/null); then
+        printf "%s\n" "$keys" | sed 1d | grep -c . || true
+        exit 0
+    fi
+    sleep 1
+done
+exit 1
+'"#;
+
+/// Says "started" on a control node's host where control ever ran: its data is there.
+const CONTROL_STARTED: &str = "sudo -n sh -c '[ -n \"$(ls -A /var/lib/virtax/control 2>/dev/null)\" ] && echo started || echo never'";
 
 /// Whether a run that installs `version` changes the release of a host
 /// that already runs the cluster, given the release each such host runs
@@ -652,6 +848,10 @@ async fn rules_followed(
 /// machines: they would have nowhere to move, and today's drain would fail only after control was changed. Asked
 /// only of a cluster that runs (the state holds its API key) with one worker in the file, which is a member of it;
 /// a control plane that cannot be reached leaves the question to the drain, as before.
+/// How long the check before any change waits for the control plane to name its leader: a control plane that does
+/// not answer in that time leaves the question to the drain, as it did before, without holding the run up.
+pub(crate) const LEADER_FOR_THE_CHECK: Duration = Duration::from_secs(5);
+
 async fn somewhere_to_move(
     spec: &ClusterSpec,
     rendered: &RenderedCluster,
@@ -665,7 +865,12 @@ async fn somewhere_to_move(
     ) else {
         return Ok(());
     };
-    let Ok(session) = ControlSession::connect_leader(&spec.control, key).await else {
+    let Ok(Ok(session)) = tokio::time::timeout(
+        LEADER_FOR_THE_CHECK,
+        ControlSession::connect_leader(&spec.control, key),
+    )
+    .await
+    else {
         return Ok(());
     };
     let refused = async {
@@ -693,6 +898,34 @@ async fn somewhere_to_move(
         Some(failure) => Err(failure.into()),
         None => Ok(()),
     }
+}
+
+/// The first change of a run, after its last refusal: on a single node, what makes its network is written to its
+/// host before control is installed there; on any other cluster it is removed from every node's host, so that a host
+/// that was a single node is taken back from it as its nodes are installed again (install-node.sh takes the network
+/// off a host without the file).
+async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
+    for (target, env) in crate::one_host::single_node_files(spec) {
+        match env {
+            Some(env) => {
+                ssh::write_root_file(&target, crate::one_host::SINGLE_NODE_ENV, &env, "0644")
+                    .await?;
+            }
+            None => {
+                let removed = ssh::run(
+                    &target,
+                    &format!("sudo rm -fv -- {}", crate::one_host::SINGLE_NODE_ENV),
+                )
+                .await?;
+                if !removed.stdout.trim().is_empty() {
+                    println!(
+                        "virtax-install: {target} is no single node any more: its single node's network is taken off as its nodes are installed"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The higher of the rules answered so far and `rules`: every control node
@@ -785,12 +1018,72 @@ async fn looked_at(name: String, target: &str, asked: Asked) -> Result<(String, 
 
 /// The refusal that names every host running with other keys than the
 /// state's, or none.
-pub(crate) fn not_this_cluster(mut nodes: Vec<String>) -> Result<()> {
+pub(crate) fn not_this_cluster(
+    mut nodes: Vec<String>,
+    leftovers: Vec<crate::failure::Leftovers>,
+) -> Result<()> {
     if nodes.is_empty() {
         return Ok(());
     }
     nodes.sort();
-    Err(crate::failure::Failure::NotThisCluster { nodes }.into())
+    Err(crate::failure::Failure::NotThisCluster { nodes, leftovers }.into())
+}
+
+/// The look at a control node's host that holds another state's keys: what to take off it, one `takeoff` line each,
+/// when all it holds is a first run's that stopped before its control node ever started (no data). A control node
+/// that ran is never named: whether its cluster has a key or a member cannot be asked of it without that cluster's
+/// key, and a cluster that has either is a whole one. It changes nothing.
+pub(crate) const LEFTOVERS_LOOK: &str = r#"set -u
+root=${leftovers_root:-}
+[ -e "$root/etc/virtax/control.toml" ] || exit 0
+[ -z "$(ls -A "$root/var/lib/virtax/control" 2>/dev/null)" ] || exit 0
+for unit in virtax-console virtax-control virtax-ingress virtax-worker virtax-storage virtax-single-node; do
+    [ ! -e "$root/etc/systemd/system/$unit.service" ] ||
+        echo "takeoff the service $unit: sudo systemctl disable --now $unit.service"
+done
+if ls "$root"/etc/systemd/system/virtax-* >/dev/null 2>&1; then
+    echo "takeoff its units: sudo rm -rf /etc/systemd/system/virtax-*.service /etc/systemd/system/virtax-*.service.d && sudo systemctl daemon-reload"
+fi
+programs=""
+for program in virtax-control virtax-console virtax-worker virtax-vmm virtax-ingress; do
+    [ ! -e "$root/usr/local/bin/$program" ] || programs="$programs /usr/local/bin/$program"
+done
+[ -z "$programs" ] || echo "takeoff its programs: sudo rm -f$programs"
+echo "takeoff its configuration, with the other state's keys: sudo rm -rf /etc/virtax"
+[ ! -e "$root/var/lib/virtax" ] || echo "takeoff what it recorded: sudo rm -rf /var/lib/virtax"
+[ ! -d "$root/usr/share/virtax" ] || echo "takeoff its empty /usr/share/virtax: sudo rmdir /usr/share/virtax"
+"#;
+
+/// What [`LEFTOVERS_LOOK`] said, as the things to take off a host.
+pub(crate) fn taken_off(said: &str) -> Vec<String> {
+    said.lines()
+        .filter_map(|line| line.strip_prefix("takeoff "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The leftovers of the control nodes among `others`, the nodes that hold another state's keys, each as its host
+/// says them: none for a host that cannot be read.
+async fn leftovers_of(spec: &ClusterSpec, others: &[String]) -> Vec<crate::failure::Leftovers> {
+    let mut leftovers = Vec::new();
+    for node in spec
+        .control
+        .iter()
+        .filter(|node| others.contains(&node.name))
+    {
+        let Ok(said) = ssh::run_stdin(&node.ssh, "sudo -n sh -s", LEFTOVERS_LOOK.as_bytes()).await
+        else {
+            continue;
+        };
+        let take_off = taken_off(&said.stdout);
+        if !take_off.is_empty() {
+            leftovers.push(crate::failure::Leftovers {
+                node: node.name.clone(),
+                take_off,
+            });
+        }
+    }
+    leftovers
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -956,6 +1249,46 @@ pub(crate) fn a_card_s_name(name: &str) -> bool {
             .any(|ch| ch == '/' || ch == ':' || ch.is_whitespace())
 }
 
+/// Every node of the file and the address it is at, as the file says it.
+pub(crate) fn addresses(spec: &ClusterSpec) -> Vec<(String, String)> {
+    spec.control
+        .iter()
+        .map(|node| (node.name.clone(), node.at.clone()))
+        .chain(
+            spec.worker
+                .iter()
+                .map(|node| (node.name.clone(), node.at.to_string())),
+        )
+        .chain(
+            spec.ingress
+                .iter()
+                .map(|node| (node.name.clone(), node.at.clone())),
+        )
+        .collect()
+}
+
+/// Two nodes at one address that are not on one host, as the hosts themselves tell it, both named: nodes on one
+/// host may share its address.
+pub(crate) fn addresses_by_host(
+    hosts: &BTreeMap<String, String>,
+    addresses: &[(String, String)],
+) -> Vec<String> {
+    let mut refusals = Vec::new();
+    for (index, (name, at)) in addresses.iter().enumerate() {
+        for (other, other_at) in &addresses[index + 1..] {
+            if at == other_at
+                && let (Some(host), Some(other_host)) = (hosts.get(name), hosts.get(other))
+                && host != other_host
+            {
+                refusals.push(format!(
+                    "nodes '{name}' and '{other}' are both at {at} but are not on one host: two hosts cannot be at one address"
+                ));
+            }
+        }
+    }
+    refusals
+}
+
 /// What the hosts the preflight found say against the workers' endpoints, given each node's host
 /// as the host itself tells it: two nodes on one host share its one endpoint, so they may not say
 /// two.
@@ -986,6 +1319,96 @@ pub(crate) fn endpoints_by_host(
     refusals
 }
 
+/// A host's check, before it is changed, that installing the packages a node of `role` needs from its distribution
+/// would bring it no kernel and no newer C library (a run never upgrades a host by the way).
+pub(crate) fn packages_check(role: &str) -> String {
+    let functions = [
+        "packaging",
+        "base_packages",
+        "not_installed",
+        "side_upgrades",
+        "no_side_upgrade",
+    ]
+    .iter()
+    .map(|name| install_node_function(name).unwrap_or_default())
+    .collect::<String>();
+    format!(
+        "{functions}# shellcheck disable=SC2046\nno_side_upgrade $(not_installed $(base_packages {role})) || exit 1\n"
+    )
+}
+
+/// A host's check that its GNU C library is as new as the release's programs need (`needed`, from the release's
+/// manifest), refused in words before any host is changed; nothing for a release that does not say.
+pub(crate) fn glibc_check(needed: Option<&str>) -> String {
+    let Some(needed) = needed else {
+        return String::new();
+    };
+    format!(
+        r#"needed={needed}
+have=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{{print $2}}')
+if [ -z "$have" ]; then
+    echo "this host has no GNU C library that getconf can tell, and virtax's programs need glibc $needed or later" >&2
+    exit 1
+fi
+if [ "$(printf '%s
+' "$needed" "$have" | sort -V | head -n 1)" != "$needed" ]; then
+    echo "this host has glibc $have, and virtax's programs need $needed or later" >&2
+    exit 1
+fi
+"#,
+        needed = shell_quote(needed)
+    )
+}
+
+/// A host's check that it is of a kind the installer knows, as it says of itself (its id, or an id it says it is
+/// like): a distribution of Debian's family (debian or ubuntu) that installs packages with apt and dpkg, or of
+/// Fedora's and RHEL's (fedora or rhel) with dnf and rpm. Any other is refused as not known; the kernel decides the
+/// rest. Read from `$osrelease` (the host's /etc/os-release, else /usr/lib/os-release,
+/// unless a test gives another).
+pub(crate) const DISTRIBUTION_CHECK: &str = r#"if [ -z "${osrelease:-}" ]; then
+    osrelease=/etc/os-release
+    [ -r "$osrelease" ] || [ ! -r /usr/lib/os-release ] || osrelease=/usr/lib/os-release
+fi
+if [ ! -r "$osrelease" ]; then
+    echo "there is no /etc/os-release on this host (nor /usr/lib/os-release) to say which distribution it is: the installer knows Debian's family (Ubuntu, Debian and what is built on them) and Fedora's and RHEL's (Fedora, RHEL and what is built on them)" >&2
+    exit 1
+fi
+os_id=$( [ -r "$osrelease" ] && . "$osrelease" && echo "${ID:-}" || true)
+os_like=$( [ -r "$osrelease" ] && . "$osrelease" && echo "${ID_LIKE:-}" || true)
+family=""
+for word in $os_id $os_like; do
+    case $word in
+    debian | ubuntu) [ -n "$family" ] || family=debian ;;
+    fedora | rhel) [ -n "$family" ] || family=fedora ;;
+    esac
+done
+known="it knows Debian's family (Ubuntu, Debian and what is built on them) and Fedora's and RHEL's (Fedora, RHEL and what is built on them)"
+case $family in
+debian) tools="apt-get dpkg" ;;
+fedora) tools="dnf rpm" ;;
+*)
+    if [ -z "$os_id" ]; then
+        echo "this host does not say which distribution it is ($osrelease names none), which the installer needs: $known" >&2
+    elif [ -z "$os_like" ]; then
+        echo "this host is $os_id, which the installer does not know yet: $known" >&2
+    else
+        named=$(echo $os_like | awk '{ for (i = 1; i <= NF; i++) printf "%s%s", (i == 1 ? "" : (i == NF ? " and " : ", ")), $i }')
+        echo "this host is $os_id, of the family of $named, which the installer does not know yet: $known" >&2
+    fi
+    exit 1
+    ;;
+esac
+for tool in $tools; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        case $family in
+        debian) echo "this host is $os_id, of Debian's family, and has no $tool: the installer installs packages with apt and dpkg" >&2 ;;
+        fedora) echo "this host is $os_id, of Fedora's and RHEL's family, and has no $tool: the installer installs packages with dnf and rpm" >&2 ;;
+        esac
+        exit 1
+    }
+done
+"#;
+
 /// Looks at one host before any is changed; what the host says it is, its machine id and the id
 /// of the boot it runs, so that two nodes on one host are told from the host itself: hosts cloned
 /// with one machine id still run boots of their own. A host that says neither is taken as a host
@@ -999,9 +1422,11 @@ async fn preflight_host(
     let mut script = String::from(
         r#"set -eu
 sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit 1; }
-os_id=$(. /etc/os-release && echo "${ID:-}")
-case "$os_id" in ubuntu|debian) ;; *) echo "unsupported OS: $os_id (need ubuntu or debian)" >&2; exit 1 ;; esac
-command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required" >&2; exit 1; }
+"#,
+    );
+    script.push_str(DISTRIBUTION_CHECK);
+    script.push_str(
+        r#"command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required" >&2; exit 1; }
 "#,
     );
 
@@ -1112,8 +1537,20 @@ async fn ensure_operator_key(spec: &ClusterSpec, state: &mut ClusterState) -> Re
         first.name
     );
 
-    let cmd = r#"sudo bash -euo pipefail -c '
-for _ in $(seq 1 60); do
+    let key = mint_key(first, 60).await?;
+    state.save_api_key(&key)?;
+    println!(
+        "  saved operator API key to {}",
+        state.api_key_path().display()
+    );
+    Ok(())
+}
+
+/// An operator's API key made through control node `first` as it runs, tried for up to `seconds`.
+async fn mint_key(first: &crate::spec::ControlNode, seconds: u32) -> Result<String> {
+    let cmd = format!(
+        r#"sudo bash -euo pipefail -c '
+for _ in $(seq 1 {seconds}); do
     if key=$(/usr/local/bin/virtax-control --config /etc/virtax/control.toml key --name virtax-install 2>/dev/null) && [ -n "$key" ]; then
         printf "%s\n" "$key"
         exit 0
@@ -1122,20 +1559,16 @@ for _ in $(seq 1 60); do
 done
 echo "failed to mint operator API key via virtax-control" >&2
 exit 1
-'"#;
-    let output = ssh::run(&first.ssh, cmd)
+'"#
+    );
+    let output = ssh::run(&first.ssh, &cmd)
         .await
         .with_context(|| format!("failed to mint operator API key on '{}'", first.name))?;
     let key = output.stdout.trim();
     if key.is_empty() {
         bail!("virtax-control returned an empty operator API key");
     }
-    state.save_api_key(key)?;
-    println!(
-        "  saved operator API key to {}",
-        state.api_key_path().display()
-    );
-    Ok(())
+    Ok(key.to_owned())
 }
 
 async fn reconcile_workers(
@@ -1674,19 +2107,30 @@ check_record() {
 }
 check_service() {
     unit=$1
+    program=${2:-}
     if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
         echo "start:$unit inactive"
+    elif [ -n "$program" ] && runs_another "$unit" "$program"; then
+        echo "drain:$unit runs another program than its file in place, $program"
     fi
 }
 "#;
 
+/// The probe's helpers, with install-node.sh's own judgement of whether a service runs its program.
+fn probe_start() -> String {
+    format!(
+        "{PROBE_HELPERS}{}",
+        install_node_function("runs_another").unwrap_or_default()
+    )
+}
+
 #[cfg(test)]
-pub(crate) fn probe_helpers() -> &'static str {
-    PROBE_HELPERS
+pub(crate) fn probe_helpers() -> String {
+    probe_start()
 }
 
 pub(crate) fn control_probe_script(version: &str, files: &RenderedControl) -> String {
-    let mut script = String::from(PROBE_HELPERS);
+    let mut script = probe_start();
     script.push_str(&file_check_snippet(
         "/etc/virtax/control.toml",
         &files.control_toml,
@@ -1706,13 +2150,13 @@ pub(crate) fn control_probe_script(version: &str, files: &RenderedControl) -> St
     script.push_str(
         "[ -x /usr/local/bin/virtax-control ] && [ -x /usr/local/bin/virtax-console ] || echo 'drain:control binaries missing'\n",
     );
-    script.push_str("check_service virtax-control.service\n");
-    script.push_str("check_service virtax-console.service\n");
+    script.push_str("check_service virtax-control.service /usr/local/bin/virtax-control\n");
+    script.push_str("check_service virtax-console.service /usr/local/bin/virtax-console\n");
     script
 }
 
 pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> String {
-    let mut script = String::from(PROBE_HELPERS);
+    let mut script = probe_start();
     script.push_str(&file_check_snippet(
         "/etc/virtax/worker.toml",
         &files.worker_toml,
@@ -1749,8 +2193,8 @@ pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> Stri
         "grep -q '^virtax_host ' /proc/modules || echo 'drain:virtax_host module not loaded'\n",
     );
     script.push_str("mountpoint -q /sys/fs/bpf || echo 'start:/sys/fs/bpf not mounted'\n");
-    script.push_str("check_service virtax-storage.service\n");
-    script.push_str("check_service virtax-worker.service\n");
+    script.push_str("check_service virtax-storage.service /usr/local/bin/virtax-worker\n");
+    script.push_str("check_service virtax-worker.service /usr/local/bin/virtax-worker\n");
     script.push_str(&endpoint_probe(files));
     script
 }
@@ -1791,12 +2235,12 @@ pub(crate) fn endpoint_probe(files: &RenderedWorker) -> String {
         shell_quote(&at.to_string()),
         shell_quote(&endpoint.address.to_string()),
     ));
-    script.push_str("check_service virtax-speaker.service\n");
+    script.push_str("check_service virtax-speaker.service /usr/local/bin/virtax-worker\n");
     script
 }
 
 pub(crate) fn ingress_probe_script(version: &str, files: &RenderedIngress) -> String {
-    let mut script = String::from(PROBE_HELPERS);
+    let mut script = probe_start();
     script.push_str(&file_check_snippet(
         "/etc/virtax/ingress.toml",
         &files.ingress_toml,
@@ -1816,7 +2260,7 @@ pub(crate) fn ingress_probe_script(version: &str, files: &RenderedIngress) -> St
     script
         .push_str("[ -x /usr/local/bin/virtax-ingress ] || echo 'drain:ingress binary missing'\n");
     script.push_str("mountpoint -q /sys/fs/bpf || echo 'start:/sys/fs/bpf not mounted'\n");
-    script.push_str("check_service virtax-ingress.service\n");
+    script.push_str("check_service virtax-ingress.service /usr/local/bin/virtax-ingress\n");
     script
 }
 
@@ -1898,7 +2342,10 @@ fn print_summary(
     println!("  state directory: {}", state.dir().display());
     println!("  operator API key: {}", state.api_key_path().display());
     if let Some(first) = spec.control.first() {
-        println!("  control API: {}:{}", first.at, virtax_control_api::PORT);
+        match first.api_listen_addr() {
+            Ok(api) => println!("  control API for callers: {api}"),
+            Err(_) => println!("  control API: {}:{}", first.at, virtax_control_api::PORT),
+        }
         if let Ok(console_addr) = first.console_listen_addr() {
             println!("  web console: http://{console_addr}");
         }

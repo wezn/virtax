@@ -20,6 +20,7 @@ mod egress;
 mod fabric;
 mod from_other_hosts;
 mod from_this_host;
+mod hairpin;
 mod machine;
 mod maps;
 mod names;

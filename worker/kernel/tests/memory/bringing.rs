@@ -108,7 +108,7 @@ fn handed_in(
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_layer_handed_in_by_several_writers_holds_what_one_writer_hands_in() {
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let run = std::process::id();
     let size = 64 * MIB;
@@ -182,7 +182,7 @@ fn in_memory(control: &Control) -> u64 {
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_hand_in_that_fails_or_is_cut_off_leaves_no_layer_to_run_on_and_no_stray_bytes() {
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let run = std::process::id();
     let name = layer(&format!("cut-off-{run}"));
@@ -279,7 +279,7 @@ fn a_hand_in_that_fails_or_is_cut_off_leaves_no_layer_to_run_on_and_no_stray_byt
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_layer_is_handed_in_faster_by_more_writers() {
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let run = std::process::id();
     let size = (free_memory() / 3).min(1024 * MIB) / MIB * MIB;
@@ -404,7 +404,7 @@ impl Drop for Faulting {
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_write_that_faults_in_the_middle_of_a_page_lays_only_the_pages_copied_whole() {
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let name = layer(&format!("mid-page-{}", std::process::id()));
     control
@@ -488,7 +488,7 @@ fn a_write_that_faults_in_the_middle_of_a_page_lays_only_the_pages_copied_whole(
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_hand_in_tried_again_over_the_pages_laid_holds_every_page_once() {
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let name = layer(&format!("again-{}", std::process::id()));
     let size = 16 * MIB;
@@ -551,7 +551,7 @@ fn a_hand_in_tried_again_over_the_pages_laid_holds_every_page_once() {
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_layer_forgotten_during_its_hand_in_gives_every_page_back_when_the_hand_in_ends() {
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let name = layer(&format!("forgotten-{}", std::process::id()));
     let size = 8 * MIB;
@@ -592,7 +592,7 @@ fn a_layer_forgotten_during_its_hand_in_gives_every_page_back_when_the_hand_in_e
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_hand_in_over_pages_put_away_lays_every_page_and_gives_each_slot_back() {
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let name = layer(&format!("put-away-{}", std::process::id()));
     let size = 32 * MIB;
@@ -675,7 +675,7 @@ fn a_hand_in_over_pages_put_away_lays_every_page_and_gives_each_slot_back() {
 #[ignore = "needs root and the host module loaded"]
 fn a_hand_in_over_pages_whose_batch_fails_gives_each_slot_back_once() {
     crate::away::test_hooks();
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let name = layer(&format!("put-away-held-{}", std::process::id()));
     let size = 32 * MIB;

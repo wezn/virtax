@@ -73,3 +73,38 @@ fn machines_with_another_worker_to_move_to_are_moved_as_before() {
         );
     }
 }
+
+/// The run's steps, in the order `run` takes them: the hosts are looked at, the cluster's rules asked and the only
+/// worker's machines counted, each before the first step that changes a host, the control nodes' install.
+#[test]
+fn a_refused_run_is_refused_before_the_first_step_that_changes_a_host() {
+    let up = include_str!("up.rs");
+    let run = &up[up.find("pub async fn run(").expect("run")..];
+    let run = &run[..run.find("\n}\n").expect("run ends")];
+    let at = |step: &str| {
+        run.find(step)
+            .unwrap_or_else(|| panic!("run takes the step {step}"))
+    };
+    let first_change = at("install_controls(");
+    for check in ["preflight(", "rules_followed(", "somewhere_to_move("] {
+        assert!(
+            at(check) < first_change,
+            "{check} comes before any host is changed"
+        );
+    }
+    for change in [
+        "ensure_operator_key(",
+        "reconcile_workers(",
+        "reconcile_ingress(",
+    ] {
+        assert!(
+            at(change) > first_change,
+            "{change} changes hosts after the checks"
+        );
+    }
+}
+
+#[test]
+fn the_check_waits_for_a_leader_seconds_not_a_minute() {
+    assert!(crate::up::LEADER_FOR_THE_CHECK <= std::time::Duration::from_secs(5));
+}

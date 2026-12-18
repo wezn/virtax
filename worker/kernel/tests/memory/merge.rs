@@ -48,7 +48,7 @@ fn reads_as_written(mapping: &Mapping) -> u64 {
 #[ignore = "needs root and the host module loaded"]
 fn merged_layers_give_every_byte_they_gave_to_the_machine_and_to_a_new_region() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (region, mapping) = layered(&control, &format!("merge-{run}"));
     let before = shared(&region);
     assert_eq!(before.len(), 4);
@@ -104,7 +104,7 @@ fn merged_layers_give_every_byte_they_gave_to_the_machine_and_to_a_new_region() 
 #[ignore = "needs root and the host module loaded"]
 fn a_merge_names_what_is_wrong_with_it() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (region, mapping) = layered(&control, &format!("merge-wrong-{run}"));
     let layers = shared(&region);
     let name = |label: &str| MemoryLayerName::try_from(format!("{label}-{run}").as_str()).unwrap();

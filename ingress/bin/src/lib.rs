@@ -7,6 +7,7 @@ mod metered;
 pub mod proxy;
 pub mod public;
 pub mod report;
+pub mod single_node;
 pub mod state;
 
 use std::net::SocketAddr;
@@ -27,6 +28,10 @@ pub struct Flags {
     pub state: Option<PathBuf>,
     pub fake_init: Option<PathBuf>,
     pub edge: Vec<String>,
+    /// Where the packet programs pin their maps and links.
+    pub pins: PathBuf,
+    /// A single node's pins, whose set of ports this node keeps.
+    pub single_node_pins: Option<PathBuf>,
 }
 
 pub async fn run(flags: Flags) -> anyhow::Result<()> {
@@ -77,11 +82,13 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
                 &this,
                 addresses.as_str(),
                 cards,
+                flags.pins.clone(),
                 &answered_from,
                 &largest_segments,
             )?,
             own.name.clone(),
             ingress.dns.as_ref().map(|dns| dns.address),
+            flags.single_node_pins.clone(),
             learned.clone(),
             stop.clone(),
         )?),

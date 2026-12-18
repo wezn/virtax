@@ -10,13 +10,25 @@ use crate::{CardName, Error};
 
 const TABLE: &str = "ip virtax-net";
 
-pub(crate) fn keep(card: &CardName) -> Result<(), Error> {
+pub(crate) fn keep(outside: &crate::Outside) -> Result<(), Error> {
+    let card = &outside.card;
+    // nft maps ports only after a transport is matched: TCP and UDP take
+    // their source ports from the span, the rest is translated plainly.
+    let within = match &outside.source_ports {
+        Some(ports) => format!(
+            "add rule {TABLE} out oifname \"{card}\" ip saddr @nets meta l4proto {{ tcp, udp }} masquerade to :{}-{}\n",
+            ports.start(),
+            ports.end()
+        ),
+        None => String::new(),
+    };
     nft(&format!(
         "table {TABLE} {{\n\
          \tset nets {{ type ipv4_addr; }}\n\
          \tchain out {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
          }}\n\
          flush chain {TABLE} out\n\
+         {within}\
          add rule {TABLE} out oifname \"{card}\" ip saddr @nets masquerade\n"
     ))
 }

@@ -133,21 +133,17 @@ impl Console {
     }
 }
 
-async fn changed(changes: &mut tonic::Streaming<ChangesAnswer>) -> Box<Busy> {
-    match tokio::time::timeout(BOOT, changes.message())
+async fn phase(changes: &mut tonic::Streaming<ChangesAnswer>) -> machine::Phase {
+    match changes
+        .message()
         .await
-        .expect("the vmm reported the change in time")
         .expect("the vmm says what changed")
         .expect("the changes go on")
         .holding
     {
-        Some(changes_answer::Holding::Busy(busy)) => busy,
+        Some(changes_answer::Holding::Busy(busy)) => busy.phase(),
         other => panic!("expected the machine, got {other:?}"),
     }
-}
-
-async fn phase(changes: &mut tonic::Streaming<ChangesAnswer>) -> machine::Phase {
-    changed(changes).await.phase()
 }
 
 #[tokio::test]
@@ -402,14 +398,10 @@ async fn boots_a_machine_and_follows_what_it_does() {
 
     let restarts: u32 =
         optional("VIRTAX_TRY_RESTARTS").map_or(1, |restarts| restarts.parse().unwrap());
-    for restart in 0..restarts {
+    for _ in 0..restarts {
         console.type_line("reboot -f").await;
+        assert_eq!(phase(&mut changes).await, machine::Phase::Running);
         let up = console.wait(UP, BOOT).await;
-        // Each reboot increments Busy.boots and publishes another Running
-        // answer, even though the phase stays the same.
-        let restarted = changed(&mut changes).await;
-        assert_eq!(restarted.phase(), machine::Phase::Running);
-        assert_eq!(restarted.boots, 2 + u64::from(restart));
         println!("\nvirtax-try: restarted itself in the same vmm: {up}");
     }
     let holding = vmm

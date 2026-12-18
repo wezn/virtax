@@ -16,7 +16,17 @@ const CONSOLE_UNIT: &str = include_str!("../node/systemd/virtax-console.service"
 
 #[test]
 fn example_cluster_spec_validates_and_renders_valid_virtax_configs() {
-    let spec = ClusterSpec::parse(EXAMPLE).expect("example cluster.toml should be valid");
+    // The starter's DNS line, as a person who gives the ingress node a name of their own uncomments it.
+    let with_dns = EXAMPLE.replacen(
+        "# dns = { address = \"203.0.113.11\", name = \"ns1.example.com\" }",
+        "dns = { address = \"203.0.113.11\", name = \"ns1.cluster.internal\" }",
+        1,
+    );
+    assert_ne!(
+        with_dns, EXAMPLE,
+        "the starter shows the DNS line, commented"
+    );
+    let spec = ClusterSpec::parse(&with_dns).expect("example cluster.toml should be valid");
     let temp = TempDir::new().expect("temp dir");
     let state = ClusterState::load_or_init(temp.path(), spec.cluster.issuers.is_empty())
         .expect("init state");
@@ -881,7 +891,7 @@ at = "10.0.0.1"
 
     let missing_api_issuer = r#"
 [cluster.api]
-hostname = "api.example.com"
+hostname = "api.cluster.internal"
 issuer = "nonexistent"
 
 [[control]]

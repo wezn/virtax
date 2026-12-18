@@ -553,7 +553,7 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
 
 fn given_back_once(last: Last) {
     crate::away::test_hooks();
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let reached = (1..=4).any(|attempt| tried(&control, &storage, last, attempt));
     assert!(

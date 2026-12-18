@@ -238,7 +238,11 @@ say "packaging virtax, the Rust SDK"
 say "writing manifest.json and SHA256SUMS"
 # The branch the build is made from (main for a release; a preview's own branch, which its version names).
 source_ref=$("$here/preview" source-ref "$version" "${VIRTAX_SOURCE_REF:-$(git rev-parse --abbrev-ref HEAD)}")
-VIRTAX_LINUX_ARCH=$arch VIRTAX_APPLIES=$applies "$here/manifest" "$out/manifest.json" "$version" "$commit" "$source_ref" "$cluster" \
+# The C library every node's host needs at the least, read from the programs themselves.
+glibc=$("$here/glibc-needed" "${server_stage:?}"/bin/*)
+[ -n "$glibc" ] || { echo "release: the programs say no version of the C library they need" >&2; exit 1; }
+say "the programs need glibc $glibc or later"
+VIRTAX_LINUX_ARCH=$arch VIRTAX_GLIBC=$glibc VIRTAX_APPLIES=$applies "$here/manifest" "$out/manifest.json" "$version" "$commit" "$source_ref" "$cluster" \
     "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb"
 
 (

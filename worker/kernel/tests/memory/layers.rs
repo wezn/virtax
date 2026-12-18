@@ -1,6 +1,6 @@
 use virtax_host_module::{
-    Control, CreateFailure, ExportFailure, FreezeFailure, LayerExists, Memory, NoSuchLayer,
-    NoSuchRegion, PAGE, RegionName, Under,
+    CreateFailure, ExportFailure, FreezeFailure, LayerExists, Memory, NoSuchLayer, NoSuchRegion,
+    PAGE, RegionName, Under,
 };
 use virtax_machine::{Bytes, HostFile};
 
@@ -18,7 +18,7 @@ fn layers_share_reads_and_keep_writes_apart() {
     let base_path = directory.join(format!("virtax-base-{run}"));
     let base: Vec<u8> = (0..PAGES).flat_map(base_page).collect();
     std::fs::write(&base_path, &base).unwrap();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
 
     let base_layer = layer(&format!("base-{run}"));
     let base_file = HostFile::from(base_path.clone());
@@ -260,7 +260,7 @@ fn layers_share_reads_and_keep_writes_apart() {
 #[ignore = "needs root and the host module loaded"]
 fn chains_three_and_four_deep_read_through_every_layer() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let base = Base::imported(&control, "deep", PAGES);
     let (first, writes) = mapped(
         &control,

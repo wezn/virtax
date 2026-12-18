@@ -38,6 +38,90 @@ fn own(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Vec<(IpAddr, u16, P
     hosts.chain(listener).chain(gateways).collect()
 }
 
+/// The ports a single node's host hands across into this node's namespace:
+/// every public port the routes carry, and what this node serves itself on
+/// the addresses it holds (80 and 443 where they carry hosts, the DNS
+/// listener, its gateways). Every other port of the address is the host's.
+pub fn handed(
+    view: &View,
+    node: &NodeName,
+    dns: Option<IpAddr>,
+    routes: &Routes,
+) -> Vec<(Transport, u16)> {
+    let held: std::collections::BTreeSet<IpAddr> =
+        view.held_by(node).map(|(address, _)| address).collect();
+    let mut handed: Vec<(Transport, u16)> = routes
+        .public
+        .iter()
+        .map(|port| (port.protocol, port.port))
+        .chain(
+            own(view, node, dns)
+                .into_iter()
+                .filter(|(address, _, _)| held.contains(address) || Some(*address) == dns)
+                .map(|(_, port, protocol)| {
+                    let transport = match protocol {
+                        Protocol::Tcp => Transport::Tcp,
+                        Protocol::Udp => Transport::Udp,
+                    };
+                    (transport, port)
+                }),
+        )
+        .collect();
+    handed.sort_unstable_by_key(|(transport, port)| (matches!(transport, Transport::Udp), *port));
+    handed.dedup();
+    handed
+}
+
+/// The set of a single node's host, kept from this node's own namespace:
+/// opened when the host has made it, and opened again after a failure.
+struct SingleNodeSet {
+    pins: PathBuf,
+    ports: Option<virtax_network::SingleNodePorts>,
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    /// Before the packet programs stop carrying them: what is no longer
+    /// handed across is taken out first, so that no caller meets a reset.
+    TakeOut,
+    /// Once the packet programs carry them: what is new is put in.
+    PutIn,
+}
+
+impl SingleNodeSet {
+    fn change(&mut self, change: Change, handed: &[(Transport, u16)]) {
+        if self.ports.is_none() {
+            match virtax_network::SingleNodePorts::open(&self.pins) {
+                Ok(ports) => self.ports = Some(ports),
+                Err(error) => {
+                    tracing::warn!(%error, pins = %self.pins.display(), "the single node's set of ports is not there yet: what arrives for a port is the host's until it is");
+                    return;
+                }
+            }
+        }
+        let Some(ports) = self.ports.as_mut() else {
+            return;
+        };
+        let changed = match change {
+            Change::TakeOut => ports.take_out(handed),
+            Change::PutIn => ports.put_in(handed),
+        };
+        match changed {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(
+                count,
+                taken_out = matches!(change, Change::TakeOut),
+                ports = handed.len(),
+                "the single node's set of ports follows the ports this node has"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "the single node's set of ports is not kept: it is opened again at the next change");
+                self.ports = None;
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Unopened {
     #[error("this node's address {0} is not an IPv4 address")]
@@ -68,6 +152,7 @@ pub fn settings(
     this: &str,
     addresses: &str,
     cards: Vec<CardName>,
+    pins: PathBuf,
     answered_from: &[String],
     largest_segments: &[(String, u16)],
 ) -> Result<Settings, Unopened> {
@@ -89,12 +174,13 @@ pub fn settings(
         mtu: MTU,
         name_servers: Vec::new(),
         underlay: this,
-        pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
+        pins,
         outside: None,
         edges: cards.into_iter().map(|card| Edge { card }).collect(),
         answered_from: v4,
         largest_segments: segments,
         endpoint: None,
+        single_node: None,
     })
 }
 
@@ -219,23 +305,42 @@ pub fn serve(
     settings: Settings,
     node: NodeName,
     dns: Option<IpAddr>,
+    single_node: Option<PathBuf>,
     mut learned: Learned,
     stop: CancellationToken,
 ) -> Result<std::thread::JoinHandle<()>, Unopened> {
     let mut network = virtax_network::Network::open(settings)?;
+    let mut single_node = single_node.map(|pins| SingleNodeSet { pins, ports: None });
     let runtime = tokio::runtime::Handle::current();
     Ok(std::thread::spawn(move || {
         loop {
             let view = learned.borrow_and_update().clone();
             let routes = routes(&view, &node, dns);
-            match network.apply(&routes) {
-                Ok(()) => tracing::info!(
-                    public = routes.public.len(),
-                    nets = routes.nets.len(),
-                    hosts = routes.hosts.len(),
-                    "the packet programs carry the public ports"
-                ),
-                Err(error) => tracing::warn!(%error, "the packet programs keep what they had"),
+            // Until this node has heard the cluster at all its view is empty:
+            // the set the host keeps from an earlier run is left as it is,
+            // not emptied and filled again.
+            let mut set = single_node.as_mut().filter(|_| view.at > 0);
+            let given = set.is_some().then(|| handed(&view, &node, dns, &routes));
+            if let (Some(set), Some(given)) = (set.as_mut(), given.as_deref()) {
+                set.change(Change::TakeOut, given);
+            }
+            let applied = match network.apply(&routes) {
+                Ok(()) => {
+                    tracing::info!(
+                        public = routes.public.len(),
+                        nets = routes.nets.len(),
+                        hosts = routes.hosts.len(),
+                        "the packet programs carry the public ports"
+                    );
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the packet programs keep what they had");
+                    false
+                }
+            };
+            if let (true, Some(set), Some(given)) = (applied, set, given.as_deref()) {
+                set.change(Change::PutIn, given);
             }
             let next = loop {
                 let woken = runtime.block_on(async {
@@ -267,6 +372,101 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The packet programs pin under the directory given: an ingress node
+    /// beside a worker on one host keeps its maps and links apart.
+    #[test]
+    fn the_network_pins_where_it_is_told() {
+        let pins = PathBuf::from("/sys/fs/bpf/virtax-ingress");
+        let settings = settings(
+            "10.255.255.250",
+            "10.64.0.0/10",
+            vec!["vx-ing0".parse().unwrap()],
+            pins.clone(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(settings.pins, pins);
+    }
+
+    const ONE_NODE: &str = r#"
+        at = 3
+
+        [[ranges]]
+        name = "single"
+        use = "ports"
+        blocks = ["203.0.113.10/32"]
+        held = [{ address = "203.0.113.10", by = "ingress-0" }]
+
+        [[ranges]]
+        name = "web"
+        use = "hosts"
+        blocks = ["203.0.113.10/32"]
+        held = [{ address = "203.0.113.10", by = "ingress-0" }]
+
+        [[ranges]]
+        name = "elsewhere"
+        use = "ports"
+        blocks = ["198.51.100.7/32"]
+        held = [{ address = "198.51.100.7", by = "ingress-1" }]
+
+        [[workers]]
+        name = "worker-0"
+        at = "10.255.255.249"
+
+        [[machines]]
+        id = "mch_1"
+        on = "worker-0"
+        phase = "running"
+        nets = [{ name = "eth0", network = "net_1", address = "10.64.0.2" }]
+
+        [[ports]]
+        address = "203.0.113.10"
+        port = 30000
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 80 }
+
+        [[ports]]
+        address = "203.0.113.10"
+        port = 30001
+        protocol = "udp"
+        to = { machine = "mch_1", net = "eth0", port = 53 }
+
+        [[ports]]
+        address = "198.51.100.7"
+        port = 31000
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 81 }
+    "#;
+
+    /// A single node's host hands across the node's public ports, 80 and
+    /// 443 where its address carries hosts, and its DNS listener's port;
+    /// a port held by another node is not this host's to hand.
+    #[test]
+    fn the_host_hands_across_what_this_node_has_on_its_addresses() {
+        let view: View = toml::from_str(ONE_NODE).unwrap();
+        let node = NodeName::from("ingress-0".to_owned());
+        let dns = Some("203.0.113.10".parse().unwrap());
+        let routes = routes(&view, &node, dns);
+        assert_eq!(
+            handed(&view, &node, dns, &routes),
+            vec![
+                (Transport::Tcp, 53),
+                (Transport::Tcp, 80),
+                (Transport::Tcp, 443),
+                (Transport::Tcp, 30_000),
+                (Transport::Udp, 53),
+                (Transport::Udp, 30_001),
+            ]
+        );
+        assert!(
+            handed(&view, &node, None, &routes)
+                .iter()
+                .all(|(_, port)| *port != 53),
+            "no DNS listener, no 53"
+        );
+    }
 
     const VIEW: &str = r#"
         at = 12
@@ -462,7 +662,15 @@ mod tests {
             .iter()
             .map(|card| card.parse().unwrap())
             .collect();
-        let settings = settings("10.20.63.11", "10.64.0.0/10", cards.clone(), &[], &[]).unwrap();
+        let settings = settings(
+            "10.20.63.11",
+            "10.64.0.0/10",
+            cards.clone(),
+            PathBuf::from(virtax_network::PIN_DIRECTORY),
+            &[],
+            &[],
+        )
+        .unwrap();
         assert_eq!(
             settings
                 .edges

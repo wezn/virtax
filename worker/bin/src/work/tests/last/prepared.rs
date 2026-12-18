@@ -1380,6 +1380,7 @@ fn on_a_real_network(between: impl FnOnce(&str) + Send) -> String {
                     answered_from: Vec::new(),
                     largest_segments: Vec::new(),
                     endpoint: None,
+                    single_node: None,
                 })
                 .expect("the network opens");
                 let network = Arc::new(Mutex::new(network));

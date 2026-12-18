@@ -407,14 +407,18 @@ fn a_link_taken_down_and_up_says_its_carrier_again_when_it_begins_again() {
     if !namespaced("a_link_taken_down_and_up_says_its_carrier_again_when_it_begins_again") {
         return;
     }
-    let (tid, go, _right) = speaker_elsewhere("right", settings(12, 90));
+    let (tid, go, mut right) = speaker_elsewhere("right", settings(12, 90));
     cabled(tid);
     let _ = go.send(());
     runtime().block_on(async {
         let (mut left, _carried) = speaker("left", settings(11, 90));
+        // Both ends open at once, and the collision may end the first session a moment
+        // after it is up: only once that has settled is the next session that ends the
+        // link's doing. Taken down and up again within it, the link would be back before
+        // its task looked, rightly saying nothing.
         assert!(
-            until(&mut left, Duration::from_secs(20), is_up).await,
-            "left up"
+            settle(&mut left, &mut right).await,
+            "the two ends settle on one session"
         );
         run_here("ip", &["link", "set", "left", "down"]);
         assert!(

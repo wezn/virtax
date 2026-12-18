@@ -526,11 +526,19 @@ impl Link {
         let _ = self.identity.set(identity);
     }
 
-    /// The store is no longer new: the Sizes told again on a new link says
-    /// so.
+    /// The store is no longer new: the Sizes says so, told again at once on
+    /// this conversation, and on every new one.
     pub fn store_known(&self) {
-        if let Some(sizes) = self.state().said.sizes.as_mut() {
-            sizes.fresh = false;
+        let mut state = self.state();
+        let Some(sizes) = state.said.sizes.as_mut() else {
+            return;
+        };
+        sizes.fresh = false;
+        let told = sizes.clone();
+        if let Some(talk) = &state.talk {
+            let _ = talk.out.send(Ok(telling(crate::Told {
+                told: Some(crate::told::Told::Sizes(told)),
+            })));
         }
     }
 
@@ -547,6 +555,7 @@ impl Link {
                 .map(|identity| identity.id())
                 .unwrap_or_default(),
             fresh: self.identity.get().is_some_and(|identity| identity.fresh()),
+            answers_known_store: true,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());

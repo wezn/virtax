@@ -19,6 +19,51 @@ pub const LARGEST_SEGMENT: u16 = MTU - 40;
 
 pub const PIN_DIRECTORY: &str = "/sys/fs/bpf/virtax-net";
 
+/// Where a single node's host pins its two programs and their maps: the
+/// card's, which hands the ports the ingress node has across into its
+/// namespace, and the veth's, which sends what it answers out of the card.
+pub const SINGLE_NODE_PIN_DIRECTORY: &str = "/sys/fs/bpf/virtax-single-node";
+
+/// What the host's programs are told: the public address, the host's end of
+/// the veth (whose peer is the ingress node's), the card, and the hardware
+/// address of the ingress node's end, which a packet handed across is given.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SingleNodeConfig {
+    pub address: Address,
+    pub veth: u32,
+    pub card: u32,
+    pub peer: Hardware,
+    pub _pad: [u8; 2],
+    /// How many of `given` and of `added` are said.
+    pub spans: u32,
+    pub added_spans: u32,
+    /// The range's spans of ports: the only ports, with the node's own 53, 80
+    /// and 443, that the host hands across; the rest are the host's whatever
+    /// the cluster gives out.
+    pub given: [PortSpan; MOST_SPANS],
+    /// What `single-node up` added to the host's reserved ports, and so what
+    /// `single-node down` takes out again: what the operator reserved before
+    /// stays.
+    pub added: [PortSpan; MOST_SPANS],
+}
+
+/// The most spans a single node's range, or what `up` reserved of it, has.
+pub const MOST_SPANS: usize = 32;
+
+/// A span of ports, both ends in it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortSpan {
+    pub low: u16,
+    pub high: u16,
+}
+
+/// The key of a port the host hands across: its protocol and its number.
+pub const fn single_node_port(protocol: u8, port: u16) -> u32 {
+    (protocol as u32) << 16 | port as u32
+}
+
 pub type Address = [u8; 4];
 pub type Hardware = [u8; 6];
 
@@ -308,6 +353,8 @@ pub mod flags {
 }
 
 pub mod names {
+    pub const SINGLE_NODE_CONFIG: &str = "VIRTAX_SINGLE_NODE_CONFIG";
+    pub const SINGLE_NODE_PORTS: &str = "VIRTAX_SINGLE_NODE_PORTS";
     pub const NETS: &str = "VIRTAX_NETS";
     pub const TAPS: &str = "VIRTAX_TAPS";
     pub const HOSTS: &str = "VIRTAX_HOSTS";
@@ -397,6 +444,8 @@ pub mod most {
     pub const SCOPES: u32 = 4_096;
     pub const RANGES: u32 = 4_096;
     pub const NAMES_DEVICES: u32 = 4_096;
+    /// Every port of both protocols a single node's address may give out.
+    pub const SINGLE_NODE_PORTS: u32 = 131_072;
 }
 
 pub mod reason {
@@ -460,6 +509,13 @@ pub mod reason {
     /// What left a device for names was no answer from the gateway to a net
     /// of its routed network on this worker.
     pub const NOT_AN_ANSWER: u32 = 28;
+    /// A machine's packet for a single node's public address, handed across
+    /// into the ingress node's namespace as a caller's from outside: no drop,
+    /// counted with them so that the hairpin shows beside its refusals.
+    pub const HANDED_ACROSS: u32 = 29;
+    /// A machine's packet for a single node's public address its egress
+    /// rules do not let out.
+    pub const NOT_HANDED_ACROSS: u32 = 30;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 32;
 
@@ -505,6 +561,8 @@ pub mod reason {
             NOT_AN_ENDPOINT => "not-a-far-endpoint",
             NO_NAMES => "no-names-for-the-routed-network",
             NOT_AN_ANSWER => "not-an-answer-of-names",
+            HANDED_ACROSS => "handed-across",
+            NOT_HANDED_ACROSS => "not-handed-across",
             _ => "other",
         }
     }
@@ -526,7 +584,7 @@ pub struct Trace {
 mod user {
     use super::{
         Back, Blocks, Config, Egress, Fabric, FlowKey, Host, Left, Net, PortKey, Public, Range,
-        Scoped, Tap, Through, Trace,
+        Scoped, SingleNodeConfig, Tap, Through, Trace,
     };
 
     macro_rules! pod {
@@ -537,7 +595,22 @@ mod user {
     }
 
     pod!(
-        Net, Tap, Host, PortKey, FlowKey, Through, Left, Public, Back, Egress, Config, Trace,
-        Blocks, Scoped, Fabric, Range
+        Net,
+        Tap,
+        Host,
+        PortKey,
+        FlowKey,
+        Through,
+        Left,
+        Public,
+        Back,
+        Egress,
+        Config,
+        Trace,
+        Blocks,
+        Scoped,
+        Fabric,
+        Range,
+        SingleNodeConfig
     );
 }

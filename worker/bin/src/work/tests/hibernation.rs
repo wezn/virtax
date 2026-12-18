@@ -419,6 +419,9 @@ struct Between {
     /// when 0) late.
     warm_late: Arc<AtomicUsize>,
     warm_late_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// While set, the worker's KnownStore, and all it says after it, waits
+    /// here: the window in which the worker's KnownStore is on its way.
+    known_held: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn take_one(count: &AtomicUsize) -> bool {
@@ -443,6 +446,7 @@ impl StorageLink for Between {
             .await?
             .into_inner();
         let (refusing, tampering) = (Arc::clone(&self.refusing), Arc::clone(&self.tampering));
+        let known_held = Arc::clone(&self.known_held);
         let refused = to_worker.clone();
         // The conversation ends with the storage server's side of it, as a
         // storage server that stops ends it, and the worker talks again.
@@ -481,6 +485,17 @@ impl StorageLink for Between {
                     }
                     if take_one(&tampering) {
                         keep.state = b"other bytes than the vmm saved".to_vec();
+                    }
+                }
+                if matches!(
+                    &said.from_worker,
+                    Some(wire::talk_request::FromWorker::Ordered(wire::Ordered {
+                        order: Some(O::KnownStore(_)),
+                        ..
+                    }))
+                ) {
+                    while known_held.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
                 if to_server.send(said).await.is_err() {
@@ -690,6 +705,7 @@ impl Staged {
             tampering: Arc::default(),
             warm_late: Arc::default(),
             warm_late_ms: Arc::default(),
+            known_held: Arc::default(),
         };
         {
             let (between, at, stop) = (

@@ -1,0 +1,131 @@
+# =============================================================================
+# Virtax on ONE host (`cluster.toml`): a cluster file to try Virtax quickly
+# =============================================================================
+#
+# This file makes one server the whole cluster, as three nodes:
+#   ctl-0      the control node: keeps the cluster's state and answers vx;
+#   worker-0   the worker: runs the machines;
+#   ingress-0  the ingress node: lets the outside reach the machines.
+#
+# What one host gives up:
+#   - there is one worker, for good: a machine has nowhere to move to;
+#   - machines' disks are kept in one file on this host, with no second copy:
+#     if the host's disk is lost, they are lost.
+#
+# Use a host matching the Linux release (x86_64 or arm64), such as Ubuntu 24.04
+# or Debian 13, with KVM (/dev/kvm), a generic kernel of 6.17 or later with
+# 4 KiB pages (some cloud flavours lack what the host module needs) and an ssh user with
+# passwordless sudo (`ssh <host> 'sudo -n true'`).
+#
+# Then, from your own computer:
+#   virtax-install up cluster.toml --dry-run   (checks this file and reaches no host)
+#   virtax-install up cluster.toml
+#
+# The cluster's secrets and the operator's API key are kept in `.virtax-state/`
+# next to this file: keep it private.
+
+# Where the host downloads Virtax from, and which version. Left out: the official
+# releases, the newest one.
+[release]
+url = "https://storage.googleapis.com/virtax-releases"
+# "latest", or a release such as "0.1.13".
+version = "latest"
+
+# On a cloud that translates addresses (AWS, GCP and others), the address you
+# ssh to is not on the host's card: `ip -4 addr` on the host does not show it.
+# There, write the card's own address, as `ip -4 addr` shows it, in `at`, in
+# both ranges' blocks and in the ingress node's addresses, and the address you
+# ssh to in `ssh`. Callers use the address you ssh to, though vx shows them the
+# card's.
+[cluster]
+# How the installer reaches the host: user@address, or a name from your own ssh
+# config. Said once here for all three nodes; a node that says its own ssh
+# uses that instead.
+ssh = "ubuntu@192.0.2.10"
+
+# The host's address. Said once here for all three nodes; a node that says its
+# own `at` uses that instead.
+at = "192.0.2.10"
+
+# The DNS servers machines' lookups go to.
+name_servers = ["1.1.1.1", "8.8.8.8"]
+
+# The addresses machines get inside the cluster. Change it only if it overlaps
+# a network you use.
+# addresses = "10.64.0.0/10"
+
+# The host's address, given to the cluster to hand out: machines are reached
+# from the outside at it. Public ports (`vx port`) are given out of the span
+# below, 30000 to 32767, the usual span for such ports: it lies below the ports
+# the host takes for its own connections out (its local port range, 32768 to
+# 60999 unless changed), so the two never meet. Every other port of the address
+# stays the host's own, the ssh server you reach the host by among them.
+# To give out a port of your own too, add a span for it beside the first, such
+# as a game server's: { from = 25565, to = 25565 }.
+[[cluster.ranges]]
+name = "ports"
+use = "ports"
+blocks = ["192.0.2.10/32"]
+only = [{ from = 30000, to = 32767 }]
+
+# The same address for machines reached by a name in DNS (`vx host`): it takes
+# ports 80 and 443 of the address, and no other.
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["192.0.2.10/32"]
+
+# Optional: a name in DNS for vx and the SDK to reach the cluster's API by,
+# through the ingress node; point it at the host's address first.
+# [cluster.api]
+# hostname = "api.example.com"
+
+# Optional: a name in DNS for the web console, the same way.
+# [cluster.console]
+# hostname = "console.example.com"
+
+# Optional: this host as an endpoint in an EVPN fabric, so that networks of the
+# cluster can be connected to the fabric's routed networks. Whoever runs the
+# fabric gives the host its AS number and its endpoint address. A link is a
+# card cabled to a switch of the fabric and to nothing else; two links to two
+# switches keep the host in the fabric when one fails. The worker has an
+# endpoint only with an `evpn` line of its own (below).
+# [cluster.evpn]
+# links = ["ens6f0np0", "ens6f1np1"]
+
+# What the worker has. Said once here; the worker's own setting wins.
+[cluster.worker]
+# The host's network card that machines' traffic to the internet leaves by.
+# Left out, machines reach nothing outside.
+outside = "eth0"
+
+# Optional: how many times its memory the host may promise to machines, or
+# "disabled" (2.0 when left out).
+# overcommit = 2.0
+
+[[control]]
+# The control node's name: always its own, never said once for every node.
+name = "ctl-0"
+
+[[worker]]
+# The worker's name: always its own, never said once for every node.
+name = "worker-0"
+# Optional: this host's endpoint in an EVPN fabric (see [cluster.evpn]): its AS
+# number and its endpoint address, both given by whoever runs the fabric.
+# evpn = { as = 4200001021, endpoint = "10.255.0.21" }
+
+# Where machines' disks are kept: one file on this host, made this large. A
+# file is for a cluster of one worker: the installer refuses it with a second,
+# and it is the only copy of every disk.
+[worker.storage.pools.local]
+file = "/var/lib/virtax/pool.img"
+size = "64GiB"
+
+[[ingress]]
+# The ingress node's name: always its own, never said once for every node.
+name = "ingress-0"
+# The outside addresses this node serves: the host's address, the ranges' above.
+addresses = ["192.0.2.10"]
+# Optional: answer DNS for zones you give the cluster (`vx zone`) on the host's
+# address, under this name, delegated to it.
+# dns = { address = "192.0.2.10", name = "ns1.example.com" }

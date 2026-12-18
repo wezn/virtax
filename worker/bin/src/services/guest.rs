@@ -67,6 +67,7 @@ impl Fetch for Registry {
 #[derive(Clone, Default)]
 pub struct Guests {
     kept: Arc<RwLock<BTreeMap<String, PathBuf>>>,
+    hooks: Arc<RwLock<BTreeMap<String, Vec<Hook>>>>,
 }
 
 #[derive(Serialize)]
@@ -100,6 +101,30 @@ impl Guests {
             .collect()
     }
 
+    /// Whether a service that `begin` gives a machine asked to be told of
+    /// `moment`.
+    pub fn hear(&self, begin: Option<&[u8]>, moment: init::Hook) -> bool {
+        let asked = match moment {
+            init::Hook::BeforeCapture => Hook::BeforeCapture,
+            init::Hook::AfterStartFromPoint => Hook::AfterStartFromPoint,
+            init::Hook::AfterWake => Hook::AfterWake,
+        };
+        let Ok(hooks) = self.hooks.read() else {
+            return false;
+        };
+        services_of(begin).iter().any(|service| {
+            hooks
+                .get(service)
+                .is_some_and(|hooks| hooks.contains(&asked))
+        })
+    }
+
+    pub(crate) fn hears_of(&self, service: &str, hooks: &[Hook]) {
+        if let Ok(mut kept) = self.hooks.write() {
+            kept.insert(service.to_owned(), hooks.to_vec());
+        }
+    }
+
     pub(crate) fn put(&self, service: &str, directory: PathBuf) {
         if let Ok(mut kept) = self.kept.write() {
             kept.insert(service.to_owned(), directory);
@@ -115,6 +140,9 @@ impl Guests {
         fetch: Arc<dyn Fetch>,
         stop: &CancellationToken,
     ) {
+        for service in configured {
+            self.hears_of(service.name.as_str(), &service.hooks);
+        }
         for service in configured {
             let (guests, place, service, fetch, stop) = (
                 self.clone(),

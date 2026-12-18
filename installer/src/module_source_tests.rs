@@ -16,7 +16,7 @@ fn preflight_package(
     preflight_package_with(
         running,
         &format!(
-            "CONFIG_CC_VERSION_TEXT=\"x86_64-linux-gnu-gcc-{gcc_major} (Ubuntu) {gcc_major}.2.0\"\nCONFIG_GCC_VERSION={gcc_major}0200\nCONFIG_CC_IS_GCC=y\n"
+            "CONFIG_CC_VERSION_TEXT=\"x86_64-linux-gnu-gcc-{gcc_major} (Ubuntu) {gcc_major}.2.0\"\nCONFIG_GCC_VERSION={gcc_major}0200\nCONFIG_CC_IS_GCC=y\nCONFIG_MAPPING_DIRTY_HELPERS=y\n"
         ),
         apt,
         here,
@@ -26,7 +26,8 @@ fn preflight_package(
 }
 
 /// As [`preflight_package`], with the kernel's configuration `config`, dkms
-/// installed at `dkms_installed` (none: not installed) and apt's candidate
+/// installed at `dkms_installed` (none: not installed; "rc VERSION": removed and
+/// not purged, as dpkg still knows its version) and apt's candidate
 /// for it `dkms_candidate`.
 fn preflight_package_with(
     running: &str,
@@ -61,6 +62,10 @@ enum Archive {
     AptCannotSay,
     /// apt has everything in its cache, so it prints nothing.
     NothingToFetch,
+    /// apt has no lists of packages: apt-get update has never run on the host.
+    NoLists,
+    /// apt has no lists, and the kernel's headers are here (its build directory), as on a worker that worked before.
+    NoListsHeadersHere,
 }
 
 /// As [`preflight_package_with`], with the distribution's archive as
@@ -91,8 +96,13 @@ fn preflight_package_reaching(
     );
     crate::stubs::executable(
         &bin.join("dpkg-query"),
-        &dkms_installed.map_or("#!/bin/sh\nexit 1\n".to_owned(), |version| {
-            format!("#!/bin/sh\necho {version}\n")
+        &dkms_installed.map_or("#!/bin/sh\nexit 1\n".to_owned(), |said| {
+            let (status, version) = said
+                .split_once("rc ")
+                .map_or(("ii", said), |(_, version)| ("rc", version));
+            format!(
+                "#!/bin/sh\ncase \"$3\" in\n*Status-Abbrev*) printf '%s ' {status} ;;\n*) echo {version} ;;\nesac\n"
+            )
         }),
     );
     for (command, major) in here {
@@ -105,7 +115,9 @@ fn preflight_package_reaching(
     let uris = "'http://archive.ubuntu.example/ubuntu/pool/main/g/gcc-15/gcc-15.deb' gcc-15.deb 20000000 SHA256:00\n'http://archive.ubuntu.example/ubuntu/pool/main/l/linux/linux-headers.deb' linux-headers.deb 3000000 SHA256:00\n'http://security.ubuntu.example/ubuntu/pool/main/d/dkms/dkms.deb' dkms.deb 90000 SHA256:00";
     let apt_get = match archive {
         Archive::AptCannotSay => "#!/bin/sh\necho 'E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4242 (apt-get)'\nexit 100\n".to_owned(),
-        Archive::NothingToFetch => "#!/bin/sh\nexit 0\n".to_owned(),
+        Archive::NothingToFetch | Archive::NoLists | Archive::NoListsHeadersHere => {
+            "#!/bin/sh\nexit 0\n".to_owned()
+        }
         _ => {
             std::fs::write(dir.path().join("uris"), format!("{uris}\n")).expect("apt's lines");
             format!("#!/bin/sh\ncat {}\n", dir.path().join("uris").display())
@@ -124,6 +136,19 @@ fn preflight_package_reaching(
             asked = asked.display()
         ),
     );
+    let lists = dir.path().join("lists");
+    std::fs::create_dir_all(&lists).expect("lists");
+    if matches!(archive, Archive::NoListsHeadersHere) {
+        std::fs::write(dir.path().join("no-headers"), config)
+            .expect("the kernel's build directory");
+    }
+    if !matches!(archive, Archive::NoLists | Archive::NoListsHeadersHere) {
+        std::fs::write(
+            lists.join("deb.debian.org_debian_dists_trixie_main_binary-amd64_Packages"),
+            "",
+        )
+        .expect("a list");
+    }
     let script = crate::up::kernel_check("r2", true)
         .replace(
             "/lib/modules/$running/build/include/config/auto.conf",
@@ -141,6 +166,7 @@ fn preflight_package_reaching(
         .arg("-c")
         .arg(format!("set -eu\nuname() {{ echo {running}; }}\n{script}"))
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("aptlists", &lists)
         .output()
         .expect("sh runs");
     (
@@ -171,7 +197,7 @@ fn a_kernel_whose_headers_or_compiler_cannot_be_had_is_refused_in_words_that_nam
     assert!(!ok);
     assert_eq!(
         said,
-        "this host runs kernel 7.0.0-44-generic-other, and the host module cannot be built for it here: it lacks the kernel's headers (linux-headers-7.0.0-44-generic-other, which apt does not have: the build needs the kernel's build directory at /lib/modules/7.0.0-44-generic-other/build, as the kernel's own build made it, with the compiler that built the kernel)"
+        "this host runs kernel 7.0.0-44-generic-other, and the host module cannot be built for it here: it lacks the kernel's headers (linux-headers-7.0.0-44-generic-other, which apt does not have: the build needs the kernel's build directory at /lib/modules/7.0.0-44-generic-other/build, as the kernel's own build made it, with the compiler that built the kernel; a distribution whose archive keeps only its newest kernel's headers, as a rolling one does, wants the host started on that kernel first)"
     );
     let (ok, said) = preflight_package(
         "7.0.0-44-generic-other",
@@ -221,13 +247,13 @@ fn a_kernel_below_6_17_is_refused_though_the_release_carries_the_package() {
     assert!(!ok);
     assert_eq!(
         said,
-        "this host runs kernel 6.8.0-147-generic, and the host module needs 6.17 or later"
+        "this host runs kernel 6.8.0-147-generic, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (with trixie-backports in apt's sources: apt install -t trixie-backports linux-image-amd64)"
     );
 }
 
 #[test]
 fn dkms_counts_installed_or_from_apt_and_the_refusal_names_both() {
-    let gcc15 = "CONFIG_CC_VERSION_TEXT=\"gcc-15 (Ubuntu) 15.2.0\"\nCONFIG_GCC_VERSION=150200\nCONFIG_CC_IS_GCC=y\n";
+    let gcc15 = "CONFIG_CC_VERSION_TEXT=\"gcc-15 (Ubuntu) 15.2.0\"\nCONFIG_GCC_VERSION=150200\nCONFIG_CC_IS_GCC=y\nCONFIG_MAPPING_DIRTY_HELPERS=y\n";
     let apt = ["linux-headers-7.0.0-44-generic-other", "gcc-15"];
     let (ok, said) = preflight_package_with(
         "7.0.0-44-generic-other",
@@ -257,7 +283,7 @@ fn dkms_counts_installed_or_from_apt_and_the_refusal_names_both() {
 fn a_kernel_built_by_clang_is_refused_until_the_package_is_tried_with_one() {
     let (ok, said) = preflight_package_with(
         "7.0.0-44-generic-other",
-        "CONFIG_CC_VERSION_TEXT=\"clang version 21.1.0\"\nCONFIG_CC_IS_CLANG=y\nCONFIG_CLANG_VERSION=210100\n",
+        "CONFIG_CC_VERSION_TEXT=\"clang version 21.1.0\"\nCONFIG_CC_IS_CLANG=y\nCONFIG_CLANG_VERSION=210100\nCONFIG_MAPPING_DIRTY_HELPERS=y\n",
         &["linux-headers-7.0.0-44-generic-other", "clang-21"],
         &[],
         None,
@@ -272,7 +298,7 @@ fn a_kernel_built_by_clang_is_refused_until_the_package_is_tried_with_one() {
 
 #[test]
 fn a_host_whose_archive_does_not_answer_apt_is_refused_before_anything_is_changed() {
-    let gcc15 = "CONFIG_CC_VERSION_TEXT=\"gcc-15 (Ubuntu) 15.2.0\"\nCONFIG_GCC_VERSION=150200\nCONFIG_CC_IS_GCC=y\n";
+    let gcc15 = "CONFIG_CC_VERSION_TEXT=\"gcc-15 (Ubuntu) 15.2.0\"\nCONFIG_GCC_VERSION=150200\nCONFIG_CC_IS_GCC=y\nCONFIG_MAPPING_DIRTY_HELPERS=y\n";
     let apt = ["linux-headers-7.0.0-44-generic-other", "gcc-15"];
     let run = |archive| {
         preflight_package_reaching(
@@ -320,7 +346,62 @@ fn a_host_whose_archive_does_not_answer_apt_is_refused_before_anything_is_change
             "{lacks}an apt that can say where it would get linux-headers-7.0.0-44-generic-other gcc-15 dkms (it says: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4242 (apt-get))"
         )
     );
+    let (ok, said, _) = run(Archive::NoLists);
+    assert!(!ok);
+    assert!(
+        said.ends_with("apt has no lists of packages (apt-get update has not run on this host); run apt-get update, and up again"),
+        "{said}"
+    );
+    let (ok, said, asked) = preflight_package_reaching(
+        "7.0.0-44-generic-other",
+        gcc15,
+        &[],
+        &[("gcc-15", 15)],
+        Some("3.2.2-1ubuntu1"),
+        "3.2.2-1ubuntu1",
+        Archive::NoListsHeadersHere,
+    );
+    assert!(
+        ok,
+        "a worker with its headers, its kernel's gcc and dkms here asks apt nothing, lists or none: {said}"
+    );
+    assert!(asked.is_empty());
+    for (here, dkms) in [
+        (&[][..], Some("3.2.2-1ubuntu1")),
+        (&[("gcc-15", 15)][..], None),
+        (&[("gcc-15", 15)][..], Some("rc 3.2.2-1ubuntu1")),
+    ] {
+        let (ok, said, _) = preflight_package_reaching(
+            "7.0.0-44-generic-other",
+            gcc15,
+            &[],
+            here,
+            dkms,
+            "3.2.2-1ubuntu1",
+            Archive::NoListsHeadersHere,
+        );
+        assert!(!ok, "the compiler or dkms is to be looked up");
+        assert!(said.ends_with("run apt-get update, and up again"), "{said}");
+    }
     let (ok, said, asked) = run(Archive::NothingToFetch);
     assert!(ok, "apt has it all already: {said}");
     assert!(asked.is_empty());
+}
+
+#[test]
+fn a_kernel_built_without_the_helpers_for_dirty_shared_mappings_is_refused_before_anything_is_changed()
+ {
+    let (ok, said) = preflight_package_with(
+        "7.3.4+deb13-cloud-amd64",
+        "CONFIG_CC_VERSION_TEXT=\"x86_64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0\"\nCONFIG_GCC_VERSION=140200\nCONFIG_CC_IS_GCC=y\n",
+        &["linux-headers-7.3.4+deb13-cloud-amd64", "gcc-14"],
+        &[],
+        Some("3.2.2-1~deb13u1"),
+        "3.2.2-1~deb13u1",
+    );
+    assert!(!ok);
+    assert_eq!(
+        said,
+        "this host runs kernel 7.3.4+deb13-cloud-amd64, and the host module cannot be built for it here: it lacks a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be, such as Debian's linux-image-cloud-amd64: the distribution's generic kernel has it)"
+    );
 }

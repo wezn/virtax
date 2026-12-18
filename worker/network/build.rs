@@ -6,7 +6,7 @@ struct Programs {
     name: &'static str,
 }
 
-const OBJECTS: [Programs; 2] = [
+const OBJECTS: [Programs; 3] = [
     Programs {
         directory: "../ebpf",
         name: "virtax-worker-ebpf",
@@ -14,6 +14,10 @@ const OBJECTS: [Programs; 2] = [
     Programs {
         directory: "../../ingress/ebpf",
         name: "virtax-ingress-ebpf",
+    },
+    Programs {
+        directory: "../../ingress/ebpf/single-node",
+        name: "virtax-single-node-ebpf",
     },
 ];
 

@@ -69,8 +69,10 @@ worker/try/control-round-trip-test
 worker/try/nightly/architecture-test
 release/carries-licenses-test
 release/preview-test
+release/glibc-needed-test
 (cd worker/ebpf && cargo fmt --check && cargo clippy --release)
 (cd ingress/ebpf && cargo fmt --check && cargo clippy --release)
+(cd ingress/ebpf/single-node && cargo fmt --check && cargo clippy --release)
 (cd console/spa && bun install --frozen-lockfile && bun run check)
 (cd sdk/typescript && bun install --frozen-lockfile && bun run check && bun test --timeout 120000 && bun run build && node test/node.mjs)
 # Every file a published package carries is from a directory under the Apache license by REUSE.toml.
@@ -95,6 +97,7 @@ done
 # virtax supports, 6.8 and 24.04's 6.17 and 7.0: a verifier that counts otherwise
 # refuses it here, not on a host.
 worker/kernel/try/in-stock-vm programs
+worker/kernel/try/in-stock-vm single-node
 built=$(cargo test --package virtax-worker --bin virtax-worker --no-run --message-format=json)
 for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
     sudo -n "$tests" --ignored as_root

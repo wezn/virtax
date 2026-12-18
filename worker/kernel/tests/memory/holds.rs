@@ -1,6 +1,6 @@
 use std::fs::File;
 
-use virtax_host_module::{Control, NoSuchLayer, PAGE};
+use virtax_host_module::{NoSuchLayer, PAGE};
 use virtax_machine::HostFile;
 
 use crate::common::{base_page, forgotten, layer, mapped, pages, removed, try_directory};
@@ -9,7 +9,7 @@ use crate::common::{base_page, forgotten, layer, mapped, pages, removed, try_dir
 #[ignore = "needs root and the host module loaded"]
 fn holds_lists_what_a_layer_has_of_its_own() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let path = try_directory().join(format!("virtax-sparse-{run}"));
     let file = File::create(&path).unwrap();
     for index in [0, 1, 2, 7, 20, 21] {
@@ -70,7 +70,7 @@ fn holds_lists_what_a_layer_has_of_its_own() {
 fn a_layers_runs_are_told_whole_when_the_heap_has_no_room_to_gather_them() {
     crate::away::test_hooks();
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (many, scattered) = mapped(&control, 4096, &[], &format!("refused-{run}"));
     for index in (0..4096).step_by(2) {
         scattered.write(index, 1);

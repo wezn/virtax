@@ -166,3 +166,22 @@ fn the_release_a_host_runs_is_read_from_its_look() {
     assert_eq!(installed_release("installed-release none\n"), None);
     assert_eq!(installed_release("fresh\n"), None);
 }
+
+#[test]
+fn hosts_left_by_a_first_run_that_stopped_before_the_cluster_was_whole_are_named() {
+    use crate::up::first_run_left;
+    assert_eq!(
+        first_run_left(vec![
+            "worker-0".into(),
+            "ctl-0".into(),
+            "ingress-0".into(),
+            "ctl-0".into()
+        ]),
+        "virtax-install: ctl-0, ingress-0, worker-0 hold this state's keys, and the cluster has no key of whoever runs it and no worker or ingress node: a first run stopped before the cluster was whole, and this run carries it on",
+        "a single node's three nodes, named once each"
+    );
+    assert_eq!(
+        first_run_left(vec!["ctl-0".into()]),
+        "virtax-install: ctl-0 holds this state's keys, and the cluster has no key of whoever runs it and no worker or ingress node: a first run stopped before the cluster was whole, and this run carries it on"
+    );
+}

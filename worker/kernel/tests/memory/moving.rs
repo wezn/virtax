@@ -30,7 +30,7 @@ fn written_once(
 #[ignore = "needs root and the host module loaded"]
 fn the_pages_written_since_last_asked_are_told_fast_for_large_regions() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     for gib in [1u64, 4, 16] {
         for per_mille in [1u64, 10, 100] {
             let pages = gib * GIB / PAGE;
@@ -126,7 +126,7 @@ fn gb_per_second(bytes: u64, took: Duration) -> f64 {
 fn a_region_is_read_by_name_to_a_socket_fast_while_its_machine_writes() {
     const SIZE: u64 = 2 * GIB;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let name = format!("read-{run}");
     let (region, mapping) = mapped(&control, SIZE / PAGE, &[], &name);
     let address = mapping.address();
@@ -204,7 +204,7 @@ fn a_region_is_read_by_name_to_a_socket_fast_while_its_machine_writes() {
 fn written_pages_are_told_in_pieces_no_larger_than_asked() {
     const PAGES: u64 = 64 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (region, mapping) = mapped(&control, PAGES, &[], &format!("pieces-{run}"));
     let wanted: Vec<u64> = (0..PAGES).step_by(13).collect();
     for page in &wanted {
@@ -257,7 +257,7 @@ fn written_pages_are_told_in_pieces_no_larger_than_asked() {
 fn rounds_of_written_pages_miss_nothing_a_running_machine_writes() {
     const PAGES: u64 = 64 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (region, mapping) = mapped(&control, PAGES, &[], &format!("rounds-{run}"));
     let address = mapping.address();
     for page in 0..PAGES {
@@ -352,7 +352,7 @@ fn read_all(
 fn a_region_is_read_as_its_machine_sees_it_with_zero_runs_only_named() {
     const PAGES: u64 = 16 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (region, mapping) = mapped(&control, PAGES, &[], &format!("seen-{run}"));
     let address = mapping.address();
     for page in (0..PAGES).filter(|page| page % 5 != 0) {
@@ -387,7 +387,7 @@ fn a_region_is_read_as_its_machine_sees_it_with_zero_runs_only_named() {
 fn a_region_is_read_through_its_layers_the_newest_page_first() {
     const PAGES: u64 = 4 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (region, mapping) = mapped(&control, PAGES, &[], &format!("layered-{run}"));
     for page in 0..PAGES {
         mapping.write(page, 1);
@@ -419,7 +419,7 @@ fn a_region_is_read_without_its_vmm_at_gigabytes_a_second_while_its_machine_writ
     const SIZE: u64 = 2 * GIB;
     const PIECE: u64 = 64 * MIB;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (region, mapping) = mapped(&control, SIZE / PAGE, &[], &format!("fast-{run}"));
     let address = mapping.address();
     for page in 0..SIZE / PAGE {
@@ -543,7 +543,7 @@ fn read_runs(
 fn rounds_read_through_the_module_miss_no_page_a_running_machine_writes_during_a_read() {
     const PAGES: u64 = 64 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (region, mapping) = mapped(&control, PAGES, &[], &format!("read-rounds-{run}"));
     let address = mapping.address();
     for page in (0..PAGES).filter(|page| page % 7 != 0) {
@@ -612,7 +612,7 @@ fn rounds_read_through_the_module_miss_no_page_a_running_machine_writes_during_a
 fn a_zero_run_the_module_names_lands_as_zeros_over_a_layer_below_that_is_not() {
     const PAGES: u64 = 8 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let below = {
         let (region, mapping) = mapped(&control, PAGES, &[], &format!("zeros-below-{run}"));
         for page in 0..PAGES {

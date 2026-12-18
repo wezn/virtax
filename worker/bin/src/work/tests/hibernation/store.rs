@@ -256,3 +256,181 @@ async fn the_store_that_comes_back_under_a_running_worker_starts_the_machine_aga
     );
     staged.down().await;
 }
+
+/// A disk plugged onto a running machine while its worker's store is new and
+/// the worker's KnownStore is on its way: made before, never opened, nothing
+/// of it written here. The machine's own disk, served before, is refused by
+/// the new store as it must be; the plugged one is never named to it, and is
+/// not refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_plugged_while_known_store_is_on_its_way_is_not_refused() {
+    let mut staged = Staged::up(47).await;
+    until("the new store is known", || !store_of(&staged).0).await;
+    staged.machine("mch-window", SMALL).await;
+    staged.disk("dsk-plugged", SMALL).await;
+    staged.stop_storage().await;
+    staged.between.known_held.store(true, Ordering::SeqCst);
+    staged.start_storage(true);
+    let identity = staged.directory.path().join("local").join("store");
+    until("the emptied store is new", || {
+        identity.exists() && store_of(&staged).0
+    })
+    .await;
+    staged
+        .propose(cluster::change::Change::PlugDevice(cluster::PlugDevice {
+            machine: "mch-window".into(),
+            device: Some(cluster::NewDevice {
+                kind: Some(cluster::new_device::Kind::Block(model::BlockDevice {
+                    name: "data".into(),
+                    disk: "dsk-plugged".into(),
+                    mount_at: None,
+                })),
+            }),
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(store_of(&staged).0, "the KnownStore is still held");
+    staged.between.known_held.store(false, Ordering::SeqCst);
+
+    let refused = |staged: &Staged, disk: &str| {
+        store_of(staged)
+            .1
+            .values()
+            .any(|volume| volume.as_str() == Some(disk))
+    };
+    until("the machine's own disk is refused", || {
+        refused(&staged, "dsk-mch-window")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !refused(&staged, "dsk-plugged"),
+        "the disk plugged in the window is not refused: {:?}",
+        store_of(&staged).1
+    );
+    staged.down().await;
+}
+
+/// What a machine's storage server served is on this worker's disk before
+/// the machine runs: so a worker gone at any moment after (a crash), started
+/// again over an emptied store, names the disk to the new store, which
+/// refuses it. A KnownStore never skips a disk that could have been written
+/// here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_served_is_kept_as_served_before_its_machine_runs() {
+    let mut staged = Staged::up(48).await;
+    until("the new store is known", || !store_of(&staged).0).await;
+    staged.machine("mch-served", SMALL).await;
+    let held: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(staged.directory.path().join("held.json")).expect("the held file"),
+    )
+    .expect("it reads");
+    assert_eq!(
+        held["mch-served"]["served"],
+        serde_json::json!(["dsk-mch-served"]),
+        "the disk is kept as served once the machine runs: {held}"
+    );
+
+    staged.stop_worker().await;
+    staged.restart_storage(true).await;
+    staged.start_worker();
+    let identity = staged.directory.path().join("local").join("store");
+    until("the disk is refused by the new store", || {
+        identity.exists()
+            && store_of(&staged)
+                .1
+                .values()
+                .any(|volume| volume.as_str() == Some("dsk-mch-served"))
+    })
+    .await;
+    staged.down().await;
+}
+
+/// A second disk of a machine whose store is emptied under it: both disks
+/// are refused and the machine stopped. The second is unplugged from the
+/// stopped machine and removed alone, with the machine kept: it is let go
+/// as removed, so the store refuses it no longer, and the machine's own disk
+/// stays refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_not_served_removed_alone_is_let_go() {
+    let mut staged = Staged::up(46).await;
+    until("the new store is known", || !store_of(&staged).0).await;
+    staged.machine("mch-plugged", SMALL).await;
+    staged.disk("dsk-data", SMALL).await;
+    staged
+        .propose(cluster::change::Change::PlugDevice(cluster::PlugDevice {
+            machine: "mch-plugged".into(),
+            device: Some(cluster::NewDevice {
+                kind: Some(cluster::new_device::Kind::Block(model::BlockDevice {
+                    name: "data".into(),
+                    disk: "dsk-data".into(),
+                    mount_at: None,
+                })),
+            }),
+        }))
+        .await;
+    let open_here = |staged: &Staged| {
+        staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .table::<virtax_cluster::state::Volumes>()
+            .get(&String::from("dsk-data"))
+            .is_some_and(|volume| volume.open.as_deref() == Some("worker-0"))
+    };
+    until("the plugged disk is open here", || open_here(&staged)).await;
+    // Served on the old store, and so named to the new one: a disk never
+    // served there had nothing written to it, and a new store refuses
+    // only what was.
+    let held = staged.directory.path().join("held.json");
+    until("the plugged disk is served", || {
+        std::fs::read(&held)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|held| {
+                held["mch-plugged"]["served"]
+                    .as_array()
+                    .is_some_and(|served| served.iter().any(|disk| disk == "dsk-data"))
+            })
+    })
+    .await;
+
+    staged.restart_storage(true).await;
+    staged
+        .until_phase("mch-plugged", model::Phase::Stopped)
+        .await;
+    let refused = |staged: &Staged, disk: &str| {
+        store_of(staged)
+            .1
+            .values()
+            .any(|volume| volume.as_str() == Some(disk))
+    };
+    until("both disks are refused", || {
+        refused(&staged, "dsk-mch-plugged") && refused(&staged, "dsk-data")
+    })
+    .await;
+
+    staged
+        .propose(cluster::change::Change::UnplugDevice(
+            cluster::UnplugDevice {
+                machine: "mch-plugged".into(),
+                name: "data".into(),
+            },
+        ))
+        .await;
+    staged
+        .propose(cluster::change::Change::RemoveDisk(cluster::RemoveDisk {
+            disk: "dsk-data".into(),
+        }))
+        .await;
+    until("the disk removed alone is refused no longer", || {
+        !refused(&staged, "dsk-data")
+    })
+    .await;
+    assert!(
+        refused(&staged, "dsk-mch-plugged"),
+        "the machine's own disk stays refused"
+    );
+    staged.down().await;
+}

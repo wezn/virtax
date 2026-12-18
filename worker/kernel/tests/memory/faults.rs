@@ -1,4 +1,4 @@
-use virtax_host_module::{Control, Memory, MemoryLayerName, Region};
+use virtax_host_module::{Memory, MemoryLayerName, Region};
 
 use crate::common::{Base, free_memory, mapped, memory, removed, stamped, striped, threads, timed};
 use crate::mapping::Mapping;
@@ -11,7 +11,7 @@ fn faults_scale_across_threads_and_memories() {
         .and_then(|pages| pages.parse().ok())
         .unwrap_or(16384);
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let before = free_memory();
     let base = Base::imported(&control, "stress", stress);
     let threads = threads();
@@ -93,7 +93,7 @@ fn faults_scale_across_threads_and_memories() {
 fn a_write_through_one_mapping_is_seen_through_every_other() {
     const RACED: u64 = 4096;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let base = Base::imported(&control, "raced", RACED);
     let threads = threads().max(2);
     for round in 0..4u8 {
@@ -153,7 +153,7 @@ fn faults_by_depth() {
         .and_then(|pages| pages.parse().ok())
         .unwrap_or(65536);
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (mut region, written) = mapped(&control, pages, &[], &format!("deep-{run}"));
     for index in 0..pages {
         written.write(index, 0x5a);
@@ -218,7 +218,7 @@ fn faults_by_depth() {
 fn a_process_with_a_region_mapped_forks_without_copying_the_mapping() {
     const PAGES: u64 = 1 << 18;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let forked = || {
         let started = std::time::Instant::now();
         // SAFETY: the child only calls madvise and _exit, which are async-signal-safe.

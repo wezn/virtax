@@ -264,6 +264,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.warm(id, &coming)
                 .await
                 .with_context(|| format!("disk {} cannot be added", names.join(", ")))?;
+            // Noted as served, synced, before the machine sees the disk: a
+            // new store is told of every disk a machine could have written.
+            if self.mark_served() {
+                self.keep_held(durable::Keeping::Synced);
+            }
             for disk in &coming {
                 tracing::info!(%id, block = %disk.name, "the block comes to the machine");
                 self.plug(id, Plug::Block(disk))

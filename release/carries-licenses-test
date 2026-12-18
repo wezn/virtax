@@ -59,6 +59,10 @@ echo "the source" >"$snapshot/pool/m/made/made_1.0.orig.tar.xz"
 echo "the library" >"$scratch/binary/usr/lib/libmade.so.1"
 printf 'Package: libmade\nVersion: 1.0\nArchitecture: amd64\nMaintainer: test <test@example.invalid>\nDescription: made up\n' >"$scratch/binary/DEBIAN/control"
 dpkg-deb --root-owner-group --build "$scratch/binary" "$snapshot/pool/m/made/libmade_1.0_amd64.deb" >/dev/null
+cp -R "$scratch/binary" "$scratch/arm"
+sed -i 's/Architecture: amd64/Architecture: arm64/' "$scratch/arm/DEBIAN/control"
+echo "the ARM library" >"$scratch/arm/usr/lib/libmade.so.1"
+dpkg-deb --root-owner-group --build "$scratch/arm" "$snapshot/pool/m/made/libmade_1.0_arm64.deb" >/dev/null
 mkdir -p "$repo/release"
 {
     echo "# made up"
@@ -68,6 +72,8 @@ mkdir -p "$repo/release"
     done
     echo "binary $(sha256sum <"$snapshot/pool/m/made/libmade_1.0_amd64.deb" | cut -d' ' -f1) pool/m/made/libmade_1.0_amd64.deb"
     echo "library libmade.so.1 libmade_1.0_amd64.deb usr/lib/libmade.so.1"
+    echo "arm64-binary $(sha256sum <"$snapshot/pool/m/made/libmade_1.0_arm64.deb" | cut -d' ' -f1) pool/m/made/libmade_1.0_arm64.deb"
+    echo "arm64-library libmade.so.1 libmade_1.0_arm64.deb usr/lib/libmade.so.1"
 } >"$repo/release/guest-libraries"
 git -C "$repo" init -q
 git -C "$repo" add -A
@@ -158,6 +164,8 @@ cp "$repo/guest/linux/build" "$repo/guest/linux/config"* "$scratch/source/guest/
 tar -C "$scratch/source" -cf "$whole/virtax-guest-linux-source.tar" linux-1.0.tar.xz guest
 tar -C "$snapshot/pool/m/made" -cf "$whole/virtax-guest-libraries-source.tar" made_1.0.dsc made_1.0.orig.tar.xz
 
+# Releases before ARM64 had no linux_arch field.
+echo '{}' >"$whole/manifest.json"
 (cd "$whole" && sha256sum -- * >SHA256SUMS)
 
 check() {
@@ -166,6 +174,30 @@ check() {
 
 check "$whole" >"$scratch/out" 2>&1 || { cat "$scratch/out" >&2; echo "carries-licenses-test: a whole release was refused" >&2; exit 1; }
 echo "ok: a whole release passes"
+
+# Names alone cannot select a library. Its bytes must match the package
+# pinned for the architecture in the release manifest.
+arm="$scratch/arm-release"
+cp -R "$whole" "$arm"
+(
+    cd "$arm"
+    for file in *x86_64*; do mv "$file" "${file/x86_64/arm64}"; done
+    echo '{"linux_arch":"arm64"}' >manifest.json
+    rm SHA256SUMS
+    sha256sum -- * >SHA256SUMS
+)
+"$here/released" "$arm" >"$scratch/attached"
+grep -qxF virtax-install-linux-arm64 "$scratch/attached"
+if check "$arm" >"$scratch/out" 2>&1 || ! grep -qF 'libmade_1.0_arm64.deb' "$scratch/out"; then
+    cat "$scratch/out" >&2
+    echo "carries-licenses-test: expected the ARM guest to reject the x86-64 library" >&2
+    exit 1
+fi
+cp "$scratch/arm/usr/lib/libmade.so.1" "$scratch/stage-virtax-guest-x86_64/assets/init/lib/"
+tar -C "$scratch/stage-virtax-guest-x86_64" -czf "$arm/virtax-guest-arm64.tar.gz" .
+(cd "$arm" && rm SHA256SUMS && sha256sum -- * >SHA256SUMS)
+check "$arm" >"$scratch/out" 2>&1 || { cat "$scratch/out" >&2; exit 1; }
+echo "ok: the ARM64 guest requires ARM64 libraries"
 
 failed=0
 # refused NAME WANTED CHANGE: a copy of the whole release, changed by CHANGE (run in it), is refused with WANTED said.

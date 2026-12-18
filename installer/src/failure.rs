@@ -28,6 +28,14 @@ pub struct Applies {
     pub to: u32,
 }
 
+/// What a host holds of a first run that stopped before its cluster was whole, made with a state the run was not
+/// given: each thing to take off it with the command that removes it, in the order to run them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leftovers {
+    pub node: String,
+    pub take_off: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     StateNotWhole {
@@ -36,6 +44,7 @@ pub enum Failure {
     },
     NotThisCluster {
         nodes: Vec<String>,
+        leftovers: Vec<Leftovers>,
     },
     NotTaken {
         why: virtax_license::Rejection,
@@ -52,6 +61,9 @@ pub enum Failure {
     NowhereToMove {
         worker: String,
         machines: usize,
+    },
+    NotChosen {
+        offered: Vec<&'static str>,
     },
 }
 
@@ -90,6 +102,7 @@ impl Failure {
             Self::NowhereToMove { .. } => {
                 "the cluster's only worker has to change and runs machines, which have nowhere to move"
             }
+            Self::NotChosen { .. } => "no starter was chosen",
         }
     }
 
@@ -106,7 +119,27 @@ impl Failure {
                         .join(", "),
                 ),
             ],
-            Self::NotThisCluster { nodes } => vec![("nodes", nodes.join(", "))],
+            Self::NotThisCluster { nodes, leftovers } => {
+                let mut details = vec![("nodes", nodes.join(", "))];
+                if !leftovers.is_empty() {
+                    details.push((
+                        "leftovers",
+                        leftovers
+                            .iter()
+                            .flat_map(|left| {
+                                left.take_off
+                                    .iter()
+                                    .map(move |thing| format!("\n    {}: {thing}", left.node))
+                            })
+                            .collect(),
+                    ));
+                    details.push((
+                        "stays",
+                        "the packages a first run installed from the distribution (ca-certificates, curl, nftables): a new run takes them as they are".to_owned(),
+                    ));
+                }
+                details
+            }
             Self::NotTaken { why } => vec![("why", why.name().to_owned())],
             Self::RulesNotAgreed {
                 needs,
@@ -133,6 +166,7 @@ impl Failure {
                     "stop or hibernate its machines (vx machine stop, vx machine hibernate) and run virtax-install up again; nothing was changed".to_owned(),
                 ),
             ],
+            Self::NotChosen { offered } => vec![("offered", offered.join(", "))],
         }
     }
 
@@ -146,6 +180,7 @@ impl Failure {
             Self::RulesNotAgreed { .. } => 7,
             Self::CannotFollow { .. } => 4,
             Self::NowhereToMove { .. } => 4,
+            Self::NotChosen { .. } => 2,
         }
     }
 
@@ -156,7 +191,8 @@ impl Failure {
         };
         let mut text = format!("{lead} {}\n", self.reason());
         for (name, value) in self.details() {
-            text.push_str(&format!("  {name}: {value}\n"));
+            let between = if value.starts_with('\n') { "" } else { " " };
+            text.push_str(&format!("  {name}:{between}{value}\n"));
         }
         text
     }

@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use virtax_host_module::{
-    Control, Memory, MemoryLayerName, MemoryName, PAGE, Pages, Region, Storage, Under,
+    Control, Memory, MemoryLayerName, MemoryName, PAGE, Pages, Region, RegionName, Storage, Under,
 };
 use virtax_machine::{Bytes, HostFile};
 
@@ -10,8 +11,162 @@ use crate::mapping::{Address, Mapping};
 
 pub(crate) const PAGES: u64 = 64;
 
+/// Every layer name the tests have made, in order, so that a test that fails
+/// can forget those it made (see [`Opened`]).
+static NAMED: Mutex<Vec<MemoryLayerName>> = Mutex::new(Vec::new());
+
 pub(crate) fn layer(name: &str) -> MemoryLayerName {
-    MemoryLayerName::try_from(name).expect("the test machine can do this")
+    let layer = MemoryLayerName::try_from(name).expect("the test machine can do this");
+    NAMED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(layer.clone());
+    layer
+}
+
+/// The module's control as a test opens it. What the module holds when a
+/// test first opens it is what it must hold when the test's last guard goes:
+/// - a test that fails takes out of the module, as it unwinds, what it made
+///   there: every region made since, every layer named since, and the
+///   put-away it ordered. Without that, a failed test leaves pages put away,
+///   the module refuses the next test's put-away file while they are (EBUSY),
+///   and one failure takes the tests after it with it;
+/// - a test that passes and leaves anything (a region, a layer, pages put
+///   away, a put-away still ordered) is failed by name, saying what it left,
+///   once that is taken out too, so that a later test does not stand still
+///   for it.
+///
+/// Tests run one at a time; a test that opens the control more than once is
+/// held to what the module held when its first guard opened.
+pub(crate) struct Opened {
+    control: Control,
+}
+
+/// What the module held when the test's first guard opened, while one is open.
+struct Before {
+    open: usize,
+    regions: Vec<RegionName>,
+    named: usize,
+    held: virtax_host_module::Held,
+}
+
+static BEFORE: Mutex<Option<Before>> = Mutex::new(None);
+
+pub(crate) fn open() -> std::io::Result<Opened> {
+    let control = Control::open()?;
+    let mut before = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
+    match before.as_mut() {
+        Some(open) => open.open += 1,
+        None => {
+            *before = Some(Before {
+                open: 1,
+                regions: listed(&control)?,
+                named: NAMED.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                held: control.held()?,
+            });
+        }
+    }
+    Ok(Opened { control })
+}
+
+fn listed(control: &Control) -> std::io::Result<Vec<RegionName>> {
+    Ok(control
+        .regions()?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|listed| listed.region)
+        .collect())
+}
+
+impl std::ops::Deref for Opened {
+    type Target = Control;
+
+    fn deref(&self) -> &Control {
+        &self.control
+    }
+}
+
+impl Opened {
+    /// Takes out what the test made since its first guard opened: every region
+    /// made since, every layer named since, and the put-away; says how much.
+    fn take_out(&self, before: &Before) -> String {
+        let made: Vec<RegionName> = listed(&self.control)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|region| !before.regions.contains(region))
+            .collect();
+        let removed = made
+            .iter()
+            .filter(|region| matches!(self.control.remove(region), Ok(Ok(_))))
+            .count();
+        let named: Vec<MemoryLayerName> =
+            NAMED.lock().unwrap_or_else(PoisonError::into_inner)[before.named..].to_vec();
+        // Forgotten again until no more go: a layer goes only once none lies over it.
+        let mut forgotten = 0;
+        loop {
+            let gone = named
+                .iter()
+                .filter(|layer| matches!(self.control.forget(layer), Ok(Ok(_))))
+                .count();
+            if gone == 0 {
+                break;
+            }
+            forgotten += gone;
+        }
+        let off = self.control.put_away(None, None).is_ok();
+        format!(
+            "{removed} of {} regions removed and {forgotten} layers forgotten, the put-away {}",
+            made.len(),
+            if off { "off" } else { "not turned off" }
+        )
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let mut guard = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = guard.as_mut().is_some_and(|before| {
+            before.open -= 1;
+            before.open == 0
+        });
+        if !last {
+            return;
+        }
+        let Some(before) = guard.take() else {
+            return;
+        };
+        drop(guard);
+        if std::thread::panicking() {
+            eprintln!(
+                "virtax-try: the test failed: of what it made, {}",
+                self.take_out(&before)
+            );
+            return;
+        }
+        let Ok(now) = self.control.held() else {
+            return;
+        };
+        let was = before.held;
+        if (now.regions, now.layers, now.put_away, now.room)
+            != (was.regions, was.layers, was.put_away, was.room)
+        {
+            let left = format!(
+                "regions {} (were {}), layers {} (were {}), put away {} bytes (were {}), put-away room {} bytes (was {})",
+                now.regions,
+                was.regions,
+                now.layers,
+                was.layers,
+                now.put_away.0,
+                was.put_away.0,
+                now.room.0,
+                was.room.0
+            );
+            let taken = self.take_out(&before);
+            panic!(
+                "the test passed but left in the module what it made or ordered: {left}; taken out: {taken}"
+            );
+        }
+    }
 }
 
 pub(crate) fn own() -> MemoryLayerName {

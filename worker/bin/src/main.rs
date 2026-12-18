@@ -157,6 +157,16 @@ struct NodeFlags {
     vmm_assets: Option<PathBuf>,
     #[arg(long)]
     outside: Option<String>,
+    /// A span of ports the outside card's address gives out as a single
+    /// node's range, as 30000-32767 or one port; once for each. What leaves
+    /// by the card takes its source ports outside them.
+    #[arg(long = "public-ports", requires = "outside")]
+    public_ports: Vec<String>,
+    /// A single node's pins, as `virtax-ingress single-node up` pinned them:
+    /// a machine here reaches a port the ingress node has on the host's
+    /// public address as a caller from outside does.
+    #[arg(long)]
+    single_node_pins: Option<PathBuf>,
     #[arg(long, requires = "assets")]
     library: Option<String>,
     #[arg(long)]
@@ -597,7 +607,7 @@ async fn storage_server(flags: StorageFlags) -> ExitCode {
         Err(error) => return refused(anyhow::Error::from(error)),
     };
     let ran = async {
-        ending::within(ending::STOPPING_AT_MOST)
+        ending::within(config.stopping_at_most())
             .map_err(|error| anyhow::anyhow!("listening for the signals to stop: {error}"))?;
         let stop = virtax_program::stop_on_signals()?;
         let sockets = virtax_storage::Sockets {
@@ -680,9 +690,25 @@ fn network(
             own.at.as_str()
         )
     })?;
+    let public_ports = flags
+        .public_ports
+        .iter()
+        .map(|span| {
+            virtax_network::port_span(span)
+                .with_context(|| format!("--public-ports {span} is no span of ports"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let source_ports = match public_ports.is_empty() {
+        true => None,
+        false => Some(
+            virtax_network::masquerade_span(&public_ports)
+                .context("--public-ports leave the outside card no port to send from")?,
+        ),
+    };
     let outside = match &flags.outside {
         Some(card) => Some(virtax_network::Outside {
             card: card.parse()?,
+            source_ports,
         }),
         None => None,
     };
@@ -701,6 +727,7 @@ fn network(
         answered_from: answered_from_worker(answered_from)?,
         largest_segments: Vec::new(),
         endpoint: endpoint.map(fabric_endpoint).transpose()?,
+        single_node: flags.single_node_pins.clone(),
     })?)
 }
 

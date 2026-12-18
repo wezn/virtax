@@ -2,7 +2,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use virtax_host_module::{Control, Memory, PAGE, Pages, RegionName};
+use virtax_host_module::{Memory, PAGE, Pages, RegionName};
 use virtax_machine::Bytes;
 
 use crate::common::{mapped, memory, removed};
@@ -99,7 +99,7 @@ fn pieces(placed: &[Placed], piece: u64) -> Vec<(usize, u64, u64)> {
 /// move reads; a mapping is made anew for each pass, as a move's is. The
 /// runs the module names as zeros are made zeros, as the worker does.
 fn pass(memory: &str, placed: &[Placed], reader: Reader, threads: u64, piece: u64) -> f64 {
-    let control = Control::open().expect("the host module is loaded");
+    let control = crate::common::open().expect("the host module is loaded");
     let pieces = pieces(placed, piece);
     let total: u64 = placed.iter().map(|region| region.size).sum();
     let started = Instant::now();
@@ -191,7 +191,7 @@ fn the_module_reads_a_region_its_machine_writes_as_fast_as_a_mapping_does() {
     const SIZE: u64 = 2 * GIB;
     let run = std::process::id();
     let name = format!("reading-{run}");
-    let control = Control::open().expect("the host module is loaded");
+    let control = crate::common::open().expect("the host module is loaded");
     let (region, mapping) = mapped(&control, SIZE / PAGE, &[], &name);
     let address = mapping.address();
     for page in 0..SIZE / PAGE {

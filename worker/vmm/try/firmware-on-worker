@@ -68,14 +68,11 @@ test=$(cargo test --release --package virtax-vmm --test firmware --no-run --mess
 
 if [ "$host" = --local ]; then
     tar -xSJf "$cache/image.tar.xz" -C "$seed" disk.raw
-    sudo unshare --net --mount --propagation private env \
-        VIRTAX_LOG="${VIRTAX_LOG:-info}" VIRTAX_TRY_FIRMWARE="$cache/firmware.fd" \
+    "$repository/guest/try/kvm" VIRTAX_TRY_FIRMWARE="$cache/firmware.fd" \
         VIRTAX_TRY_DISK="$seed/disk.raw" VIRTAX_TRY_SEED="$seed/seed.iso" \
         VIRTAX_TRY_TAP="$tap" VIRTAX_TRY_ADDRESS=10.255.77.2 VIRTAX_TRY_CARRIED_ADDRESS=10.255.77.3 \
         VIRTAX_TRY_CPUS="${VIRTAX_TRY_CPUS:-2}" VIRTAX_TRY_MEMORY_MIB="${VIRTAX_TRY_MEMORY_MIB:-2048}" \
         bash -ec '
-            mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys
-            ip link set lo up
             ip tuntap add dev "$VIRTAX_TRY_TAP" mode tap multi_queue vnet_hdr
             ip link set "$VIRTAX_TRY_TAP" up
             exec "$1" --ignored --nocapture

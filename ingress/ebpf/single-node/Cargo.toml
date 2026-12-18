@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "virtax-single-node-ebpf"
+license = "GPL-2.0-only"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.3"
+virtax-network-maps = { path = "../../../worker/network/maps" }
+
+[[bin]]
+name = "virtax-single-node-ebpf"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+debug = 2
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

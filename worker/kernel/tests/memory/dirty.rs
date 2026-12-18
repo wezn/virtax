@@ -23,7 +23,7 @@ fn written(control: &Control, region: &virtax_host_module::Region) -> Vec<(u64, 
 #[ignore = "needs root and the host module loaded"]
 fn a_page_written_after_written_told_it_is_told_again_even_when_mprotect_makes_it_writable() {
     let run = std::process::id();
-    let control = Control::open().expect("the host module is loaded");
+    let control = crate::common::open().expect("the host module is loaded");
     let (region, mapping) = mapped(&control, SIZE, &[], &format!("dirty-{run}"));
     for page in 0..8 {
         mapping.write(page, 0x11);
@@ -51,7 +51,7 @@ fn a_page_written_after_written_told_it_is_told_again_even_when_mprotect_makes_i
 #[ignore = "needs root and the host module loaded"]
 fn a_frozen_layer_keeps_its_bytes_when_a_pte_written_told_is_made_writable_again_by_mprotect() {
     let run = std::process::id();
-    let control = Control::open().expect("the host module is loaded");
+    let control = crate::common::open().expect("the host module is loaded");
     let (region, mapping) = mapped(&control, SIZE, &[], &format!("dirty-frozen-{run}"));
     mapping.write(5, 0x11);
     assert_eq!(written(&control, &region), vec![(5, 1)]);
@@ -100,7 +100,7 @@ fn a_frozen_layer_takes_no_write_begun_after_its_freeze_while_written_is_asked_b
     const PAGES: u64 = 16384;
     const FREEZES: usize = 40;
     let run = std::process::id();
-    let control = Arc::new(Control::open().expect("the host module is loaded"));
+    let control = Arc::new(crate::common::open().expect("the host module is loaded"));
     let (region, mapping) = mapped(&control, PAGES, &[], &format!("dirty-beside-{run}"));
     let stop = Arc::new(AtomicBool::new(false));
     let sequence = Arc::new(AtomicU64::new(1));

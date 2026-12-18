@@ -2472,6 +2472,7 @@ impl StorageLink for FakeStorage {
                 keeps_logs: !old_build,
                 store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
                 fresh: store.is_some_and(|(_, fresh)| fresh),
+                answers_known_store: false,
             })))
             .await
             .map_err(|_| Status::internal("the fake storage server cannot talk"))?;

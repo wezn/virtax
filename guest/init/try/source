@@ -104,6 +104,10 @@ fi
 
 covered=$({
     printf '%s\n' Cargo.lock Cargo.toml rust-toolchain.toml .cargo guest/crates guest/firmware guest/init/builder guest/init/try guest/linux
+    # The ARM64 guest driver uses the host module's Zig ABI and compiler selection.
+    if [ "$(uname -m)" = aarch64 ]; then
+        printf '%s\n' worker/kernel/compiler worker/kernel/zig-as-c-arm64 worker/kernel/zig-kernel
+    fi
     printf '%s\n' "$own"
 } | LC_ALL=C sort -u)
 if [ "$mode" = paths ]; then

@@ -13,7 +13,7 @@ use crate::mapping::Mapping;
 #[ignore = "needs root and the host module loaded"]
 fn remove_and_forget_give_up_only_what_nothing_uses() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let base = Base::imported(&control, "given", PAGES);
     let nowhere = RegionName::try_from(format!("nowhere-{run}")).unwrap();
     assert!(matches!(
@@ -142,7 +142,7 @@ fn remove_and_forget_give_up_only_what_nothing_uses() {
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn nothing_is_left_once_everything_is_removed() {
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let storage = Storage::open().unwrap();
     cycle(&control, &storage, 0);
     cycle(&control, &storage, 1);

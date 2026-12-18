@@ -37,6 +37,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|line| !line.starts_with('#'))
                     .flat_map(str::split_whitespace),
             )
+            // Keep generated C type numbering deterministic across builders.
+            .arg("-j1")
             .arg(format!("-femit-bin={}", out.join("guest.c").display()))
             .arg("zig/guest.zig")
             .status()?;

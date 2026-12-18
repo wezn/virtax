@@ -698,8 +698,8 @@ fn a_host_tells_whether_it_runs_with_the_state_s_keys_without_telling_a_key() {
 
 #[test]
 fn not_this_cluster_names_every_such_node_as_a_conflict() {
-    let refused =
-        crate::up::not_this_cluster(vec!["worker-2".into(), "ctl-0".into()]).expect_err("refused");
+    let refused = crate::up::not_this_cluster(vec!["worker-2".into(), "ctl-0".into()], Vec::new())
+        .expect_err("refused");
     let failure = refused
         .downcast::<Failure>()
         .expect("named as the spec does");
@@ -708,7 +708,94 @@ fn not_this_cluster_names_every_such_node_as_a_conflict() {
         "error: the state is not the one this cluster was made with\n  nodes: ctl-0, worker-2\n"
     );
     assert_eq!(failure.exit(), 4);
-    assert!(crate::up::not_this_cluster(Vec::new()).is_ok());
+    assert!(crate::up::not_this_cluster(Vec::new(), Vec::new()).is_ok());
+    let refused = crate::up::not_this_cluster(
+        vec!["ctl-0".into()],
+        vec![crate::failure::Leftovers {
+            node: "ctl-0".into(),
+            take_off: vec![
+                "the service virtax-control: sudo systemctl disable --now virtax-control.service"
+                    .into(),
+                "its configuration, with the other state's keys: sudo rm -rf /etc/virtax".into(),
+            ],
+        }],
+    )
+    .expect_err("refused");
+    assert_eq!(
+        refused.downcast::<Failure>().expect("named").problem(false),
+        "error: the state is not the one this cluster was made with\n  nodes: ctl-0\n  leftovers:\n    ctl-0: the service virtax-control: sudo systemctl disable --now virtax-control.service\n    ctl-0: its configuration, with the other state's keys: sudo rm -rf /etc/virtax\n  stays: the packages a first run installed from the distribution (ca-certificates, curl, nftables): a new run takes them as they are\n"
+    );
+}
+
+/// What the look at a control node's host says it would take off, on a host under `root` with control's data when
+/// `ran`, and a virtax-control whose `keys` says `keys` (fails when None).
+fn left(ran: bool, keys: Option<&str>) -> Vec<String> {
+    let root = TempDir::new().expect("a directory");
+    for dir in [
+        "etc/virtax",
+        "etc/systemd/system/virtax-control.service.d",
+        "usr/local/bin",
+        "var/lib/virtax/control",
+    ] {
+        std::fs::create_dir_all(root.path().join(dir)).expect("a directory");
+    }
+    for file in [
+        "etc/virtax/control.toml",
+        "etc/systemd/system/virtax-control.service",
+        "etc/systemd/system/virtax-console.service",
+        "etc/systemd/system/virtax-single-node.service",
+        "usr/local/bin/virtax-control",
+    ] {
+        std::fs::write(root.path().join(file), "").expect("a file");
+    }
+    if ran {
+        std::fs::write(root.path().join("var/lib/virtax/control/log"), "").expect("its log");
+    }
+    let control = root.path().join("virtax-control-stand-in");
+    crate::stubs::executable(
+        &control,
+        &match keys {
+            Some(said) => format!("#!/bin/sh\nprintf '%s' '{said}'\n"),
+            None => "#!/bin/sh\nexit 1\n".to_owned(),
+        },
+    );
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(crate::up::LEFTOVERS_LOOK)
+        .env("leftovers_root", root.path())
+        .env("virtax_control", &control)
+        .output()
+        .expect("sh runs");
+    assert!(output.status.success());
+    crate::up::taken_off(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[test]
+fn a_host_that_holds_only_a_first_run_s_control_node_is_told_what_to_take_off() {
+    let all = [
+        "the service virtax-console: sudo systemctl disable --now virtax-console.service",
+        "the service virtax-control: sudo systemctl disable --now virtax-control.service",
+        "the service virtax-single-node: sudo systemctl disable --now virtax-single-node.service",
+        "its units: sudo rm -rf /etc/systemd/system/virtax-*.service /etc/systemd/system/virtax-*.service.d && sudo systemctl daemon-reload",
+        "its programs: sudo rm -f /usr/local/bin/virtax-control",
+        "its configuration, with the other state's keys: sudo rm -rf /etc/virtax",
+        "what it recorded: sudo rm -rf /var/lib/virtax",
+    ];
+    assert_eq!(
+        left(false, None),
+        all,
+        "control never started: no cluster at all"
+    );
+    for keys in [
+        Some("ID\tNAME\tMADE\tUSED\n"),
+        Some("ID\tNAME\tMADE\tUSED\nkey_1\tvirtax-install\t2026-12-18T16:58:59Z\t-\n"),
+        None,
+    ] {
+        assert!(
+            left(true, keys).is_empty(),
+            "a control node that ran is never named, its keys listed, revoked or not answering: {keys:?}"
+        );
+    }
 }
 
 /// Steps that stop at the first file of a making until `go` says so, or until

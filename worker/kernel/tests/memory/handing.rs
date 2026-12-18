@@ -1,7 +1,5 @@
 use std::os::fd::AsRawFd;
 
-use virtax_host_module::Control;
-
 use crate::common::{Base, PAGES, base_page, mapped, pages, removed, stamped};
 use crate::mapping::Address;
 
@@ -109,7 +107,7 @@ fn handed_memory_is_written() {
 #[ignore = "needs root and the host module loaded"]
 fn another_process_writes_to_memory_it_was_handed() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let base = Base::imported(&control, "handed", PAGES);
     let (region, mapping) = mapped(
         &control,

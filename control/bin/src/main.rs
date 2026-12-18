@@ -288,36 +288,45 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
         });
     }
     let cluster = Arc::clone(&api.cluster);
+    let api_server = || {
+        virtax_program::server()
+            .add_service(gate.layer(api_layer.layer(ClusterServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(NetworkServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(DiskServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(MachineServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(PointServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(RangeServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(PortServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(GatewayServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(HostServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(ZoneServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(IssuerServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(CertificateServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(SecretServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(RegistryCredentialServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(AccessServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(HostServiceServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(GuestServiceServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(InsideServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(LicenseServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(UsageReportsServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(FsServer::new(api.clone()))))
+    };
+    let api_at = SocketAddr::new(own.listen, virtax_control_api::PORT);
+    let api_also = own.api_listen.filter(|at| *at != api_at);
     let served = tokio::try_join!(
-        virtax_program::serve_tcp_within(
-            virtax_program::server()
-                .add_service(gate.layer(api_layer.layer(ClusterServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(NetworkServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(DiskServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(MachineServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(PointServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(RangeServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(PortServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(GatewayServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(HostServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(ZoneServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(IssuerServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(CertificateServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(SecretServer::new(api.clone()))))
-                .add_service(
-                    gate.layer(api_layer.layer(RegistryCredentialServer::new(api.clone())))
-                )
-                .add_service(gate.layer(api_layer.layer(AccessServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(HostServiceServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(GuestServiceServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(InsideServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(LicenseServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(UsageReportsServer::new(api.clone()))))
-                .add_service(gate.layer(api_layer.layer(FsServer::new(api)))),
-            SocketAddr::new(own.listen, virtax_control_api::PORT),
-            stop.clone(),
-            STOPPING,
-        ),
+        virtax_program::serve_tcp_within(api_server(), api_at, stop.clone(), STOPPING),
+        {
+            let (also, stop) = (api_also.map(|at| (api_server(), at)), stop.clone());
+            async move {
+                match also {
+                    Some((server, at)) => {
+                        virtax_program::serve_tcp_within(server, at, stop, STOPPING).await
+                    }
+                    None => Ok(()),
+                }
+            }
+        },
         virtax_program::serve_tcp_within(
             virtax_program::server().add_service(nodes_layer.layer(nodes)),
             SocketAddr::new(own.listen, ports::NODES),

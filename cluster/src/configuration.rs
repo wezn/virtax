@@ -652,6 +652,10 @@ pub struct Own {
     pub at: NodeAddress,
     #[serde(default = "everywhere")]
     pub listen: IpAddr,
+    /// A control node's: the address and port its API also listens at for
+    /// callers, beside port 7400 of `listen`, where the other nodes and the
+    /// console reach it; only there unless given.
+    pub api_listen: Option<std::net::SocketAddr>,
     #[serde(default)]
     pub addresses: Vec<AddressBlock>,
     pub dns: Option<Dns>,
@@ -883,6 +887,12 @@ pub enum Unreadable {
         #[source]
         source: OnlyMissing,
     },
+    #[error("cannot use {}", path.display())]
+    ApiListen {
+        path: PathBuf,
+        #[source]
+        source: ApiListenClash,
+    },
     #[error("{} does not describe an endpoint in a fabric", path.display())]
     NotAnEndpoint {
         path: PathBuf,
@@ -915,6 +925,29 @@ impl fmt::Display for Sharer {
             Self::Dns(address) => write!(f, "carry this node's DNS listener, {address}"),
         }
     }
+}
+
+/// The port a control node's API listens on at its `listen`: the control
+/// API's own (virtax_control_api::PORT, which a control test holds equal).
+pub const CONTROL_API_PORT: u16 = 7400;
+
+/// An `api_listen` a control node could not bind beside a listener of its
+/// own: the same port at the same address, or at an address of every
+/// interface on either side, which takes the port on all of them.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "api_listen {at} cannot be bound beside this control node's {what} at {theirs}: both take port {port}{wide}; give api_listen another address or port, or leave it out",
+    port = at.port(),
+    wide = if at.ip().is_unspecified() || theirs.ip().is_unspecified() {
+        ", and an address of every interface takes it on all of them"
+    } else {
+        ""
+    }
+)]
+pub struct ApiListenClash {
+    pub at: std::net::SocketAddr,
+    pub what: &'static str,
+    pub theirs: std::net::SocketAddr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1038,6 +1071,12 @@ impl Configuration {
                 path: path.to_owned(),
                 source,
             })?;
+        configuration
+            .api_listen_clash()
+            .map_err(|source| Unreadable::ApiListen {
+                path: path.to_owned(),
+                source,
+            })?;
         Ok(configuration)
     }
 
@@ -1054,6 +1093,29 @@ impl Configuration {
             .as_ref()
             .map(|said| said.endpoint(self.own.at.as_str(), self.common.addresses.as_str()))
             .transpose()
+    }
+
+    /// Refuses an `api_listen` that cannot be bound beside the control
+    /// node's own listeners: its API, the nodes' port and the replica's
+    /// port, each at `listen`. One equal to the API's own address is served
+    /// once, and is no clash.
+    pub fn api_listen_clash(&self) -> Result<(), ApiListenClash> {
+        let Some(at) = self.own.api_listen else {
+            return Ok(());
+        };
+        let listen = |port| std::net::SocketAddr::new(self.own.listen, port);
+        if at == listen(CONTROL_API_PORT) {
+            return Ok(());
+        }
+        let own = [
+            ("API", listen(CONTROL_API_PORT)),
+            ("port for the nodes", listen(crate::ports::NODES)),
+            ("port for the replicas", listen(crate::ports::REPLICA)),
+        ];
+        match own.into_iter().find(|(_, theirs)| clash(at, *theirs)) {
+            Some((what, theirs)) => Err(ApiListenClash { at, what, theirs }),
+            None => Ok(()),
+        }
     }
 
     pub fn check(&self) -> Result<(), OnlyMissing> {
@@ -1092,6 +1154,13 @@ impl Configuration {
     }
 }
 
+/// Whether two listeners cannot both be bound: one port, and one address or
+/// an address of every interface on either side.
+pub fn clash(one: std::net::SocketAddr, other: std::net::SocketAddr) -> bool {
+    one.port() == other.port()
+        && (one.ip() == other.ip() || one.ip().is_unspecified() || other.ip().is_unspecified())
+}
+
 impl RangeConfig {
     pub fn spans(&self) -> Vec<virtax_machine::proto::PortRange> {
         self.only
@@ -1125,6 +1194,9 @@ mod overcommit_tests;
 
 #[cfg(test)]
 mod binding_tests;
+
+#[cfg(test)]
+mod api_listen_tests;
 
 #[cfg(test)]
 mod tests {

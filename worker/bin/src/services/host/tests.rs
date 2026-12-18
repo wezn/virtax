@@ -10,17 +10,38 @@ id -G > "$OUT/groups.$$"
 printf '%s\n' "$@" > "$OUT/.args.$$"
 mv "$OUT/.args.$$" "$OUT/args.$$"
 if [ -n "$END" ]; then exit 3; fi
+if [ -n "$STUBBORN" ]; then trap '' TERM; fi
 exec sleep 600
 "#;
 
-struct Fake;
+/// A registry whose tag can move and whose pulls can fail, counting them.
+#[derive(Clone)]
+struct Fake {
+    digest: Arc<Mutex<String>>,
+    pull_fails: Arc<std::sync::atomic::AtomicBool>,
+    pulls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self {
+            digest: Arc::new(Mutex::new("sha256:abc1".to_owned())),
+            pull_fails: Arc::default(),
+            pulls: Arc::default(),
+        }
+    }
+}
 
 impl Fetch for Fake {
     fn resolve(&self, _: &str) -> anyhow::Result<String> {
-        Ok("sha256:abc1".to_owned())
+        Ok(self.digest.lock().unwrap().clone())
     }
 
     fn unpack(&self, _: &str, _: &str, into: &Path) -> anyhow::Result<Says> {
+        if self.pull_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            bail!("the registry is down");
+        }
+        self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         fs::create_dir_all(into.join("bin"))?;
         fs::write(into.join("bin/serve"), SERVE)?;
         fs::set_permissions(into.join("bin/serve"), fs::Permissions::from_mode(0o755))?;
@@ -37,6 +58,7 @@ struct Trial {
     place: tempfile::TempDir,
     out: PathBuf,
     secrets: Secrets,
+    fake: Fake,
 }
 
 impl Trial {
@@ -48,6 +70,7 @@ impl Trial {
             place,
             out,
             secrets: Secrets::default(),
+            fake: Fake::default(),
         }
     }
 
@@ -60,7 +83,7 @@ impl Trial {
         Arc::new(Hosts {
             root: self.place.path().join("host"),
             pids: self.place.path().join("pids"),
-            fetch: Arc::new(Fake),
+            fetch: Arc::new(self.fake.clone()),
             users,
             secret: Arc::new(move |store, name| {
                 secrets
@@ -118,7 +141,7 @@ impl Trial {
     }
 
     fn pid(&self) -> Option<u32> {
-        found(&self.place.path().join("pids/echo"))
+        found(&self.place.path().join("pids/echo")).map(|(pid, _)| pid)
     }
 }
 
@@ -219,6 +242,265 @@ async fn a_restarted_worker_finds_its_host_service_running_and_starts_no_other()
     assert_eq!(trial.started("args").len(), 1);
     assert_eq!(trial.pid(), Some(pid));
     again.cancel();
+}
+
+impl Trial {
+    fn secret(&self, value: &[u8]) {
+        self.secrets
+            .lock()
+            .unwrap()
+            .insert(("st".to_owned(), "tok".to_owned()), value.to_vec());
+    }
+
+    /// A copy started by one worker, which then stops as a worker restarting
+    /// does: its copy runs on.
+    async fn started_by_a_worker_before(&self, service: &HostService) -> u32 {
+        let first = CancellationToken::new();
+        self.hosts().keep(std::slice::from_ref(service), &first);
+        self.until_started(1).await;
+        let pid = self.pid().unwrap();
+        first.cancel();
+        pid
+    }
+
+    fn directory(&self) -> PathBuf {
+        self.place.path().join("host/echo")
+    }
+}
+
+/// Whether `pid` still runs, a zombie of the test's own not counted.
+fn runs(pid: u32) -> bool {
+    stat(pid).is_some_and(|stat| !matches!(stat.state, 'Z' | 'X'))
+}
+
+async fn until_ended(pid: u32) {
+    for _ in 0..500 {
+        if !runs(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the copy {pid} never ends");
+}
+
+#[tokio::test]
+async fn a_restarted_worker_replaces_a_copy_whose_config_changed() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+
+    let mut changed = trial.service("");
+    changed.config = Some(serde_json::json!({ "greeting": "hello" }));
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[changed], &again);
+    trial.until_started(2).await;
+    until_ended(old).await;
+    let new = trial.pid().unwrap();
+    assert_ne!(new, old);
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(trial.directory().join("config.json")).unwrap()).unwrap();
+    assert_eq!(config, serde_json::json!({ "greeting": "hello" }));
+    again.cancel();
+}
+
+#[tokio::test]
+async fn a_restarted_worker_replaces_a_copy_whose_secret_changed_and_keeps_no_value() {
+    let trial = Trial::new();
+    trial.secret(b"first-value");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    let record = fs::read_to_string(trial.place.path().join("pids/.started/echo")).unwrap();
+    assert!(!record.contains("first-value"), "{record}");
+    assert!(record.contains(r#""store":"st","name":"tok""#), "{record}");
+
+    trial.secret(b"second-value");
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    trial.until_started(2).await;
+    until_ended(old).await;
+    assert!(
+        trial.started("env")[1]
+            .lines()
+            .any(|line| line == "TOKEN=second-value")
+    );
+    again.cancel();
+}
+
+#[tokio::test]
+async fn a_restarted_worker_that_cannot_read_a_secret_yet_keeps_the_copy_until_it_can() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    trial.secrets.lock().unwrap().clear();
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(trial.pid(), Some(old));
+    trial.secret(b"s");
+    tokio::time::sleep(RECHECK + Duration::from_secs(2)).await;
+    assert_eq!(trial.pid(), Some(old));
+    assert_eq!(trial.started("args").len(), 1);
+    again.cancel();
+}
+
+#[tokio::test]
+async fn a_restarted_worker_ends_a_service_no_longer_listed_and_removes_its_directory() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    assert!(trial.directory().is_dir());
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[], &again);
+    until_ended(old).await;
+    for _ in 0..100 {
+        if !trial.directory().exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!trial.directory().exists());
+    assert!(!trial.place.path().join("pids/echo").exists());
+    assert!(!trial.place.path().join("pids/.started/echo").exists());
+    assert_eq!(trial.started("args").len(), 1);
+    again.cancel();
+}
+
+#[tokio::test]
+async fn a_copy_that_does_not_end_when_asked_is_killed_after_the_patience() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial
+        .started_by_a_worker_before(&trial.service(r#", STUBBORN = "yes""#))
+        .await;
+
+    let since = Instant::now();
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[], &again);
+    tokio::time::sleep(PATIENCE / 2).await;
+    assert!(
+        runs(old),
+        "it ignores the signal, so it runs until the patience is over"
+    );
+    until_ended(old).await;
+    assert!(since.elapsed() >= PATIENCE);
+    again.cancel();
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn what_a_copy_was_started_with_is_open_to_the_worker_alone() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let pids = trial.place.path().join("pids");
+    fs::create_dir_all(pids.join(".started")).unwrap();
+    fs::set_permissions(&pids, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(pids.join(".started"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(pids.join(".started/echo"), "{}").unwrap();
+    fs::set_permissions(
+        pids.join(".started/echo"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    let stop = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &stop);
+    trial.until_started(1).await;
+    assert_eq!(mode(&pids), 0o700);
+    assert_eq!(mode(&pids.join(".started")), 0o700);
+    assert_eq!(mode(&pids.join(".started/echo")), 0o600);
+    assert_eq!(mode(&pids.join("echo")), 0o600);
+    assert_eq!(mode(&pids.join(".key")), 0o600);
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn a_copy_compared_again_later_and_found_to_differ_is_replaced() {
+    let trial = Trial::new();
+    trial.secret(b"first");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    trial.secrets.lock().unwrap().clear();
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(trial.pid(), Some(old), "kept while it cannot be compared");
+    trial.secret(b"second");
+    trial.until_started(2).await;
+    until_ended(old).await;
+    assert_ne!(trial.pid(), Some(old));
+    assert!(
+        trial.started("env")[1]
+            .lines()
+            .any(|line| line == "TOKEN=second")
+    );
+    again.cancel();
+}
+
+#[tokio::test]
+async fn a_restarted_worker_replaces_a_copy_whose_tag_moved() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    *trial.fake.digest.lock().unwrap() = "sha256:abc2".to_owned();
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    trial.until_started(2).await;
+    until_ended(old).await;
+    assert_eq!(
+        trial.fake.pulls.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(
+        fs::read_to_string(trial.directory().join("digest")).unwrap(),
+        "sha256:abc2"
+    );
+    again.cancel();
+}
+
+#[tokio::test]
+async fn a_copy_whose_new_image_cannot_be_pulled_runs_on_until_it_can() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    *trial.fake.digest.lock().unwrap() = "sha256:abc2".to_owned();
+    trial
+        .fake
+        .pull_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        runs(old),
+        "the old copy is not ended for a new one that cannot start"
+    );
+    assert_eq!(trial.pid(), Some(old));
+    assert_eq!(trial.started("args").len(), 1);
+
+    trial
+        .fake
+        .pull_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    trial.until_started(2).await;
+    until_ended(old).await;
+    again.cancel();
+}
+
+#[test]
+fn the_keyed_digest_is_hmac_sha256() {
+    assert_eq!(
+        hex(&keyed(
+            b"key",
+            b"The quick brown fox jumps over the lazy dog"
+        )),
+        "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    );
 }
 
 #[test]

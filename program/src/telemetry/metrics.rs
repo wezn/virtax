@@ -51,6 +51,9 @@ pub mod storage {
     pub const LOCAL_FREE: &str = "virtax.storage.local.free";
     pub const LOCAL_TIGHT: &str = "virtax.storage.local.tight";
     pub const CACHE_EVICTED_BYTES: &str = "virtax.storage.cache.evicted.bytes";
+    /// Fetched chunks handed to their readers and not kept on the worker's
+    /// disk, for the memory waiting to be kept was at its bound.
+    pub const CHUNK_UNKEPT_BYTES: &str = "virtax.storage.chunk.unkept.bytes";
     /// How long a machine's write waited for its disk's log to come within
     /// its bound in the pool.
     pub const WRITE_WAIT_DURATION: &str = "virtax.storage.write.wait.duration";

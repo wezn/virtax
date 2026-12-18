@@ -13,6 +13,12 @@ fn the_manifest_reads_without_kernels_and_still_reads_an_older_one() {
     )
     .expect("a manifest of a release that carries the module only as its source");
     assert_eq!(new.version, "r2");
+    assert_eq!(new.glibc, None, "a release before it said no C library");
+    let said: ReleaseManifest = serde_json::from_str(
+        r#"{"version":"r3","host_module_deb":"virtax-host-dkms_r3_all.deb","guest_library":"g","glibc":"2.34"}"#,
+    )
+    .expect("a manifest that says the C library its programs need");
+    assert_eq!(said.glibc.as_deref(), Some("2.34"));
     let old: ReleaseManifest = serde_json::from_str(
         r#"{"version":"r1","kernel_release":"6.17.0-42-generic","kernel_releases":["6.17.0-42-generic"],"kernel_compilers":{"6.17.0-42-generic":"gcc-13"},"guest_library":"g"}"#,
     )
@@ -155,7 +161,7 @@ fn a_worker_below_6_17_is_refused_before_anything_is_fetched_or_changed() {
     assert_eq!(code, 1);
     assert_eq!(
         said,
-        "this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later"
+        "this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (with trixie-backports in apt's sources: apt install -t trixie-backports linux-image-amd64)"
     );
     assert!(calls.is_empty(), "{calls:?}");
 }
@@ -196,8 +202,8 @@ fn a_worker_the_module_cannot_be_built_on_is_refused_before_anything_is_changed(
 #[test]
 fn every_worker_the_preflight_finds_wrong_is_named_in_one_refusal() {
     let refused = crate::up::preflight_refusal(vec![
-        "preflight failed on node 'w2' (w2): this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later".to_owned(),
-        "preflight failed on node 'w1' (w1): this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later".to_owned(),
+        "preflight failed on node 'w2' (w2): this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (with trixie-backports in apt's sources: apt install -t trixie-backports linux-image-amd64)".to_owned(),
+        "preflight failed on node 'w1' (w1): this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (with trixie-backports in apt's sources: apt install -t trixie-backports linux-image-amd64)".to_owned(),
     ])
     .expect_err("a refusal");
     let said = format!("{refused:#}");

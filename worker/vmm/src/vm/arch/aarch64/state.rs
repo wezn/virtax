@@ -1,4 +1,4 @@
-//! State for a local ARM64 point. KVM stores the ITS tables and pending
+//! State for an ARM64 point. KVM stores the ITS tables and pending
 //! LPIs in guest RAM, so callers must copy RAM *after* saving the chips.
 use super::flash::{self, Flash};
 use super::fw_cfg::{self, FwCfg};
@@ -9,8 +9,9 @@ use anyhow::{Context, ensure};
 use kvm_bindings::*;
 use kvm_ioctls::{DeviceFd, Kvm, VcpuFd, VmFd};
 use std::sync::{Arc, Mutex};
+use vmm_sys_util::fam::FamStruct;
 
-// Local points require the same CPU model and feature registers. A bit-by-bit
+// ARM64 points require the same CPU model and feature registers. A bit-by-bit
 // superset test would be wrong for ARM's multi-bit architectural fields.
 // MIDR, PFR0..2, DFR0..1, ISAR0..2, MMFR0..3, CTR.
 const FEATURES: [u16; 14] = [
@@ -37,7 +38,7 @@ impl std::str::FromStr for Shown {
         let mut parts = s.split('/');
         ensure!(
             parts.next() == Some("aarch64-gicv3-its-v1"),
-            "not an ARM64 local snapshot"
+            "unrecognized ARM64 CPU model"
         );
         let mut shown = Self::default();
         for value in &mut shown.0 {
@@ -325,7 +326,7 @@ impl Host {
 }
 
 fn registers(cpu: &VcpuFd) -> anyhow::Result<Vec<u64>> {
-    let mut list = RegList::new(500).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let mut list = RegList::new(kvm_reg_list::max_len()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     cpu.get_reg_list(&mut list)?;
     Ok(list.as_slice().to_owned())
 }
@@ -391,6 +392,29 @@ mod tests {
         other.0[1] |= 4;
         assert_eq!(cpu.lacks(&other).len(), 1);
         assert!(cpu.lacks(&cpu).is_empty());
+    }
+
+    #[test]
+    fn every_saved_processor_must_supply_the_same_complete_feature_set() {
+        let cpu = saved::Processor {
+            arm_registers: FEATURES
+                .into_iter()
+                .map(|id| saved::ArmRegister {
+                    id: sysreg(id),
+                    value: u64::from(id).to_le_bytes().to_vec(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut other = cpu.clone();
+        let shown = shown_saved([&cpu, &other]).unwrap();
+        assert_eq!(shown.midr(), u64::from(FEATURES[0]));
+        other.arm_registers[0].value[0] ^= 1;
+        assert!(shown_saved([&cpu, &other]).is_err());
+        other.arm_registers[0].value.pop();
+        assert!(shown_saved([&other]).is_err());
+        other.arm_registers.remove(0);
+        assert!(shown_saved([&other]).is_err());
     }
 
     #[test]

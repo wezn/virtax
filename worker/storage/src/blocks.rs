@@ -64,14 +64,20 @@ struct Attachment {
     watcher: Option<tokio::task::AbortHandle>,
 }
 
-const SERVED: Duration = Duration::from_secs(5);
+/// How long a stop waits for the serving threads of all its attachments.
+pub const SERVED: Duration = Duration::from_secs(5);
 
 impl Attachment {
-    fn end(mut self) {
+    fn end(self) {
         self.ending.end();
+        self.wait(Instant::now() + SERVED);
+    }
+
+    /// Waits until `until` for its serving thread, once its ending is told;
+    /// a thread still working then is left to end by itself.
+    fn wait(mut self, until: Instant) {
         if let Some(thread) = self.thread.take() {
-            let started = Instant::now();
-            while !thread.is_finished() && started.elapsed() < SERVED {
+            while !thread.is_finished() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(10));
             }
             match thread.is_finished() {
@@ -253,8 +259,14 @@ impl Blocks {
             .drain()
             .map(|(_, a)| a)
             .collect();
+        // Every attachment is told to end first, then all are waited for
+        // within one bound, so however many are stuck the stop waits once.
+        for attachment in &all {
+            attachment.ending.end();
+        }
+        let until = Instant::now() + SERVED;
         for attachment in all {
-            attachment.end();
+            attachment.wait(until);
         }
     }
 

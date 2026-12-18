@@ -1,5 +1,12 @@
 #[cfg(test)]
 mod answers_tests;
+#[cfg(test)]
+mod api_listen_tests;
+#[cfg(test)]
+mod apt_tests;
+mod cluster_part;
+#[cfg(test)]
+mod cluster_part_tests;
 mod control_api;
 #[cfg(any(test, feature = "try"))]
 mod endpoint;
@@ -22,9 +29,16 @@ mod module_load_tests;
 mod module_source_tests;
 #[cfg(test)]
 mod nowhere_tests;
+mod one_host;
+#[cfg(test)]
+mod one_host_tests;
 #[cfg(test)]
 mod reconcile_tests;
+#[cfg(test)]
+mod refusals_tests;
 mod render;
+#[cfg(test)]
+mod single_node_tests;
 mod spec;
 mod ssh;
 mod state;
@@ -45,6 +59,28 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 const EXAMPLE_CLUSTER: &str = include_str!("../cluster.example.toml");
+const EXAMPLE_SINGLE_NODE: &str = include_str!("../single-node.example.toml");
+
+/// Which cluster file a person starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Starter {
+    /// One host that is the control node, the worker and the ingress node at once
+    SingleNode,
+    /// Nodes on hosts of their own with a shared pool on an NVMe over TCP target
+    Cluster,
+}
+
+impl Starter {
+    fn text(self) -> &'static str {
+        match self {
+            Starter::SingleNode => EXAMPLE_SINGLE_NODE,
+            Starter::Cluster => EXAMPLE_CLUSTER,
+        }
+    }
+}
+
+/// What the installer asks when it is not told which starter to write.
+const STARTERS: &str = "Which cluster file do you want to start from?\n  1. A single node (try Virtax quickly)\n  2. A full cluster (multi-node deployment for production-like workloads)\n";
 
 const ROOT_AFTER_HELP: &str = "\
 Quickstart:
@@ -57,10 +93,11 @@ Quickstart:
        virtax-install up cluster.toml
 
 Requirements:
-  - Target hosts: Ubuntu 24.04 with systemd, all matching the release (x86_64 or arm64)
+  - Target hosts: Linux with systemd, all matching the release (x86_64 or arm64)
   - Access: non-interactive SSH (~/.ssh/config, ssh-agent, ProxyJump) and passwordless sudo
-  - Workers: /dev/kvm, NVMe-oF storage (a file pool only in a cluster of one worker), and
-    Linux 6.17 or later with 4 KiB pages and matching headers for the DKMS package
+  - Workers: /dev/kvm, NVMe-oF storage (a file pool only in a cluster of one worker), and a
+    generic kernel of 6.17 or later with 4 KiB pages and matching headers for DKMS
+    (some cloud flavours lack what the module needs)
 
 State & Releases:
   - Generated cluster secrets (kek, node-key, default CA, operator api-key) are saved in
@@ -85,7 +122,7 @@ drained first, added nodes are joined, and removed nodes are drained and left cl
 #[derive(Parser)]
 #[command(
     name = "virtax-install",
-    about = "Install and configure a Virtax cluster on Ubuntu servers over SSH",
+    about = "Install and configure a Virtax cluster on Debian-based servers over SSH",
     after_help = ROOT_AFTER_HELP
 )]
 struct Flags {
@@ -103,6 +140,9 @@ enum Command {
         /// Overwrite an existing file
         #[arg(long)]
         force: bool,
+        /// Which starter to write, single-node or cluster, without being asked
+        #[arg(long, value_enum)]
+        example: Option<Starter>,
     },
     /// Install or converge a Virtax cluster from cluster.toml (idempotent)
     #[command(after_help = UP_AFTER_HELP)]
@@ -168,20 +208,77 @@ enum EndpointAction {
     },
 }
 
+/// The starter `example` names; else, with a terminal on standard input, the one the person chooses, asked again
+/// until they answer 1 or 2; else, with no terminal to ask on, the full cluster's, the file `init` always wrote.
+fn chosen_starter(
+    example: Option<Starter>,
+    terminal: bool,
+    answers: &mut dyn std::io::BufRead,
+    asked: &mut dyn std::io::Write,
+) -> Result<Starter> {
+    if let Some(starter) = example {
+        return Ok(starter);
+    }
+    if !terminal {
+        return Ok(Starter::Cluster);
+    }
+    loop {
+        asked.write_all(STARTERS.as_bytes())?;
+        asked.write_all(b"> ")?;
+        asked.flush()?;
+        let mut line = String::new();
+        if answers.read_line(&mut line)? == 0 {
+            return Err(failure::Failure::NotChosen {
+                offered: vec!["single-node", "cluster"],
+            }
+            .into());
+        }
+        match line.trim() {
+            "1" => return Ok(Starter::SingleNode),
+            "2" => return Ok(Starter::Cluster),
+            _ => {}
+        }
+    }
+}
+
 pub fn write_starter_config(path: &Path, force: bool) -> Result<()> {
+    write_starter(path, force, Starter::Cluster)
+}
+
+/// Writes `starter` at `path`, after the file that is there was looked for.
+fn init(
+    path: &Path,
+    force: bool,
+    example: Option<Starter>,
+    terminal: bool,
+    answers: &mut dyn std::io::BufRead,
+    asked: &mut dyn std::io::Write,
+) -> Result<Starter> {
+    refuse_a_file_there(path, force)?;
+    let starter = chosen_starter(example, terminal, answers, asked)?;
+    write_starter(path, force, starter)?;
+    Ok(starter)
+}
+
+fn refuse_a_file_there(path: &Path, force: bool) -> Result<()> {
     if path.exists() && !force {
         bail!(
             "{} already exists (pass --force to overwrite)",
             path.display()
         );
     }
+    Ok(())
+}
+
+fn write_starter(path: &Path, force: bool, starter: Starter) -> Result<()> {
+    refuse_a_file_there(path, force)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
-    std::fs::write(path, EXAMPLE_CLUSTER)
+    std::fs::write(path, starter.text())
         .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
 }
@@ -193,13 +290,34 @@ async fn main() -> ExitCode {
 
     let flags = Flags::parse();
     let result = match flags.command {
-        Command::Init { path, force } => write_starter_config(&path, force).map(|()| {
-            println!("Wrote starter cluster config to {}", path.display());
-            println!(
-                "Edit it with your hosts and NVMe-oF storage, then run:\n  virtax-install up {} --dry-run",
-                path.display()
-            );
-        }),
+        Command::Init {
+            path,
+            force,
+            example,
+        } => {
+            use std::io::IsTerminal as _;
+            let terminal = std::io::stdin().is_terminal();
+            init(
+                &path,
+                force,
+                example,
+                terminal,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+            )
+            .map(|starter| {
+                println!("Wrote starter cluster config to {}", path.display());
+                println!(
+                    "{}\n  virtax-install up {} --dry-run",
+                    match starter {
+                        Starter::SingleNode => "Edit it with your host, then run:",
+                        Starter::Cluster =>
+                            "Edit it with your hosts and NVMe-oF storage, then run:",
+                    },
+                    path.display()
+                );
+            })
+        }
         Command::Up {
             cluster,
             state,

@@ -702,3 +702,137 @@ fn the_edge_runs_on_vlan_cards_whose_names_have_a_dot() {
         drop(network);
     });
 }
+
+/// Runs `test` on another thread in a network namespace of its own, set up as
+/// [`isolated`] sets one up, with `pins` as its pin directory: a second node's
+/// network beside the first on the same host.
+fn beside<T: Send>(
+    settings: &Settings,
+    pins: &std::path::Path,
+    test: impl FnOnce(Settings) -> T + Send,
+) -> T {
+    let mut settings = settings.clone();
+    settings.pins = pins.to_owned();
+    settings.edges = Vec::new();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // SAFETY: unshare touches no memory; CLONE_NEWNET moves only this thread to a network namespace of its own.
+                let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+                assert_eq!(unshared, 0, "unshare: {}", std::io::Error::last_os_error());
+                let mut netlink = Netlink::open().expect("a netlink socket");
+                let lo = system::index("lo").expect("lo");
+                netlink.set(lo, Change::Up).expect("lo up");
+                netlink
+                    .add_address(lo, super::THIS)
+                    .expect("this host's address on lo");
+                if !super::dummies() {
+                    netlink
+                        .make_pair(crate::DEVICE, "virtax-net0p")
+                        .expect("a pair in place of the dummy");
+                    let pair = system::index(crate::DEVICE).expect("the pair");
+                    netlink
+                        .without_arp(pair)
+                        .expect("a pair that answers no ARP, as a dummy");
+                }
+                test(settings)
+            })
+            .join()
+            .expect("the second node's thread")
+    })
+}
+
+/// An ingress node and a worker on one host, each in a network namespace and
+/// with a pin directory of its own: the worker's network, opened after the
+/// ingress's, leaves the edge attached on the card and the ingress's maps
+/// pinned, and each has its tunnel on the same port in its own namespace.
+/// Sharing one pin directory, as both did before --pins, the worker's open
+/// took the edge away.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_ingress_and_a_worker_on_one_host_each_keep_their_network() {
+    isolated("one-host", |settings| {
+        let card = card("vx-onehost");
+        let index = system::index(card.as_str()).expect("the card");
+        let ingress =
+            Network::open(with_edge(settings.clone(), card)).expect("the ingress's network opens");
+        assert!(attached(index, TcAttachType::Ingress).contains(&kernel_name("at_the_edge")));
+        let pins = std::path::PathBuf::from(format!("{}-worker", settings.pins.display()));
+        let worker_tunnel = beside(&settings, &pins, |settings| {
+            let worker = Network::open(settings).expect("the worker's network opens beside it");
+            let tunnel = system::index(TUNNEL);
+            drop(worker);
+            tunnel
+        });
+        drop(std::fs::remove_dir_all(&pins));
+        assert!(
+            worker_tunnel.is_some(),
+            "the worker has its tunnel in its namespace"
+        );
+        assert!(
+            attached(index, TcAttachType::Ingress).contains(&kernel_name("at_the_edge")),
+            "the edge is still attached on the card"
+        );
+        assert!(
+            settings.pins.join(names::PUBLIC).exists(),
+            "the ingress's public ports stay pinned"
+        );
+        assert!(
+            system::index(TUNNEL).is_some(),
+            "the ingress keeps its tunnel"
+        );
+        drop(ingress);
+    });
+}
+
+/// A second network over a pin directory another holds, as a worker beside
+/// an ingress node with no --pins of its own: it is refused, naming the
+/// directory, and the edge stays attached on the card. Opened over it, it
+/// would have taken the edge away with no error.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_second_network_over_one_pin_directory_is_refused_and_the_edge_stays() {
+    isolated("held-pins", |settings| {
+        let card = card("vx-held");
+        let index = system::index(card.as_str()).expect("the card");
+        let ingress =
+            Network::open(with_edge(settings.clone(), card)).expect("the ingress's network opens");
+        let pins = settings.pins.clone();
+        let refused = beside(&settings, &pins, |settings| {
+            Network::open(settings).err().map(|error| error.to_string())
+        });
+        let refused = refused.expect("the second network is refused");
+        assert!(
+            refused.contains("is held by another network")
+                && refused.contains(&*pins.to_string_lossy()),
+            "refused, naming the directory: {refused}"
+        );
+        assert!(
+            attached(index, TcAttachType::Ingress).contains(&kernel_name("at_the_edge")),
+            "the edge is still attached on the card"
+        );
+        drop(ingress);
+    });
+}
+
+/// A network that replaces another, as an upgrade starts the new program
+/// while the old one ends: it waits for the old one to let go of the pin
+/// directory, and opens.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_network_waits_a_moment_for_the_one_it_replaces_to_let_go() {
+    isolated("replaced", |settings| {
+        let (opened, open) = std::sync::mpsc::channel();
+        let old = settings.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let network = Network::open(old).expect("the old network opens");
+                let _ = opened.send(());
+                std::thread::sleep(Duration::from_millis(200));
+                drop(network);
+            });
+            open.recv().expect("the old network is open");
+            Network::open(settings.clone()).expect("the new network opens once the old lets go");
+        });
+    });
+}

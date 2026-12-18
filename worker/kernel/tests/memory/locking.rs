@@ -1,15 +1,15 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use std::os::fd::AsRawFd;
 
-use virtax_host_module::{Control, Memory, MemoryLayerName, PAGE, Pages, RegionName};
+use virtax_host_module::{Memory, MemoryLayerName, PAGE, Pages, RegionName};
 use virtax_machine::Bytes;
 
 use crate::abi::{self, Plain};
 use crate::away::{File, put_away};
-use crate::common::{Base, forgotten, freeze, frozen_layer, mapped, memory, own, removed};
+use crate::common::{Base, forgotten, freeze, frozen_layer, mapped, memory, own, removed, tid};
 use crate::mapping::Address;
 
 const MIB: u64 = 1 << 20;
@@ -127,7 +127,7 @@ fn threads_of_this_process(all: bool) -> Vec<String> {
 
 struct Shared {
     stop: AtomicBool,
-    control: Control,
+    control: crate::common::Opened,
     region: RegionName,
     memory: String,
     own: MemoryLayerName,
@@ -136,6 +136,7 @@ struct Shared {
     faulted: AtomicU64,
     protected: AtomicU64,
     asked: AtomicU64,
+    reader: OnceLock<i32>,
 }
 
 fn fault(shared: &Shared, address: &Address, seed: u64) {
@@ -189,7 +190,22 @@ fn protect(shared: &Shared, region_too: bool) {
     }
 }
 
+// The destination of a read is a fresh anonymous mapping. Each page copied
+// into it faults on the reader thread. On an emulated CPU one 64 MiB read
+// can take longer than STALLED even while it fills hundreds of pages a second.
+fn read_faults(reader: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/self/task/{reader}/stat")).ok()?;
+    // Field 10 (minflt). The name in field 2 may contain spaces and ')'.
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(7)?
+        .parse()
+        .ok()
+}
+
 fn read(shared: &Shared) {
+    shared.reader.set(tid()).expect("one reader");
     let size = usize::try_from(REGION * PAGE).expect("the test machine can do this");
     while !shared.stop.load(Ordering::Acquire) {
         let mut into = Fresh::new(size);
@@ -346,7 +362,7 @@ fn write_from(shared: &Shared) {
 /// writers queue on the mmap lock; no thread may stop making progress.
 fn beside(asker: Asker, label: &str) {
     let run = std::process::id();
-    let control = Control::open().expect("the host module is loaded");
+    let control = crate::common::open().expect("the host module is loaded");
     let base = Base::imported(&control, &format!("locking-{label}"), REGION);
     let file = File::made(&format!("locking-{label}"), 2 * REGION * PAGE);
     let away = put_away(&control, &file, KEEP);
@@ -358,7 +374,7 @@ fn beside(asker: Asker, label: &str) {
     );
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
-        control: Control::open().expect("the host module is loaded"),
+        control: crate::common::open().expect("the host module is loaded"),
         region: region.name.clone(),
         memory: format!("locking-{label}-{run}"),
         own: region.chain.own.clone(),
@@ -367,6 +383,7 @@ fn beside(asker: Asker, label: &str) {
         faulted: AtomicU64::new(0),
         protected: AtomicU64::new(0),
         asked: AtomicU64::new(0),
+        reader: OnceLock::new(),
     });
     let mut threads = Vec::new();
     for faulter in 0..FAULTERS {
@@ -396,15 +413,23 @@ fn beside(asker: Asker, label: &str) {
     ];
     let mut seen = counters.map(|(_, counter)| (counter.load(Ordering::Relaxed), Instant::now()));
     let until = Instant::now() + Duration::from_secs(seconds());
+    let mut copied = 0;
     let mut stuck = None;
     while Instant::now() < until && stuck.is_none() {
         std::thread::sleep(Duration::from_secs(1));
         if threads.iter().any(std::thread::JoinHandle::is_finished) {
             break;
         }
+        let faults = shared
+            .reader
+            .get()
+            .and_then(|&id| read_faults(id))
+            .unwrap_or(0);
+        let copying = faults > copied;
+        copied = copied.max(faults);
         for ((what, counter), (last, since)) in counters.iter().zip(seen.iter_mut()) {
             let now = counter.load(Ordering::Relaxed);
-            if now != *last {
+            if now != *last || (*what == "asks" && copying) {
                 (*last, *since) = (now, Instant::now());
             } else if since.elapsed() >= STALLED {
                 stuck = Some(format!(

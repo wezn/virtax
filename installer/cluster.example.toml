@@ -17,6 +17,12 @@
 #     this file (mode 0700/0600; keep it private and out of git).
 #   - Re-running `virtax-install up cluster.toml` is idempotent: use it to apply
 #     config changes, add nodes, or roll out a newer release version.
+#
+# What every node or every worker has alike is said once, in the cluster part:
+# `ssh`, `at` and `listen` under [cluster] for every node, and what every worker
+# shares under [cluster.worker]. A node's own setting wins over the cluster
+# part's, setting by setting. A node's name and a worker's host id are always
+# the node's own.
 
 # -----------------------------------------------------------------------------
 # Release source (optional)
@@ -42,6 +48,17 @@ version = "latest"
 
 # Upstream DNS servers that workers forward external VM DNS queries to.
 name_servers = ["1.1.1.1", "8.8.8.8"]
+
+# How the installer reaches every node's host over ssh, said once for every node
+# that does not say its own ssh (a node's own wins). Nodes on hosts of their own,
+# as here, each say theirs instead.
+# ssh = "ubuntu@192.0.2.10"
+# The address every node is at, said once for every node that does not say its
+# own `at` (a node's own wins). Nodes on hosts of their own each say theirs.
+# at = "192.0.2.10"
+# The address every node's listeners bind, said once for every node that does
+# not say its own `listen` (a node's own wins); each node's `at` when left out.
+# listen = "192.0.2.10"
 
 # Optional cluster-wide timing knobs (in seconds):
 # sessions_last = 2592000          # console/OIDC session TTL (default: 30 days)
@@ -165,7 +182,9 @@ blocks = ["203.0.113.11/32"]
 # image = "ghcr.io/example/metadata:latest"
 # # command = ["/usr/local/bin/metadata"]
 # # args = ["--port", "8080"]
-# # variables = { ENV = "prod", API_TOKEN = { store = "default", name = "metadata-token" } }
+# # A variable may come from a secret: its store's id (sto_…), as `vx secret store create`
+# # shows it once the store is made, and the secret's name in that store.
+# # variables = { ENV = "prod", API_TOKEN = { store = "sto_0123456789abcdef0123", name = "metadata-token" } }
 #
 # [[cluster.guest_services]]
 # name = "agent"
@@ -191,6 +210,63 @@ blocks = ["203.0.113.11/32"]
 # # resource = { "deployment.environment.name" = "prod" }
 
 # -----------------------------------------------------------------------------
+# What every worker shares, said once (a worker's own setting wins, setting by setting)
+# -----------------------------------------------------------------------------
+[cluster.worker]
+# The host network interface with a default route that machines' traffic to the
+# outside leaves by (NAT). Said once for every worker; a worker's own `outside`
+# wins. Left out, machines reach nothing outside.
+outside = "eth0"
+# Optional: memory overcommit multiplier (>= 1.0) or "disabled" (defaults to 2.0).
+# Said once for every worker; a worker's own `overcommit` wins.
+# overcommit = 2.0
+# Optional: host-module swap file for cold guest memory pages (off when left out).
+# Once machines hold more than `keep` bytes of RAM (defaults to host RAM minus
+# max(2 GiB, RAM/16)), untouched pages spill into `file`, which the worker creates
+# and preallocates to `size` at its start (the disk must have that room). Needs the
+# host module of this release (ABI 2); refuses move_reader = "mapping" and
+# move_self_check = true. Remove it and restart the worker to turn it off.
+# Said once for every worker; a worker's own `put_away` wins.
+# put_away = { file = "/var/lib/virtax/put-away", size = "64GiB" }
+# # put_away = { file = "/var/lib/virtax/put-away", size = "64GiB", keep = "100GiB" }
+
+[cluster.worker.storage]
+# Local directory on each worker for write-back segment caching before flushing to
+# NVMe-oF. Said once for every worker; a worker's own `local` wins.
+local = "/var/lib/virtax/storage"
+# Optional: seconds to keep flushing unpushed writes to the pool on shutdown, from the signal
+# to stop (defaults to 100, at most 100: virtax-storage.service has TimeoutStopSec=120s, and the
+# engine's own stop takes up to 10 more). Said once for every worker; a worker's own wins.
+# push_before_stop = 100
+
+# The shared NVMe-oF TCP target every worker reaches (required for `nguid` pools).
+# Said once for every worker; a worker's own [worker.storage.target] wins key by
+# key, and says its host id, which is always its own.
+[cluster.worker.storage.target]
+# One or more NVMe-oF controller endpoints (`ip:port`, typically port 4420).
+paths = ["198.51.100.180:4420", "198.51.100.181:4420"]
+# NVMe-oF target subsystem NQN.
+subsystem = "nqn.2024-08.example:virtax-block"
+# Optional: the host NQN every worker presents, when they all go by one; here each
+# worker says its own instead.
+# host_nqn = "nqn.2014-08.example:virtax-workers"
+
+# Named storage pools, which every worker of a cluster names alike, so they are
+# said once here (a worker that names pools of its own has those alone). Each pool is either a
+# shared NVMe namespace (`nguid`, 32 hex digits) on the target above or a local
+# file-backed pool (`file` + `size`). A file pool is for a cluster of ONE worker:
+# the cluster hands every worker room in every pool by name and reads a machine's
+# disk on whichever worker runs it, but only its own worker reaches a file, so
+# virtax-install refuses a file pool when cluster.toml has more than one worker.
+[cluster.worker.storage.pools.storage-1]
+# The namespace's own NGUID on your target (`nvme id-ns`); a made-up example here.
+nguid = "00000000-0000-4000-8000-0000000000aa"
+# Example file-backed pool (leave out [cluster.worker.storage.target] if only using file pools):
+# [cluster.worker.storage.pools.local-dev]
+# file = "/var/lib/virtax/pool.img"
+# size = "64GiB"
+
+# -----------------------------------------------------------------------------
 # Control plane nodes: 1 (dev/small), 3 (keeps working with one down) or 5 (two down)
 # -----------------------------------------------------------------------------
 # Runs `virtax-control.service` (Raft state + gRPC API on :7400) and
@@ -198,6 +274,7 @@ blocks = ["203.0.113.11/32"]
 # Control nodes may live on a private network: `virtax-install` tunnels over SSH
 # to talk to the Raft leader during provisioning.
 [[control]]
+# The node's name: always its own, never said once for every node.
 name = "ctl-0"
 # SSH target from your laptop (user@host or an alias from ~/.ssh/config).
 ssh = "ubuntu@192.0.2.10"
@@ -207,42 +284,43 @@ at = "192.0.2.10"
 # listen = "192.0.2.10"
 # Optional: address:port for virtax-console (defaults to `<listen>:7480`).
 # console_listen = "192.0.2.10:7480"
+# Optional: address:port the API also listens at for callers (vx, the SDKs), beside
+# port 7400 of `listen`, where the other nodes reach it: for an API reached at an
+# address the nodes do not use. Needs a release that knows it on the control node.
+# api_listen = "198.51.100.10:7400"
 
 # -----------------------------------------------------------------------------
 # Worker nodes (optional — omit to test a control-only cluster first)
 # -----------------------------------------------------------------------------
-# Ubuntu 24.04 hosts matching the release (x86_64 or arm64), with KVM (/dev/kvm)
-# and a kernel of 6.17 or later with 4 KiB pages.
+# Use hosts matching the Linux release (x86_64 or arm64), such as Ubuntu 24.04
+# or Debian 13, with KVM (/dev/kvm) and a generic kernel of 6.17 or later
+# with 4 KiB pages.
 # The host module is built on the worker by DKMS from the release's package of
 # its source, whatever the kernel, and `up` adds the kernel's headers and its
 # compiler when they are not there. Checked in preflight.
 # Runs `virtax-storage.service` and `virtax-worker.service` (spawns `virtax-vmm`
 # per VM).
 [[worker]]
+# The node's name: always its own, never said once for every node.
 name = "worker-0"
+# SSH target from your laptop (user@host or an alias from ~/.ssh/config).
 ssh = "ubuntu@192.0.2.20"
 # Worker's underlay IPv4 address (used for VM overlay tunneling and worker gRPC :7403).
 at = "192.0.2.20"
 # Optional: IP to bind worker ports on (defaults to `at`).
 # listen = "192.0.2.20"
-# Optional: host network interface with a default route, used for VM outbound internet NAT.
-outside = "eth0"
+# Optional: this worker's own interface to the outside, where it is not the one
+# said under [cluster.worker].
+# outside = "eth1"
 # Optional: this host's endpoint in an EVPN fabric (see [cluster.evpn]): its AS
 # number and its endpoint address, both given by whoever runs the fabric, and
 # `links` as well when this host's are not the ones said under cluster.
 # evpn = { as = 4200001021, endpoint = "10.255.0.21" }
 # Number of VMM processes started in advance on this worker (defaults to 2).
 spare = 2
-# Optional: memory overcommit multiplier (>= 1.0) or "disabled" (defaults to 2.0).
-# overcommit = 2.0
-# Optional: host-module swap file for cold guest memory pages (off when left out).
-# Once machines hold more than `keep` bytes of RAM (defaults to host RAM minus
-# max(2 GiB, RAM/16)), untouched pages spill into `file`, which the worker creates
-# and preallocates to `size` at its start (the disk must have that room). Needs the
-# host module of this release (ABI 2); refuses move_reader = "mapping" and
-# move_self_check = true. Remove it and restart the worker to turn it off.
-# put_away = { file = "/var/lib/virtax/put-away", size = "64GiB" }
-# # put_away = { file = "/var/lib/virtax/put-away", size = "64GiB", keep = "100GiB" }
+# Optional: this worker's own overcommit and put_away, where they are not the
+# ones said under [cluster.worker].
+# overcommit = 1.5
 # Optional: max memory layer chain length per region before background merge (defaults to 8).
 # longest = 8
 # Optional: how machines move away from this worker:
@@ -269,22 +347,17 @@ spare = 2
 # stretches = ["storage-1:0..512GiB"]
 
 [worker.storage]
-# Local directory on the worker for write-back segment caching before flushing to NVMe-oF.
-local = "/var/lib/virtax/storage"
+# Optional: this worker's own cache directory, where it is not the one said under
+# [cluster.worker.storage].
+# local = "/srv/virtax/storage"
 # Optional: storage chunk size in bytes (non-zero multiple of 4096).
 # chunk = 8388608
 # Optional: number of virtio-blk queues (defaults to 4).
 # queues = 4
-# Optional: seconds to keep flushing unpushed writes to the pool on shutdown (defaults to 100;
-# virtax-storage.service has TimeoutStopSec=120s).
-# push_before_stop_seconds = 100
 
-# Shared NVMe-oF TCP target reachable from this worker (required for `nguid` pools).
+# What of the shared target is this worker's own; the target's paths and subsystem
+# come from [cluster.worker.storage.target] (this worker's own would win).
 [worker.storage.target]
-# One or more NVMe-oF controller endpoints (`ip:port`, typically port 4420).
-paths = ["198.51.100.180:4420", "198.51.100.181:4420"]
-# NVMe-oF target subsystem NQN.
-subsystem = "nqn.2024-08.example:virtax-block"
 # Host NQN presented by this worker when connecting to the NVMe-oF target.
 host_nqn = "nqn.2014-08.example:worker-0"
 # Unique 32-hex-digit (UUID) NVMe host ID for this worker: every worker needs its
@@ -295,19 +368,6 @@ host_id = "00000000-0000-4000-8000-000000000001"
 # Optional: NVMe-oF command timeout in seconds (defaults to 30).
 # timeout_seconds = 30
 
-# Named storage pools. Each pool is either a shared NVMe namespace (`nguid`,
-# 32 hex digits) on `[worker.storage.target]` or a local file-backed pool
-# (`file` + `size`). A file pool is for a cluster of ONE worker: the cluster hands
-# every worker room in every pool by name and reads a machine's disk on whichever
-# worker runs it, but only its own worker reaches a file, so virtax-install
-# refuses a file pool when cluster.toml has more than one worker.
-[worker.storage.pools.storage-1]
-# The namespace's own NGUID on your target (`nvme id-ns`); a made-up example here.
-nguid = "00000000-0000-4000-8000-0000000000aa"
-# Example file-backed pool (omit `[worker.storage.target]` if only using file pools):
-# [worker.storage.pools.local-dev]
-# file = "/var/lib/virtax/pool.img"
-# size = "64GiB"
 
 # -----------------------------------------------------------------------------
 # Ingress nodes (optional — required once you expose public hosts/ports/DNS/API)
@@ -319,7 +379,9 @@ nguid = "00000000-0000-4000-8000-0000000000aa"
 # Assumes the host's network interfaces already have `at` and all `addresses`
 # configured (the installer does not run `ip addr add`).
 [[ingress]]
+# The node's name: always its own, never said once for every node.
 name = "ingress-0"
+# SSH target from your laptop (user@host or an alias from ~/.ssh/config).
 ssh = "ubuntu@192.0.2.11"
 # Cluster-internal IP for Raft learner sync and overlay traffic to workers.
 at = "192.0.2.11"
@@ -329,6 +391,6 @@ addresses = ["203.0.113.10", "203.0.113.11"]
 # Optional: authoritative DNS listener (UDP/TCP 53) for zones managed via `vx zone`
 # and ACME dns-01 challenges. `address` must be one of `addresses` above; `name`
 # is the public NS hostname delegated to this IP.
-dns = { address = "203.0.113.11", name = "ns1.example.com" }
+# dns = { address = "203.0.113.11", name = "ns1.example.com" }
 # Optional: host NIC(s) to attach Virtax's eBPF edge data plane to (`--edge`).
 # edge = ["eth0"]

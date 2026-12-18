@@ -2,6 +2,7 @@
 //! that these tests do not change the ones in `work/tests.rs`.
 
 use super::*;
+use virtax_cluster::configuration::Hook;
 
 /// The messages of init's proto as release/before has it (tests/init-before).
 #[allow(dead_code, clippy::all, clippy::pedantic)]
@@ -23,7 +24,18 @@ struct Seen {
     /// The machine's init is the build before's: it answers with that proto,
     /// and a call that proto has not is unimplemented.
     before: bool,
+    told: Telltale,
 }
+
+/// A moment init answers only after a while, and what it was asked and
+/// answered, in order.
+#[derive(Default)]
+struct Told {
+    slow: Option<(init::Hook, Duration)>,
+    said: Vec<String>,
+}
+
+type Telltale = Arc<Mutex<Told>>;
 
 type Heard = Arc<Mutex<Vec<(String, init::Hook)>>>;
 
@@ -189,7 +201,21 @@ impl Vmm for ServicesVmm {
             "/virtax.init.Init/Told" => {
                 let asked = init::ToldRequest::decode(bytes.as_slice())
                     .map_err(|error| Status::invalid_argument(error.to_string()))?;
-                self.2.lock().unwrap().push((machine, asked.moment()));
+                let told = Arc::clone(&self.0.lock().unwrap().told);
+                let moment = asked.moment();
+                let slow = {
+                    let mut told = told.lock().unwrap();
+                    told.said.push(format!("asked {}", moment.as_str_name()));
+                    told.slow.filter(|(slow, _)| *slow == moment)
+                };
+                if let Some((_, after)) = slow {
+                    tokio::time::sleep(after).await;
+                }
+                told.lock()
+                    .unwrap()
+                    .said
+                    .push(format!("answered {}", moment.as_str_name()));
+                self.2.lock().unwrap().push((machine, moment));
                 let answer = init::ToldAnswer {
                     answered: vec!["try-echo".to_owned()],
                 };
@@ -301,6 +327,7 @@ struct ServicesProcesses {
     heard: Heard,
     /// Every machine's init is the build before's.
     before: bool,
+    told: Telltale,
 }
 
 impl ServicesProcesses {
@@ -339,6 +366,22 @@ impl ServicesProcesses {
     }
 }
 
+impl ServicesProcesses {
+    fn said(&self) -> Vec<String> {
+        self.told.lock().unwrap().said.clone()
+    }
+
+    async fn until_said(&self, what: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.said().iter().any(|said| said == what) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("init is never {what}"));
+    }
+}
+
 impl Processes for ServicesProcesses {
     fn make_tap(&self, _: &str) -> anyhow::Result<()> {
         Ok(())
@@ -351,6 +394,7 @@ impl Processes for ServicesProcesses {
         let vmm = ServicesVmm(
             Arc::new(Mutex::new(Seen {
                 before: self.before,
+                told: Arc::clone(&self.told),
                 ..Seen::default()
             })),
             self.begun.clone(),
@@ -641,6 +685,153 @@ async fn guest_services_are_told_before_a_capture_and_after_a_start_from_a_point
             init::Hook::BeforeCapture,
             init::Hook::BeforeCapture,
             init::Hook::AfterWake
+        ]
+    );
+    trial.end(working).await;
+}
+
+/// A machine with a guest service, running, then hibernated, with init
+/// answering after-wake only after `slow`.
+async fn hibernated_with_a_slow_wake(
+    slow: Duration,
+    hooks: &[virtax_cluster::configuration::Hook],
+) -> (
+    Trial,
+    Arc<ServicesProcesses>,
+    crate::services::Guests,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let trial = Trial::new(vec![Stretch {
+        on: "pool".into(),
+        from: 0,
+        to: 1 << 30,
+    }]);
+    let parts = trial.directory.path().join("services");
+    let guests = crate::services::Guests::default();
+    guests.put("echo", service_part(&parts, "echo"));
+    guests.hears_of("echo", hooks);
+    let processes = Arc::new(ServicesProcesses::default());
+    want(
+        &trial.local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    trial.create("m", "m.root", Some("/assets".into())).await;
+    begin(&trial.local, "m", &["echo"]);
+    let worker = trial.worker(
+        &processes,
+        FakeMemory::default(),
+        Some(Arc::new(FakeMaker)),
+        guests.clone(),
+    );
+    let working = tokio::spawn(worker.work(trial.stop.clone()));
+    want(&trial.local, phase_of("m", Phase::Running)).await;
+    want(
+        &trial.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&trial.local, phase_of("m", Phase::Hibernated)).await;
+    processes.told.lock().unwrap().slow = Some((init::Hook::AfterWake, slow));
+    (trial, processes, guests, working)
+}
+
+async fn wake(trial: &Trial) {
+    want(
+        &trial.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_begin_task_replaced_while_a_wake_is_told_tells_it_once_and_before_the_machine_runs() {
+    let (trial, processes, guests, working) =
+        hibernated_with_a_slow_wake(Duration::from_millis(1500), &[Hook::AfterWake]).await;
+    let before = processes.said().len();
+    wake(&trial).await;
+    processes.until_said("asked HOOK_AFTER_WAKE").await;
+
+    let parts = trial.directory.path().join("services");
+    guests.put("later", service_part(&parts, "later"));
+    begin(&trial.local, "m", &["echo", "later"]);
+    want(&trial.local, phase_of("m", Phase::Running)).await;
+    assert!(
+        processes
+            .said()
+            .iter()
+            .any(|said| said == "answered HOOK_AFTER_WAKE"),
+        "the machine shows running before its services heard of the wake: {:?}",
+        processes.said()
+    );
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let wakes: Vec<String> = processes.said()[before..]
+        .iter()
+        .filter(|said| said.ends_with("HOOK_AFTER_WAKE"))
+        .cloned()
+        .collect();
+    assert_eq!(wakes, ["asked HOOK_AFTER_WAKE", "answered HOOK_AFTER_WAKE"]);
+    trial.end(working).await;
+}
+
+#[tokio::test]
+async fn a_machine_whose_services_asked_for_no_wake_runs_without_waiting_for_one() {
+    let (trial, processes, _guests, working) =
+        hibernated_with_a_slow_wake(Duration::from_millis(3000), &[Hook::BeforeCapture]).await;
+    let since = Instant::now();
+    wake(&trial).await;
+    want(&trial.local, phase_of("m", Phase::Running)).await;
+    assert!(
+        since.elapsed() < Duration::from_millis(2500),
+        "it waited {:?} for a moment none of its services asked for",
+        since.elapsed()
+    );
+    assert!(
+        !processes
+            .said()
+            .iter()
+            .any(|said| said == "answered HOOK_AFTER_WAKE"),
+        "{:?}",
+        processes.said()
+    );
+    trial.end(working).await;
+}
+
+#[tokio::test]
+async fn a_capture_asked_while_a_wake_is_told_waits_for_it() {
+    let (trial, processes, _guests, working) =
+        hibernated_with_a_slow_wake(Duration::from_millis(1000), &[Hook::AfterWake]).await;
+    let before = processes.said().len();
+    wake(&trial).await;
+    processes.until_said("asked HOOK_AFTER_WAKE").await;
+
+    want(
+        &trial.local,
+        Want::Capture {
+            machine: "m".into(),
+            point: "p".into(),
+        },
+    )
+    .await;
+    want(&trial.local, until(Awaited::Ready { point: "p".into() })).await;
+    assert_eq!(
+        processes.said()[before..],
+        [
+            "asked HOOK_AFTER_WAKE",
+            "answered HOOK_AFTER_WAKE",
+            "asked HOOK_BEFORE_CAPTURE",
+            "answered HOOK_BEFORE_CAPTURE",
         ]
     );
     trial.end(working).await;

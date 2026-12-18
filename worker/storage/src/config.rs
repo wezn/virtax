@@ -32,6 +32,12 @@ pub enum ConfigError {
     Chunk(u64),
     #[error("invalid telemetry configuration: {0}")]
     Telemetry(#[from] virtax_program::telemetry::ConfigError),
+    #[error(
+        "push_before_stop_seconds is at most {most}, so that the push and the engine's own stop end within the {unit} seconds its unit gives it to stop: {0}",
+        most = PUSH_BEFORE_STOP_MOST.as_secs(),
+        unit = UNIT_STOPS_AT_MOST.as_secs()
+    )]
+    PushBeforeStop(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +80,14 @@ pub enum PoolSource {
 /// How long a storage server told to stop pushes before it stops, unless
 /// its configuration says otherwise.
 const PUSH_BEFORE_STOP_SECONDS: u64 = 100;
+/// The most a storage server may be set to push before it stops.
+pub const PUSH_BEFORE_STOP_MOST: Duration = Duration::from_secs(100);
+/// How long the storage server's unit gives it to stop
+/// (`TimeoutStopSec` of virtax-storage.service).
+pub const UNIT_STOPS_AT_MOST: Duration = Duration::from_secs(120);
+/// What a stop takes past its push and its engine's stop: the server's own
+/// ending.
+const ENDING_MARGIN: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -183,6 +197,14 @@ impl Config {
             virtax_program::telemetry::config::validate_config(telemetry)
                 .map_err(ConfigError::Telemetry)?;
         }
+        let push_before_stop = Duration::from_secs(
+            written
+                .push_before_stop_seconds
+                .unwrap_or(PUSH_BEFORE_STOP_SECONDS),
+        );
+        if push_before_stop > PUSH_BEFORE_STOP_MOST {
+            return Err(ConfigError::PushBeforeStop(push_before_stop.as_secs()).into());
+        }
         Ok(Self {
             node: written.node,
             local: written.local,
@@ -192,12 +214,26 @@ impl Config {
                 .unwrap_or(NonZero::new(QUEUES).expect("the default is not zero")),
             pools,
             telemetry: written.telemetry,
-            push_before_stop: Duration::from_secs(
-                written
-                    .push_before_stop_seconds
-                    .unwrap_or(PUSH_BEFORE_STOP_SECONDS),
-            ),
+            push_before_stop,
         })
+    }
+
+    /// How long the storage server, told to stop, may take before it ends
+    /// itself: its push, its engine's stop, and its own ending. Within its
+    /// unit's own time to stop, as the most push allowed makes sure.
+    pub fn stopping_at_most(&self) -> Duration {
+        self.push_before_stop.max(crate::blocks::SERVED)
+            + crate::engine::STOP_WAITS_MOST
+            + ENDING_MARGIN
+    }
+
+    /// The most a stop's own bounds add up to: the push, less the blocks'
+    /// time it leaves for them, the blocks' stop, and the engine's stop. It
+    /// is [`ENDING_MARGIN`] under [`Self::stopping_at_most`], whatever the push.
+    pub fn stop_bounds(&self) -> Duration {
+        self.push_before_stop.saturating_sub(crate::blocks::SERVED)
+            + crate::blocks::SERVED
+            + crate::engine::STOP_WAITS_MOST
     }
 }
 
@@ -270,6 +306,44 @@ mod tests {
         assert!(matches!(
             refused,
             Err(Parsed::Config(ConfigError::NoTarget(_)))
+        ));
+    }
+
+    fn with_push(seconds: Option<u64>) -> Result<Config, Parsed> {
+        let push = seconds.map_or(String::new(), |seconds| {
+            format!("push_before_stop_seconds = {seconds}\n")
+        });
+        Config::parse(&format!("node = \"worker-0\"\nlocal = \"/tmp/x\"\n{push}"))
+    }
+
+    /// A stop's push, its engine's stop and its ending fit within the time
+    /// the unit gives the storage server to stop, at the default and at the
+    /// most allowed; more is refused, as the unit would cut it.
+    #[test]
+    fn a_stop_ends_within_its_units_time_and_a_longer_push_is_refused() {
+        let default = with_push(None).unwrap_or_else(|_| panic!("valid"));
+        assert_eq!(default.push_before_stop, Duration::from_secs(100));
+        let most = with_push(Some(100)).unwrap_or_else(|_| panic!("valid"));
+        for config in [&default, &most] {
+            assert!(
+                config.stopping_at_most() <= UNIT_STOPS_AT_MOST,
+                "{:?}",
+                config.stopping_at_most()
+            );
+        }
+        for push in [None, Some(0), Some(1), Some(5), Some(30), Some(100)] {
+            let config = with_push(push).unwrap_or_else(|_| panic!("valid"));
+            assert!(
+                config.stop_bounds() + ENDING_MARGIN <= config.stopping_at_most(),
+                "push {push:?}: the stop's bounds {:?} leave its ending no margin under {:?}",
+                config.stop_bounds(),
+                config.stopping_at_most()
+            );
+        }
+        assert!(with_push(Some(1)).is_ok());
+        assert!(matches!(
+            with_push(Some(101)),
+            Err(Parsed::Config(ConfigError::PushBeforeStop(101)))
         ));
     }
 }

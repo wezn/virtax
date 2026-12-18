@@ -1591,6 +1591,28 @@ impl Layer {
         }
     }
 
+    /// Waits until `until` for the log to be in the pool as far as `mark`,
+    /// or the layer to be whole: what is written past the mark is not
+    /// waited for. Answers whether it is.
+    pub fn settled_to(&self, mark: u64, until: Instant) -> bool {
+        let mut log = self.log();
+        loop {
+            // A layer dropped since the mark (given up for a switch, its
+            // log the next holder's) has nothing more to push here.
+            if log.phase == Phase::Whole || log.dropped || log.pushed >= mark {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= until {
+                return false;
+            }
+            log = match self.changed.wait_timeout(log, until - now) {
+                Ok((log, _)) => log,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+
     pub fn unpushed(&self) -> u64 {
         let log = self.log();
         log.end.saturating_sub(log.pushed)

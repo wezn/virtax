@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use super::EngineError;
 use super::cluster::{AnyLayer, Asking, Cluster, PoolFull, Segment, Told};
 use super::pieces::Pieces;
 use super::place::Pools;
-use super::store::{ChunkWriter, Stored};
+use super::store::ChunkWriter;
 
 pub struct Shared {
     pub layers_root: PathBuf,
@@ -17,7 +17,7 @@ pub struct Shared {
     pub cluster: Arc<dyn Cluster>,
     pub segment: u64,
     pub chunk: u64,
-    pub writer: Mutex<mpsc::Sender<Stored>>,
+    pub writer: Mutex<super::store::Keeping>,
     pub pieces: Pieces,
     stopped: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -100,7 +100,7 @@ impl Shared {
         let _ = identity;
     }
 
-    pub fn writer(&self) -> Result<mpsc::Sender<Stored>, EngineError> {
+    pub fn writer(&self) -> Result<super::store::Keeping, EngineError> {
         self.writer
             .lock()
             .map(|writer| writer.clone())
@@ -133,23 +133,43 @@ impl Shared {
         self.droppable.1.notify_all();
     }
 
-    pub fn join(&self) {
+    /// Waits for the engine's threads to end, each for what is left of
+    /// `within`: a thread still working after that, one held in a pool
+    /// write that never answers, is left to end with the program, and named.
+    /// What it had not pushed is on this worker's disk.
+    pub fn join(&self, within: Duration) {
         let threads = self
             .threads
             .lock()
             .map(|mut threads| std::mem::take(&mut *threads))
             .unwrap_or_default();
+        let until = std::time::Instant::now() + within;
         // An engine let go of on one of its own threads (the last to hold it
         // was that thread) does not wait for that thread: it ends as it
         // returns.
         let current = thread::current().id();
+        let mut left = Vec::new();
         for thread in threads {
             if thread.thread().id() == current {
+                continue;
+            }
+            while !thread.is_finished() && std::time::Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !thread.is_finished() {
+                left.push(thread.thread().name().unwrap_or("unnamed").to_owned());
                 continue;
             }
             if thread.join().is_err() {
                 tracing::error!("an engine thread panicked");
             }
+        }
+        if !left.is_empty() {
+            tracing::warn!(
+                threads = ?left,
+                ?within,
+                "the engine stops with threads still working, held in the pool's answers: they end with the program; what they had not pushed is on this worker's disk and is pushed when the layer is opened again"
+            );
         }
     }
 

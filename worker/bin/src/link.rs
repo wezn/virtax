@@ -386,6 +386,9 @@ pub struct Heard {
     pub behind: BTreeMap<VolumeName, LayerName>,
     /// The storage server's store as it said on this link.
     pub store: Option<Store>,
+    /// Whether the storage server has told its Sizes on this conversation:
+    /// until it has, what it says of its store is not known.
+    pub sized: bool,
 }
 
 /// A storage server's local store, by its identity, and whether it is new to
@@ -394,6 +397,28 @@ pub struct Heard {
 pub struct Store {
     pub id: String,
     pub fresh: bool,
+    /// The server tells its Sizes again once a KnownStore makes its store
+    /// known, and has not said its store is known on this conversation yet.
+    pub unknown: bool,
+    /// How many KnownStores of it failed in a row, and when the next may be
+    /// ordered: a KnownStore that keeps failing is ordered again after a
+    /// pause that grows, not at every look.
+    pub failed: u32,
+    pub again_at: Option<Instant>,
+}
+
+/// The pause before a failed KnownStore is ordered again, after the first
+/// failure; it doubles with each failure in a row, up to the most.
+const KNOWN_AGAIN_FIRST: Duration = Duration::from_secs(1);
+const KNOWN_AGAIN_MOST: Duration = Duration::from_secs(60);
+
+impl Store {
+    /// The pause before the next KnownStore, `failed` having failed in a row.
+    fn pause(failed: u32) -> Duration {
+        KNOWN_AGAIN_FIRST
+            .saturating_mul(1u32 << failed.saturating_sub(1).min(16))
+            .min(KNOWN_AGAIN_MOST)
+    }
 }
 
 impl Heard {
@@ -414,7 +439,17 @@ impl Heard {
     /// Forgets what the storage server said on the link before: a new
     /// conversation may be with a server of another build, which says again
     /// what it holds and whether it keeps logs, Sizes last of all.
+    /// Whether a warm waits: the storage server has not told its Sizes on
+    /// this conversation, or its store is new and the KnownStore that makes
+    /// it known is not answered yet. A first open on a new store is refused,
+    /// so a disk plugged or made while the worker's KnownStore is on its way
+    /// would be refused for good.
+    pub fn warms_wait(&self) -> bool {
+        !self.sized || self.store.as_ref().is_some_and(|store| store.unknown)
+    }
+
     fn forget_what_the_link_said(&mut self) {
+        self.sized = false;
         self.held.clear();
         self.behind.clear();
         self.store = None;
@@ -687,12 +722,18 @@ impl Hearing {
     /// is new to it and no KnownStore was ordered on this link since: taken,
     /// so that it is ordered once a link.
     pub fn take_fresh_store(&self) -> Option<String> {
-        if !self.read(|heard| heard.store.as_ref().is_some_and(|store| store.fresh)) {
+        let due = |store: &Store| {
+            store.fresh
+                && store
+                    .again_at
+                    .is_none_or(|again_at| Instant::now() >= again_at)
+        };
+        if !self.read(|heard| heard.store.as_ref().is_some_and(due)) {
             return None;
         }
         let mut found = None;
         self.change(|heard| {
-            if let Some(store) = heard.store.as_mut().filter(|store| store.fresh) {
+            if let Some(store) = heard.store.as_mut().filter(|store| due(store)) {
                 store.fresh = false;
                 found = Some(store.id.clone());
             }
@@ -984,6 +1025,9 @@ async fn talk<C: Cluster>(
                 }
             }
         }
+        // A warm ordered while no conversation holds would go first on the
+        // next, before its storage server says what its store is.
+        heard.change(|heard| heard.sized = false);
         tokio::time::sleep(AGAIN).await;
     }
 }
@@ -1041,6 +1085,16 @@ async fn send_again(
 #[cfg(test)]
 pub fn not_said_yet_for_test(heard: &Hearing) {
     heard.change(Heard::forget_what_the_link_said);
+}
+
+/// A storage server that said what it holds, and that it does not serve
+/// `volume`, its live layer `live` not in its store: for tests.
+#[cfg(test)]
+pub fn not_served_for_test(heard: &Hearing, volume: VolumeName, live: LayerName) {
+    heard.change(|heard| {
+        heard.server_holds = Some(true);
+        heard.behind.insert(volume, live);
+    });
 }
 
 /// A layer of memory the storage server said whole in the pool, saved from
@@ -1101,6 +1155,17 @@ async fn hear<C: Cluster>(
                     );
                     let answered = order.clone();
                     heard.change(|heard| {
+                        // A KnownStore that failed is ordered again after a
+                        // pause that grows with each failure in a row: until
+                        // it is answered, warms wait.
+                        if let Order::KnownStore { store, .. } = &order
+                            && let Some(kept) =
+                                heard.store.as_mut().filter(|kept| kept.id == *store)
+                        {
+                            kept.fresh = true;
+                            kept.failed = kept.failed.saturating_add(1);
+                            kept.again_at = Some(Instant::now() + Store::pause(kept.failed));
+                        }
                         if let Order::GiveUp(volume) = &order {
                             heard.giving_up.remove(volume);
                             if failed.takes_writes {
@@ -1275,10 +1340,23 @@ async fn hear<C: Cluster>(
                     tracing::info!(?sizes, "told the pool volumes' sizes");
                     heard.change(|heard| {
                         heard.keeps_logs = sizes.keeps_logs;
+                        let ordered = heard
+                            .store
+                            .as_ref()
+                            .is_some_and(|store| store.id == sizes.store && !store.fresh);
+                        let (failed, again_at) = heard
+                            .store
+                            .as_ref()
+                            .filter(|store| store.id == sizes.store)
+                            .map_or((0, None), |store| (store.failed, store.again_at));
                         heard.store = (!sizes.store.is_empty()).then(|| Store {
                             id: sizes.store.clone(),
-                            fresh: sizes.fresh,
+                            fresh: sizes.fresh && !ordered,
+                            unknown: sizes.fresh && sizes.answers_known_store,
+                            failed,
+                            again_at,
                         });
+                        heard.sized = true;
                     });
                     cluster.sizes(
                         sizes

@@ -301,6 +301,7 @@ async fn layers_kept_for_a_machine_placed_here_go_with_its_own_region_when_it_ha
             taps: Vec::new(),
             volumes: Vec::new(),
             left: Vec::new(),
+            served: Default::default(),
         },
     );
     alone.worker.shared.sweep_left_over();
@@ -445,6 +446,7 @@ async fn a_machine_kept_for_that_runs_here_and_stops_leaves_nothing_held() {
             taps: Vec::new(),
             volumes: Vec::new(),
             left: Vec::new(),
+            served: Default::default(),
         },
     );
     alone.worker.shared.sweep_left_over();
@@ -994,4 +996,37 @@ async fn a_layer_forgotten_while_its_holding_is_read_is_not_named() {
         .any(|(layers, _)| layers.contains(&layer));
     assert!(!held, "the layer was forgotten");
     assert_eq!(named, held, "named only while held");
+}
+
+/// A disk the storage server does not serve, gone from the view of a worker
+/// that does not follow the cluster yet (one started again, whose view may
+/// lack a volume agreed before its start), is not let go on that guess. Once
+/// the worker follows, a volume still gone is let go as removed.
+#[tokio::test]
+async fn a_disk_not_served_gone_from_the_view_waits_for_the_worker_to_follow() {
+    let alone = Alone::start();
+    let heard = &alone.worker.shared.parts.link.heard;
+    let volume = VolumeName::from("dsk-gone");
+    crate::link::not_served_for_test(heard, volume.clone(), LayerName::from("dsk-gone-live"));
+    let removal_ordered = || {
+        !heard
+            .unanswered(&|order| {
+                matches!(order, Order::Drop { volume: of, removed: true } if *of == volume)
+            })
+            .is_empty()
+    };
+    alone
+        .local
+        .hold(Some("started again, not following the cluster yet"));
+    alone.worker.drop_removed_not_served(&alone.local.state());
+    assert!(
+        !removal_ordered(),
+        "nothing is let go on a view that may lack the volume"
+    );
+    alone.local.hold(None);
+    alone.worker.drop_removed_not_served(&alone.local.state());
+    assert!(
+        removal_ordered(),
+        "once it follows, the removed disk is let go"
+    );
 }

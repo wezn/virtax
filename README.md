@@ -1,7 +1,7 @@
 ![Virtax](.github/assets/virtax-logo-light.png#gh-light-mode-only)
 ![Virtax](.github/assets/virtax-logo-dark.png#gh-dark-mode-only)
 
-> **ARM64 fork** · [Build an ARM64 release and run a private cluster](worker/single-host/README.md) with the Virtax console, API, CLI, two KVM workers, storage and ingress. The same release includes the SSH installer and host module for dedicated Linux nodes. [Virtax Local](worker/local/README.md) is the smaller standalone option with its own dashboard and separate machine state.
+> **x86-64 and ARM64** · [Build a native Linux release and run a private cluster](worker/single-host/README.md) with the Virtax console, API, CLI, two KVM workers, storage and ingress. The same release includes the SSH installer and host module for dedicated Linux nodes. [Virtax Local](worker/local/README.md) is the smaller standalone option with its own dashboard and separate machine state.
 
 <p align="center">
   Virtax is a source-available, fully integrated, and performance focused virtualization platform, built to be built on.<br>
@@ -211,7 +211,13 @@ The SDKs come with short programs for the things people build most:
 | `virtax` on npm | your programs | `sdk/typescript/` |
 | `virtax` on crates.io | your Rust programs | `sdk/rust/` |
 
-Use Linux nodes of the same architecture as the release, either x86-64 or ARM64. Workers need KVM and a kernel supported by the release's host module. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
+## Building from source
+
+Use the same Linux architecture on every node in a cluster, either x86-64 or ARM64 (experimental). On Ubuntu 24.04, run `./setup` once to install the build tools and `./check` to build and test the programs. Each build targets its host architecture.
+
+Workers need KVM, a generic kernel of 6.17 or later with 4 KiB pages and matching headers for DKMS. For example, use Ubuntu 24.04 or later or Debian 13. The installer checks each node against the release's minimum glibc version. The published x86-64 programs need glibc 2.34 or later. On glibc 2.34 through 2.38 they may warn about a weak reference to `GLIBC_2.39`, which is optional. See [Install a cluster](https://docs.virtax.dev/setup/install).
+
+On ARM64, use ARM64 guest images and a host with KVM support for GICv3 and ITS. On hosts with different core models, the VMM keeps a machine's virtual CPUs on compatible cores. Restoring a machine requires a compatible CPU model and feature registers. To test direct Linux boot, run `guest/try/linux here`. To test UEFI boot and restore, run `worker/vmm/try/firmware-on-worker --local`. Both checks need sudo and download guest images.
 
 ## Documentation
 

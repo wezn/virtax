@@ -5,6 +5,7 @@ use virtax_network_maps::{
 
 use crate::decision::{self, Decision, Reason};
 use crate::egress::{self, Leaving};
+use crate::hairpin::{self, Hairpin};
 use crate::packet::{self, End, Frame, IPV4, Packet, same};
 use crate::wrap::{self, NO_INGRESS, NO_PUBLIC, Wrapping};
 use crate::{connected, deliver, maps, nodes};
@@ -133,7 +134,19 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
             )
         };
     }
-    match maps::net(packet.ip.source) {
+    let sender = maps::net(packet.ip.source);
+    if wrapping.wrapped == wrapped::PUBLIC
+        && through != NO_INGRESS
+        && let Hairpin::Spoilt = hairpin::called_by_itself(ctx, &packet)
+    {
+        return Decision::Drop(Reason::Rewriting).into();
+    }
+    // Read again whether it was readdressed or not: one way on, which the
+    // verifier then goes through once.
+    let Some(frame) = Frame::headers(ctx) else {
+        return Decision::Drop(Reason::Short).into();
+    };
+    match sender {
         Some(sender) if sender.network != net.network => Decision::Drop(Reason::OtherNetwork),
         _ => deliver::to_net(
             frame,

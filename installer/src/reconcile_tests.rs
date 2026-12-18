@@ -339,6 +339,47 @@ fn probe_scripts_use_sha256_digests_without_leaking_config_contents() {
     assert!(!ingress_script.contains(&state.node_key));
 }
 
+#[test]
+fn each_probe_judges_its_services_by_the_program_its_run_judges_them_by() {
+    let spec = sample_spec();
+    let temp = TempDir::new().expect("temp dir");
+    let state = ClusterState::load_or_init(temp.path(), true).expect("init state");
+    let rendered = render_all(&spec, &state).expect("render");
+    let checked = |script: String| {
+        script
+            .lines()
+            .filter_map(|line| line.strip_prefix("check_service "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        checked(control_probe_script("0.2.0", &rendered.controls[0])),
+        [
+            "virtax-control.service /usr/local/bin/virtax-control",
+            "virtax-console.service /usr/local/bin/virtax-console"
+        ]
+    );
+    let worker = checked(worker_probe_script("0.2.0", &rendered.workers[0]));
+    assert_eq!(
+        worker[..2],
+        [
+            "virtax-storage.service /usr/local/bin/virtax-worker",
+            "virtax-worker.service /usr/local/bin/virtax-worker"
+        ],
+        "the storage server is the worker's program"
+    );
+    assert!(
+        worker[2..]
+            .iter()
+            .all(|line| line == "virtax-speaker.service /usr/local/bin/virtax-worker"),
+        "the speaker is the worker's program: {worker:?}"
+    );
+    assert_eq!(
+        checked(ingress_probe_script("0.2.0", &rendered.ingress[0])),
+        ["virtax-ingress.service /usr/local/bin/virtax-ingress"]
+    );
+}
+
 /// Runs the service-convergence tail of `install-node.sh` with a stub `systemctl` to verify
 /// that unchanged services are never restarted and worker/storage restarts occur cleanly.
 fn run_service_convergence(
@@ -469,6 +510,7 @@ fn run_service_convergence_holding(
     let calls = std::fs::read_to_string(&log)
         .unwrap_or_default()
         .lines()
+        .filter(|call| !call.starts_with("show "))
         .map(str::to_owned)
         .collect();
     (output.status.success(), calls)

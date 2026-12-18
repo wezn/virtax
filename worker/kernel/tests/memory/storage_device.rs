@@ -1,6 +1,5 @@
 use virtax_host_module::{
-    Control, CreateFailure, ForgetFailure, LayerIncomplete, NoSuchLayer, OutgoingFailure, PAGE,
-    Storage,
+    CreateFailure, ForgetFailure, LayerIncomplete, NoSuchLayer, OutgoingFailure, PAGE, Storage,
 };
 use virtax_machine::Bytes;
 
@@ -13,7 +12,7 @@ use crate::common::{
 #[ignore = "needs root and the host module loaded"]
 fn a_received_layer_comes_in_through_the_storage_device() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let storage = Storage::open().unwrap();
     let base = Base::imported(&control, "under", PAGES);
     let received = layer(&format!("received-{run}"));
@@ -129,7 +128,7 @@ fn a_received_layer_comes_in_through_the_storage_device() {
 #[ignore = "needs root and the host module loaded"]
 fn a_layer_goes_out_through_the_storage_device_and_back_in() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let storage = Storage::open().unwrap();
     let base = Base::imported(&control, "out", PAGES);
     let (region, mapping) = mapped(

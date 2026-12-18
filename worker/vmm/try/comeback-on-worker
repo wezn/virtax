@@ -21,7 +21,7 @@ comeback=$(cargo test --release --package virtax-vmm --test comeback --no-run --
     grep -o '"executable":"[^"]*/comeback-[^"]*"' | cut -d'"' -f4)
 
 root=$(mktemp -d)
-trap 'rm -rf "$root"' EXIT
+trap 'rm -rf "$root" "$root.ext4"' EXIT
 tar -xzf "$cache/alpine.tar.gz" -C "$root"
 cp "$module" "$root/virtax_guest.ko"
 cat >"$root/init" <<'INIT'
@@ -44,20 +44,10 @@ chmod 755 "$root/init"
 mkfs.ext4 -q -F -L virtax-root -d "$root" "$root.ext4" 256M
 
 if [ "$host" = here ]; then
-    here_work=$(mktemp -d)
-    trap 'rm -rf "$root" "$here_work"' EXIT
-    cp "$comeback" "$here_work/"
-    cp "$tree/arch/$kernel_arch/boot/$kernel_image" "$here_work/$kernel_image"
-    mv "$root.ext4" "$here_work/root.ext4"
-    cd "$here_work"
-    tests=$(basename "$comeback")
-    for test in $(./"$tests" --ignored --list --format terse "$@" | sed -n 's/: test$//p'); do
-        sudo TMPDIR="$here_work" \
-            VIRTAX_LOG="${VIRTAX_LOG:-info}" \
-            VIRTAX_TRY_KERNEL="$here_work/$kernel_image" \
-            VIRTAX_TRY_ROOT="$here_work/root.ext4" \
-            VIRTAX_TRY_ASLEEP="$asleep" \
-            ./"$tests" --ignored --nocapture --exact "$test"
+    for test in $("$comeback" --ignored --list --format terse "$@" | sed -n 's/: test$//p'); do
+        "$repository/guest/try/kvm" VIRTAX_TRY_KERNEL="$tree/arch/$kernel_arch/boot/$kernel_image" \
+            VIRTAX_TRY_ROOT="$root.ext4" VIRTAX_TRY_ASLEEP="$asleep" \
+            "$comeback" --ignored --nocapture --exact "$test"
     done
     exit
 fi
@@ -65,7 +55,6 @@ fi
 ssh "$host" "test ! -e $work && mkdir -p $work"
 scp -q "$comeback" "$tree/arch/$kernel_arch/boot/$kernel_image" "$host:$work/"
 scp -q "$root.ext4" "$host:$work/root.ext4"
-rm -f "$root.ext4"
 ssh "$host" sudo bash -s -- "$(basename "$comeback")" <<REMOTE
 set -euo pipefail
 trap 'rm -rf $work' EXIT

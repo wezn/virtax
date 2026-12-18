@@ -11,7 +11,8 @@
 #   in-stock-vm [--kernel 6.8|6.17|7.0] installer        the installer's root tests, as ./check runs them
 #   in-stock-vm [--kernel 6.8|6.17|7.0] network          the packet programs' tests (virtax-network)
 #   in-stock-vm [--kernel 6.8|6.17|7.0] PROGRAM ARGS...  any program, as root in the machine, from /tmp
-#   in-stock-vm programs     loads every program of the worker and of the ingress on 6.8, 6.17 and 7.0 in turn
+#   in-stock-vm programs     loads every program of the worker, the ingress and the host on 6.8, 6.17 and 7.0 in turn
+#   in-stock-vm single-node     a single node's host made ready and taken back, then a single node whole, on 6.8, 6.17 and 7.0
 #
 # The kernel is 6.8 unless given. The lines the tests print are passed on as they are; it exits as the program in the
 # machine exits (programs: fails when any kernel refuses any program). The installer's root tests take about two and
@@ -191,6 +192,25 @@ programs)
         exit 1
     fi
     echo "in-stock-vm: every program loads on $kernels"
+    ;;
+single-node)
+    up=$(cargo test --package virtax-ingress --test single_node_up --no-run --message-format=json | grep '"kind":\["test"\]' | built)
+    whole=$(cargo test --package virtax-ingress --test single_node_whole --no-run --message-format=json | grep '"kind":\["test"\]' | built)
+    if [ -z "$up" ] || [ -z "$whole" ]; then
+        echo "in-stock-vm: the single node's tests did not build" >&2
+        exit 1
+    fi
+    failed=""
+    for series in $kernels; do
+        choose "$series" && fetch
+        run "$up" --ignored --nocapture || failed="$failed $series"
+        run "$whole" --ignored --nocapture || failed="$failed $series"
+    done
+    if [ -n "$failed" ]; then
+        echo "in-stock-vm: a single node's host fails on:$failed" >&2
+        exit 1
+    fi
+    echo "in-stock-vm: a single node's host holds on $kernels"
     ;;
 *)
     choose "$series" && fetch

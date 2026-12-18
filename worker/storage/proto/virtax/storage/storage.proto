@@ -246,6 +246,11 @@ message TellSizes {
   // known. Unset from a server of a build before.
   string store = 3;
   bool fresh = 4;
+  // This server tells its Sizes again, on the same conversation, once a
+  // KnownStore makes its store known: a worker holds its warms on a new
+  // store until then. A server of a build before leaves it unset and never
+  // tells it, so a worker holds nothing for it.
+  bool answers_known_store = 5;
 }
 
 message Told {

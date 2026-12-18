@@ -286,6 +286,12 @@ fn own_for_control(node: &ControlNode) -> Result<toml::map::Map<String, toml::Va
         "listen".to_owned(),
         toml::Value::String(node.listen_ip()?.to_string()),
     );
+    if let Some(api_listen) = node.api_listen {
+        own.insert(
+            "api_listen".to_owned(),
+            toml::Value::String(api_listen.to_string()),
+        );
+    }
     own.insert(
         "keep".to_owned(),
         toml::Value::String("/var/lib/virtax".to_owned()),
@@ -498,6 +504,9 @@ fn validate_virtax_config(node: &str, text: &str) -> Result<()> {
     parsed.check().with_context(|| {
         format!("rendered configuration for node '{node}' failed Virtax checks")
     })?;
+    parsed
+        .api_listen_clash()
+        .with_context(|| format!("control node '{node}' cannot listen as the cluster file says"))?;
     Ok(())
 }
 
@@ -607,17 +616,27 @@ fn render_worker_env(node: &WorkerNode) -> Result<String> {
         args.push("--vmm-assets".to_owned());
         args.push(vmm_assets.clone());
     }
+    for span in &node.public_ports {
+        args.push("--public-ports".to_owned());
+        args.push(span.clone());
+    }
+    if node.single_node {
+        args.extend(crate::one_host::WORKER_FLAGS.map(str::to_owned));
+    }
     Ok(format!("VIRTAX_WORKER_ARGS=\"{}\"\n", args.join(" ")))
 }
 
 fn render_ingress_env(node: &IngressNode) -> String {
-    if node.edge.is_empty() {
+    if node.edge.is_empty() && !node.set_apart {
         return "VIRTAX_INGRESS_ARGS=\"\"\n".to_owned();
     }
     let mut args = Vec::new();
     for card in &node.edge {
         args.push("--edge".to_owned());
         args.push(card.clone());
+    }
+    if node.set_apart {
+        args.extend(crate::one_host::INGRESS_FLAGS.map(str::to_owned));
     }
     format!("VIRTAX_INGRESS_ARGS=\"{}\"\n", args.join(" "))
 }

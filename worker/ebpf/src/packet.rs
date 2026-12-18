@@ -8,7 +8,7 @@ use virtax_network_maps::{Address, FlowKey, Hardware, protocol};
 pub const IPV4: [u8; 2] = [0x08, 0x00];
 pub const ARP: [u8; 2] = [0x08, 0x06];
 
-const ETHERNET: usize = size_of::<Ethernet>();
+pub const ETHERNET: usize = size_of::<Ethernet>();
 const LONGEST_IPV4: usize = 60;
 const HEADERS: usize = ETHERNET + LONGEST_IPV4 + size_of::<Tcp>();
 const FRAGMENT_OFFSET: u16 = 0x1fff;

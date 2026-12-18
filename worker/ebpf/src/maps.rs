@@ -8,10 +8,41 @@ use aya_ebpf::maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray};
 use virtax_fabric_maps::{Reached, Ways};
 use virtax_network_maps::{
     Address, Back, Block, Blocks, Config, Egress, Fabric, FlowKey, Host, Left, MOST_BLOCKS, Net,
-    Range, Scoped, Tap, Through, Trace, flags, host, most, reason, scope,
+    Range, Scoped, SingleNodeConfig, Tap, Through, Trace, flags, host, most, reason, scope,
+    single_node_port,
 };
 
 use crate::packet::tcp;
+
+/// A single node's: its public address, the host's end of the ingress
+/// node's veth and that node's hardware address, and the ports the host
+/// hands across, as `single-node up` pinned them. Elsewhere both are the
+/// worker's own and empty, and nothing is handed across.
+#[map(name = "VIRTAX_SINGLE_NODE_CONFIG")]
+static SINGLE_NODE_CONFIG: Array<SingleNodeConfig> = Array::pinned(1, 0);
+
+#[map(name = "VIRTAX_SINGLE_NODE_PORTS")]
+static SINGLE_NODE_PORTS: HashMap<u32, u8> = HashMap::pinned(most::SINGLE_NODE_PORTS, 0);
+
+/// Where a packet for `address` on `port` of `protocol` goes when a single
+/// node's host hands it across: the host's end of the veth and the ingress
+/// node's hardware address. None anywhere else.
+pub fn single_node_address() -> Option<Address> {
+    SINGLE_NODE_CONFIG
+        .get(0)
+        .filter(|config| config.veth != 0)
+        .map(|config| config.address)
+}
+
+pub fn single_node(address: Address, protocol: u8, port: u16) -> Option<(u32, [u8; 6])> {
+    let config = SINGLE_NODE_CONFIG.get(0)?;
+    if config.address != address || config.veth == 0 {
+        return None;
+    }
+    // SAFETY: the value is read and not kept past the program's run.
+    unsafe { SINGLE_NODE_PORTS.get(&single_node_port(protocol, port)) }?;
+    Some((config.veth, config.peer))
+}
 
 #[map(name = "VIRTAX_NETS")]
 static NETS: HashMap<Address, Net> = HashMap::pinned(most::NETS, 0);

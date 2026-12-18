@@ -23,6 +23,20 @@ pub fn bind(vcpu: &VcpuFd) -> anyhow::Result<()> {
         return Err(io::Error::last_os_error().into());
     }
     let expected = super::state::shown_here(vcpu)?.midr();
+    if let Some(matching) = compatible(mask, expected, midr)? {
+        // SAFETY: restrict only this thread to a subset of its allowed CPUs.
+        if unsafe { libc::sched_setaffinity(0, size, &matching) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+fn compatible(
+    mut mask: libc::cpu_set_t,
+    expected: u64,
+    identify: impl Fn(usize) -> io::Result<u64>,
+) -> anyhow::Result<Option<libc::cpu_set_t>> {
     let mut any = false;
     let mut different = false;
     for cpu in 0..libc::CPU_SETSIZE as usize {
@@ -30,7 +44,7 @@ pub fn bind(vcpu: &VcpuFd) -> anyhow::Result<()> {
         if !unsafe { libc::CPU_ISSET(cpu, &mask) } {
             continue;
         }
-        match midr(cpu) {
+        match identify(cpu) {
             Ok(value) if value == expected => any = true,
             Ok(_) => {
                 different = true;
@@ -45,15 +59,56 @@ pub fn bind(vcpu: &VcpuFd) -> anyhow::Result<()> {
             }
         }
     }
-    if different {
-        anyhow::ensure!(
-            any,
-            "no CPU in the allowed set has KVM's MIDR {expected:#x}"
-        );
-        // SAFETY: restrict only this thread to a subset of its allowed CPUs.
-        if unsafe { libc::sched_setaffinity(0, size, &mask) } != 0 {
-            return Err(io::Error::last_os_error().into());
+    if !different {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        any,
+        "no CPU in the allowed set has KVM's MIDR {expected:#x}"
+    );
+    Ok(Some(mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowed() -> libc::cpu_set_t {
+        // SAFETY: zero initializes the set and all three indices are in bounds.
+        unsafe {
+            let mut mask = std::mem::zeroed();
+            for cpu in [1, 3, 4] {
+                libc::CPU_SET(cpu, &mut mask);
+            }
+            mask
         }
     }
-    Ok(())
+
+    #[test]
+    fn mixed_cores_keep_only_known_matches_inside_the_allowed_set() {
+        let mask = compatible(allowed(), 7, |cpu| match cpu {
+            1 => Ok(7),
+            3 => Ok(9),
+            4 => Err(io::ErrorKind::NotFound.into()),
+            _ => panic!("CPU {cpu} was outside the allowed set"),
+        })
+        .unwrap()
+        .expect("mixed CPU models");
+        // SAFETY: the mask is initialized and CPU 1 is in bounds.
+        unsafe {
+            assert_eq!(libc::CPU_COUNT(&mask), 1);
+            assert!(libc::CPU_ISSET(1, &mask));
+        }
+        assert!(compatible(allowed(), 7, |_| Ok(9)).is_err());
+    }
+
+    #[test]
+    fn uniform_or_unreported_models_leave_affinity_alone() {
+        assert!(compatible(allowed(), 7, |_| Ok(7)).unwrap().is_none());
+        assert!(
+            compatible(allowed(), 7, |_| Err(io::ErrorKind::NotFound.into()))
+                .unwrap()
+                .is_none()
+        );
+    }
 }

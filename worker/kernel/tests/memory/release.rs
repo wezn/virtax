@@ -1,4 +1,4 @@
-use virtax_host_module::{Control, PAGE, Pages};
+use virtax_host_module::{PAGE, Pages};
 use virtax_machine::Bytes;
 
 use crate::common::{Base, base_page, forgotten, freeze, frozen_layer, mapped, pages, removed};
@@ -14,7 +14,7 @@ fn release(mapping: &crate::mapping::Mapping, first: u64, count: u64) -> u64 {
 #[ignore = "needs root and the host module loaded"]
 fn a_released_range_of_a_machine_s_memory_gives_its_own_pages_back() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (region, mapping) = mapped(&control, 64, &[], &format!("release-{run}"));
     for page in 0..32 {
         mapping.write(page, 0x11);
@@ -79,7 +79,7 @@ fn a_page_given_back_after_it_was_read_is_told_written_again_and_reads_as_what_t
     const BELOW: u64 = 8;
     const SIZE: u64 = 16;
     let run = std::process::id();
-    let control = Control::open().expect("the host module is loaded");
+    let control = crate::common::open().expect("the host module is loaded");
     let base = Base::imported(&control, "release-told", BELOW);
     let (region, mapping) = mapped(
         &control,

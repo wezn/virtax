@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Says the GNU C library the programs given need at the least: the highest version of it any of them requires, as
+# readelf shows their version needs, a weak need left out (the program runs without it, as Rust's std does when the
+# library lacks pidfd_spawnp). Nothing when none requires a version.
+#
+# usage: release/glibc-needed PROGRAM...
+set -euo pipefail
+for program in "$@"; do
+    LC_ALL=C readelf -V -W "$program"
+done | awk '/Name: GLIBC_[0-9]/ && !/Flags: WEAK/ { sub(/.*Name: GLIBC_/, ""); sub(/ .*/, ""); print }' | sort -uV | tail -n 1

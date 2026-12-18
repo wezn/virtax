@@ -190,7 +190,7 @@ fn beside_a_give_up(
     away: Option<&File>,
     beside: &mut [(&str, &mut dyn FnMut())],
 ) -> (Duration, Vec<(String, Duration, u32)>) {
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let given_up = made(&control, &storage, large, bytes);
     if let Some(file) = away {
@@ -270,7 +270,7 @@ fn keep(control: &Control, file: &File, bytes: u64) {
 /// the large layer's pages with the module's lock released. With `away`,
 /// most of the large layer's pages are put away when it is given up.
 fn holds_up_no_other_machines_work(away: bool) {
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let bytes = (free_memory() / 3).min(512 * MIB) / MIB * MIB;
     let _ = chunk();
@@ -444,7 +444,7 @@ fn giving_up_a_large_layer_mostly_put_away_holds_up_no_other_machines_work_in_th
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn held_counts_a_given_up_layers_pages_as_they_go() {
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let bytes = (free_memory() / 3).min(512 * MIB) / MIB * MIB;
     let run = std::process::id();
@@ -517,7 +517,7 @@ fn held_counts_a_given_up_layers_pages_as_they_go() {
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn held_never_says_more_put_away_and_room_than_the_file_while_a_layer_is_given_up() {
-    let control = Control::open().expect("the test machine can do this");
+    let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let bytes = (free_memory() / 3).min(512 * MIB) / MIB * MIB;
     let run = std::process::id();

@@ -7,6 +7,7 @@ use virtax_network_maps::{
 use crate::answer::{self, NotSent};
 use crate::decision::{Decision, Reason};
 use crate::egress::{self, Leaving};
+use crate::hairpin::{self, Hairpin};
 use crate::nodes::{Claim, Destination};
 use crate::packet::{self, ARP, End, Frame, IPV4, Packet, same};
 use crate::{arp, deliver, dhcp, maps, nodes};
@@ -53,11 +54,46 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config) -> i32 {
             );
             return action;
         }
-        route(&ctx, frame, &packet, config, tap.address, ethernet.source)
+        let sender_hardware = ethernet.source;
+        if let Hairpin::Spoilt = hairpin::answered_to_itself(&ctx, &packet, tap.address) {
+            return Decision::Drop(Reason::Rewriting).conclude(&ctx, config);
+        }
+        // Read again whether it was readdressed or not: one way into route,
+        // which the verifier then goes through once and not once a way.
+        let Some((frame, packet)) =
+            Frame::headers(&ctx).and_then(|frame| Some((frame, frame.ipv4()?)))
+        else {
+            return Decision::Drop(Reason::Short).conclude(&ctx, config);
+        };
+        route(&ctx, frame, &packet, config, tap.address, sender_hardware)
     } else {
         Decision::Drop(Reason::Short)
     };
     decision.conclude(&ctx, config)
+}
+
+const FRAGMENT_OFFSET: u16 = 0x1fff;
+
+/// On a single node: what a machine sends to the host's public address on a
+/// port the ingress node has goes into that node's namespace, as a caller's
+/// from outside does, its egress rules held to as for anything leaving. Any
+/// other port of the host's address is the host's, which the machine keeps
+/// away from as ever.
+fn handed_across(frame: Frame, packet: &Packet, source: Address) -> Option<Decision> {
+    if u16::from_be_bytes(packet.ip.fragment) & FRAGMENT_OFFSET != 0 {
+        return None;
+    }
+    if packet.ip.protocol != protocol::TCP && packet.ip.protocol != protocol::UDP {
+        return None;
+    }
+    let port = u16::from_be_bytes(packet.ports()?.destination);
+    let (veth, peer) = maps::single_node(packet.ip.destination, packet.ip.protocol, port)?;
+    if !egress::allows(maps::egress(source), &Leaving::of(packet)) {
+        return Some(Decision::Drop(Reason::NotHandedAcross));
+    }
+    let ethernet = frame.ethernet()?;
+    ethernet.destination = peer;
+    Some(Decision::Peer { ifindex: veth })
 }
 
 pub fn asks_settings(packet: &Packet) -> bool {
@@ -92,6 +128,9 @@ fn route(
     }
     if nodes::reaches_many(packet.ip.destination, config) {
         return Decision::Drop(Reason::Node);
+    }
+    if let Some(decision) = handed_across(frame, packet, source) {
+        return decision;
     }
     maps::seen(source);
     let flow = packet.flow(End::Source);

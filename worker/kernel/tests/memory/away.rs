@@ -79,10 +79,35 @@ pub(crate) struct PuttingAway<'a> {
     file: &'a File,
 }
 
+/// The put-away is turned off when the test lets it go: unlimited, then off,
+/// unless the test turned it off itself (no room and nothing put away): ordered
+/// again into the same file, the put-away would be on once more, and its
+/// second turn-off may find the module busy. A turn-off that does not happen
+/// (the module still busy after the 10 s `ordered` waits) is never silent: it
+/// fails the test that ordered it, or, when that test is failing already, is
+/// said beside its failure.
 impl Drop for PuttingAway<'_> {
     fn drop(&mut self) {
-        let _ = ordered(self.control, Some(&self.file.host()), None);
-        let _ = ordered(self.control, None, None);
+        if self
+            .control
+            .held()
+            .is_ok_and(|now| now.room.0 == 0 && now.put_away.0 == 0)
+        {
+            return;
+        }
+        let turned = ordered(self.control, Some(&self.file.host()), None)
+            .and_then(|()| ordered(self.control, None, None));
+        if let Err(error) = turned {
+            let said = format!(
+                "the put-away into {} was not turned off: {error}; the tests after this one run with it still on",
+                self.file.0.display()
+            );
+            if std::thread::panicking() {
+                eprintln!("virtax-try: {said}");
+            } else {
+                panic!("{said}");
+            }
+        }
     }
 }
 
@@ -188,7 +213,7 @@ fn waited(control: &Control, asked: Asked) -> Result<Held, String> {
 fn regions_beyond_keep_keep_every_byte_while_what_is_held_stays_under_keep() {
     const REGION: u64 = 96 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("beyond", 512 * MIB);
     let keep = 64 * MIB;
     let _away = put_away(&control, &file, keep);
@@ -238,7 +263,7 @@ fn regions_beyond_keep_keep_every_byte_while_what_is_held_stays_under_keep() {
 fn a_touched_page_comes_back_as_it_was_and_what_was_untouched_longest_goes_first() {
     const REGION: u64 = 32 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("touch", 256 * MIB);
     let keep = 16 * MIB;
     let (region, mapping) = mapped(&control, REGION, &[], &format!("touch-{run}"));
@@ -285,7 +310,7 @@ fn a_touched_page_comes_back_as_it_was_and_what_was_untouched_longest_goes_first
 fn with_the_file_full_a_machine_that_needs_a_page_waits_and_goes_on_once_there_is_room() {
     const REGION: u64 = 12 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("full", 8 * MIB);
     let keep = 8 * MIB;
     let _away = put_away(&control, &file, keep);
@@ -346,7 +371,7 @@ fn with_the_file_full_a_machine_that_needs_a_page_waits_and_goes_on_once_there_i
 fn a_layer_saved_while_its_pages_are_put_away_is_whole_and_stays_put_away() {
     const REGION: u64 = 32 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let storage = Storage::open().unwrap();
     let file = File::made("save", 256 * MIB);
     let keep = 8 * MIB;
@@ -397,7 +422,7 @@ fn freezing_again_and_again_while_threads_fault_with_a_keep_ordered_reads_no_cha
         .and_then(|seconds| seconds.parse().ok())
         .unwrap_or(180);
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("freezing", 256 * MIB);
     let _away = put_away(&control, &file, 512 * MIB);
     let threads = 4 * crate::common::threads().max(2);
@@ -568,7 +593,7 @@ fn mib_per_second(bytes: u64, took: Duration) -> f64 {
 fn pages_go_out_and_come_back_fast_with_little_of_the_file_in_the_host_cache_at_any_time() {
     const REGION: u64 = 768 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("speed", 1024 * MIB);
     let keep = 128 * MIB;
     let resident = Resident::of(&file);
@@ -626,7 +651,7 @@ fn pages_go_out_and_come_back_fast_with_little_of_the_file_in_the_host_cache_at_
 fn a_page_put_away_a_moment_ago_reads_right_while_its_batch_may_still_be_written_back() {
     const REGION: u64 = 192 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("moment", 512 * MIB);
     let keep = 64 * MIB;
     let _away = put_away(&control, &file, keep);
@@ -678,7 +703,7 @@ fn a_layer_removed_frozen_or_forgotten_while_its_pages_are_written_back_gives_ev
     const REGION: u64 = 96 * MIB / PAGE;
     const FILE: u64 = 256 * MIB;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("gone", FILE);
     let keep = 16 * MIB;
     let _away = put_away(&control, &file, keep);
@@ -744,7 +769,7 @@ fn sixteen_threads_faulting_beyond_keep_never_wait_behind_a_whole_batch() {
     const THREADS: u64 = 16;
     const EACH: u64 = 16 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("threads", 1024 * MIB);
     let keep = 64 * MIB;
     let _away = put_away(&control, &file, keep);
@@ -840,7 +865,7 @@ fn handed_memory_is_filled_until_killed() {
 #[ignore = "needs root and the host module loaded"]
 fn a_worker_killed_while_pages_are_put_away_loses_nothing_its_machine_wrote() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("killed", 512 * MIB);
     let keep = 64 * MIB;
     let _away = put_away(&control, &file, keep);
@@ -948,7 +973,7 @@ fn killed_once(control: &Control, keep: u64, name: &str, eighths: u64) {
 fn a_merge_over_pages_put_away_keeps_every_byte() {
     const REGION: u64 = 32 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("merge", 256 * MIB);
     let (region, mapping) = mapped(&control, REGION, &[], &format!("away-merge-{run}"));
     for index in 0..REGION {
@@ -1009,7 +1034,7 @@ fn a_merge_over_pages_put_away_keeps_every_byte() {
 fn runs_laid_as_zeros_are_never_put_away_and_the_zero_page_stays_zeros() {
     const REGION: u64 = 32 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("zeros", 128 * MIB);
     let zeros = |index: u64| index.is_multiple_of(4) || (index / 64) % 8 == 3;
     let region = control
@@ -1105,7 +1130,7 @@ fn a_neighbour_mapped_with_a_page_brought_back_is_told_written_once_written_and_
  {
     const REGION: u64 = 16 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let storage = Storage::open().unwrap();
     let file = File::made("neighbours", 128 * MIB);
     let (region, mapping) = mapped(&control, REGION, &[], &format!("away-neighbours-{run}"));
@@ -1210,7 +1235,7 @@ fn the_module_reader_and_a_merge_read_pages_put_away_whatever_state_their_batch_
     const REGION: u64 = 32 * MIB / PAGE;
     const ROUNDS: u64 = 5;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("batches", 512 * MIB);
     let (mut region, mapping) = mapped(&control, REGION, &[], &format!("away-batches-{run}"));
     let mut frozen = Vec::new();
@@ -1310,7 +1335,7 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
     const BUSY: u64 = 4096;
     const THREADS: u64 = 4;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let storage = Storage::open().unwrap();
     let file = File::made("freezes", 256 * MIB);
     let (mut region, mapping) = mapped(&control, BUSY, &[], &format!("away-freezes-{run}"));
@@ -1425,7 +1450,7 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
 fn written_tells_what_was_written_and_nothing_put_away_or_read_back_in() {
     const REGION: u64 = 16 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("written", 128 * MIB);
     let (region, mapping) = mapped(&control, REGION, &[], &format!("away-written-{run}"));
     let told = || pages(&control.written(&region.name, region.size).unwrap().unwrap());
@@ -1521,7 +1546,7 @@ fn written_tells_what_was_written_and_nothing_put_away_or_read_back_in() {
 fn the_module_lists_its_regions_with_their_pages_in_memory_and_put_away() {
     const REGION: u64 = 16 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("listed", 128 * MIB);
     let (busy, mapping) = mapped(&control, REGION, &[], &format!("listed-busy-{run}"));
     let resting = control
@@ -1605,7 +1630,7 @@ fn the_module_lists_its_regions_with_their_pages_in_memory_and_put_away() {
 fn laying_with_the_file_full_answers_no_room_within_its_bound_and_goes_on_once_there_is_room() {
     const REGION: u64 = 12 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("no-room", 8 * MIB);
     let keep = 8 * MIB;
     let away = put_away(&control, &file, keep);
@@ -1684,7 +1709,7 @@ fn laying_with_the_file_full_answers_no_room_within_its_bound_and_goes_on_once_t
 fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_room() {
     const REGION: u64 = 640 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("full-held", 512 * MIB);
     let away = put_away(&control, &file, 64 * MIB);
     let (region, mapping) = mapped(&control, REGION, &[], &format!("full-held-{run}"));
@@ -1869,7 +1894,7 @@ fn a_fault_that_puts_pages_away_inside_a_system_call_leaves_a_quarter_of_the_sta
     test_hooks();
     const REGION: u64 = 64 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("stack", 256 * MIB);
     let _away = put_away(&control, &file, 8 * MIB);
     let (region, mapping) = mapped(&control, REGION, &[], &format!("away-stack-{run}"));
@@ -1962,7 +1987,7 @@ fn a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memor
     test_hooks();
     const REGION: u64 = 32 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("writeback-fails", 128 * MIB);
     let (region, mapping) = mapped(
         &control,
@@ -2068,7 +2093,7 @@ fn laying_at_keep_goes_at_the_away_threads_rate() {
     const REGION: u64 = 256 * MIB / PAGE;
     const CHUNK: u64 = 256;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let file = File::made("laying-rate", 512 * MIB);
     let away = put_away(&control, &file, 32 * MIB);
     let (busy, busy_mapping) = mapped(
@@ -2140,7 +2165,7 @@ fn reads_of_pages_put_away_go_at_the_files_rate() {
     use std::os::unix::fs::OpenOptionsExt as _;
     const REGION: u64 = 256 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let storage = Storage::open().unwrap();
     let file = File::made("read-rate", 512 * MIB);
     let (region, mapping) = mapped(&control, REGION, &[], &format!("read-rate-{run}"));

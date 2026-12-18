@@ -451,6 +451,47 @@ pub struct HeldMachine {
     /// for as long as it holds the disks.
     #[serde(default)]
     pub left: Vec<(VolumeName, crate::state::LiveLeft)>,
+    /// The volumes this worker's storage server has served for the machine:
+    /// only those can have writes that only a store gone with it had.
+    #[serde(default = "Served::by_a_build_before")]
+    pub served: Served,
+}
+
+/// The volumes of a held machine its storage server served. A held file of a
+/// build before keeps none, so every volume of its machines counts as
+/// served: the safe side, as a KnownStore of that build named them all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Served(Option<Vec<VolumeName>>);
+
+impl Default for Served {
+    fn default() -> Self {
+        Self(Some(Vec::new()))
+    }
+}
+
+impl Served {
+    fn by_a_build_before() -> Self {
+        Self(None)
+    }
+
+    fn has(&self, volume: &VolumeName) -> bool {
+        self.0.as_ref().is_none_or(|served| served.contains(volume))
+    }
+
+    /// Adds `volumes`; says whether any was not there.
+    fn add(&mut self, volumes: &[VolumeName]) -> bool {
+        let Some(served) = self.0.as_mut() else {
+            return false;
+        };
+        let before = served.len();
+        for volume in volumes {
+            if !served.contains(volume) {
+                served.push(volume.clone());
+            }
+        }
+        served.len() != before
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -601,11 +642,75 @@ struct Running {
 }
 
 type Given = Arc<Mutex<BTreeSet<String>>>;
-type After = Arc<Mutex<Option<virtax_init_proto::init::Hook>>>;
+type After = Arc<tokio::sync::watch::Sender<Moment>>;
+
+/// Where the moment a machine's guest services are to hear after it started
+/// is: none to tell, waiting to be told, or being told. It holds the machine
+/// back from showing running only when the machine has guest services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Moment {
+    #[default]
+    None,
+    Waiting {
+        moment: virtax_init_proto::init::Hook,
+        since: Instant,
+        holds: bool,
+    },
+    Telling {
+        moment: virtax_init_proto::init::Hook,
+        holds: bool,
+    },
+}
+
+impl Moment {
+    /// Whether the machine may show running as far as its moment goes: it
+    /// has been told, or has waited as long as a capture waits without
+    /// beginning to be told, or it has no guest service to hear it.
+    fn heard(self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Waiting { since, holds, .. } => {
+                !holds || since.elapsed() >= crate::services::hooks::WAIT
+            }
+            Self::Telling { holds, .. } => !holds,
+        }
+    }
+}
+
+/// Tells the moment waiting in `after`, once: the telling is a task of its
+/// own, which a begin task replaced while it waits does not cut short, and
+/// a begin task that finds it under way waits for it as the one that began it.
+async fn moment_told(machine: &MachineId, after: &After, orders: &Orders) {
+    let mut begins = None;
+    after.send_if_modified(|now| match *now {
+        Moment::Waiting { moment, holds, .. } => {
+            *now = Moment::Telling { moment, holds };
+            begins = Some(moment);
+            true
+        }
+        Moment::None | Moment::Telling { .. } => false,
+    });
+    let mut seen = after.subscribe();
+    if let Some(moment) = begins {
+        use tracing::Instrument;
+        let (machine, after, mut orders) = (machine.clone(), Arc::clone(after), orders.clone());
+        tokio::spawn(
+            async move {
+                crate::services::hooks::tell(&machine, &mut orders, moment).await;
+                after.send_replace(Moment::None);
+            }
+            .in_current_span(),
+        );
+    }
+    let _ = seen
+        .wait_for(|now| !matches!(now, Moment::Telling { .. }))
+        .await;
+}
 
 impl Running {
     fn reached(&self, wanted: &Machine) -> bool {
-        wanted.begin.is_none() || self.begun.load(Ordering::Acquire)
+        wanted.begin.is_none()
+            || (self.begun.load(Ordering::Acquire) && self.after.borrow().heard())
     }
 }
 
@@ -1067,6 +1172,9 @@ pub struct Worker<C, P> {
     /// at every pass, and until then no machine without a vmm known here is
     /// started.
     unanswered: BTreeSet<PathBuf>,
+    /// The nets of the machines found running at start, whose taps take this
+    /// worker's program once the first pass has applied the routes.
+    found_running: Option<Vec<(MachineId, Vec<crate::state::Net>)>>,
     /// The still copies of machines that moved away, and what their workers
     /// were asked: see `still_copies`.
     copies: BTreeMap<MachineId, Copy>,
@@ -2451,6 +2559,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             absent: None,
             woken,
             unanswered: BTreeSet::new(),
+            found_running: Some(Vec::new()),
             copies: BTreeMap::new(),
             send_again: BTreeMap::new(),
             gone_copies: BTreeMap::new(),
@@ -2655,6 +2764,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             self.forget_called_off();
             self.shared.unfollow_not_coming();
             self.pass(ticked).await;
+            self.take_the_taps();
             ticked = false;
             let mut stopped = false;
             let asking = {
@@ -3211,6 +3321,51 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         Ok(())
     }
 
+    /// Once, after the first pass whose routes were applied: puts this
+    /// worker's program on the taps of
+    /// the machines that ran on through its restart. Each tap is told its
+    /// net's address, as the vmm says it, and its scope, as the cluster's
+    /// state gives it; a tap whose net the state does not give keeps the
+    /// program it had, which the network says.
+    fn take_the_taps(&mut self) {
+        // Only once the routes are in: a pass held up, or one whose apply
+        // failed, leaves the old programs on their old maps, as before.
+        if self.found_running.is_none() || lock(&self.shared.routed).is_none() {
+            return;
+        }
+        let Some(found) = self.found_running.take() else {
+            return;
+        };
+        let Some(network) = self.shared.parts.network.clone() else {
+            return;
+        };
+        let state = self.shared.parts.cluster.state();
+        let mut taps = Vec::new();
+        for (id, nets) in &found {
+            let wanted = state.machines.get(id);
+            for net in nets {
+                let scope = wanted
+                    .and_then(|machine| machine.shape.nets.iter().find(|wanted| wanted.is(net)))
+                    .and_then(crate::net::scope_of_net);
+                let tap = crate::vmm::tap_name(&self.shared.parts.paths.taps, &id.0, &net.name.0);
+                match (tap.parse(), net.address.parse(), scope) {
+                    (Ok(tap), Ok(address), Some(scope)) => taps.push(virtax_network::FoundTap {
+                        tap,
+                        scope,
+                        address,
+                    }),
+                    _ => {
+                        tracing::warn!(%id, %tap, "the state does not say this net of a machine found running: its tap keeps the program it had")
+                    }
+                }
+            }
+        }
+        network
+            .lock()
+            .expect("the network is not poisoned")
+            .take_the_taps(&taps);
+    }
+
     /// Looks at one vmm found on this worker: a spare one is kept spare, one
     /// that holds a machine is that machine's, and a socket nothing listens
     /// on any more is removed. A vmm that is there but does not answer, or
@@ -3258,6 +3413,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             Ok(Holding::Machine(id, phase, has, boots, ..)) => {
                 tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
+                if let Some(found) = &mut self.found_running {
+                    found.push((id.clone(), has.nets.clone()));
+                }
                 runs::found(&self.shared.runs, &id, phase == Phase::Running);
                 run_freely(&mut orders, &id, &self.shared.maybe_slowed).await;
                 crate::waiting::found(&id);
@@ -3360,21 +3518,28 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     /// Tells a storage server whose store is new to it that the store is
-    /// known, naming every volume the record has open here: one whose live
-    /// layer is not in that store is not served from then
-    /// on, and its machine is stopped here.
+    /// known, naming every volume the record has open here that a storage
+    /// server served here before: one whose live layer is not in that store
+    /// is not served from then on, and its machine is stopped here. A disk
+    /// made or plugged since, never served, has nothing a store could have
+    /// taken with it, and is opened as any new disk once the store is known.
     fn know_store(&self, state: &State, node: &NodeName) {
         let heard = &self.shared.parts.link.heard;
         let Some(store) = heard.take_fresh_store() else {
             return;
         };
-        let volumes: Vec<VolumeName> = state
-            .volumes
-            .iter()
-            .filter(|(_, volume)| volume.open.as_ref() == Some(node))
-            .map(|(name, _)| name.clone())
-            .collect();
-        tracing::warn!(%store, open = volumes.len(), "the storage server's store is new to it: it is told the store is known, with every volume open here");
+        let volumes: Vec<VolumeName> = {
+            let held = lock(&self.shared.held);
+            state
+                .volumes
+                .iter()
+                .filter(|(_, volume)| volume.open.as_ref() == Some(node))
+                .map(|(name, _)| name)
+                .filter(|name| served_before(&held.0, name))
+                .cloned()
+                .collect()
+        };
+        tracing::warn!(%store, open = volumes.len(), "the storage server's store is new to it: it is told the store is known, with every volume open here that it served before");
         self.shared
             .parts
             .link
@@ -3822,6 +3987,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.slots
             .retain(|id, slot| slot.busy.is_some() || slot.running.is_some() || here.contains(id));
         self.drop_idle_volumes(&state);
+        self.drop_removed_not_served(&state);
         self.freeze_what_the_state_froze(&state);
         self.make_disks(&state);
         self.route();
@@ -4003,6 +4169,49 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         for volume in idle {
             if let LettingGo::By(order) = self.shared.letting_go(&volume, false) {
                 tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
+                self.shared.parts.link.order(order);
+            }
+        }
+    }
+
+    /// Lets go, as for a removal, each disk the storage server does not
+    /// serve whose volume the cluster no longer has: one removed alone,
+    /// detached from a machine that is not removed, which no letting go of
+    /// a machine's disks reaches. The storage server asked for the volume's
+    /// record of this worker's view, and a view only moves on, so a volume
+    /// gone from it is removed, once the worker follows the cluster; one being
+    /// made is not gone.
+    fn drop_removed_not_served(&self, state: &State) {
+        // A worker that does not follow the cluster yet, one started again,
+        // may have a view that lacks a volume agreed before its start: gone
+        // from it is no sign of a removal until it follows.
+        if !self.shared.parts.cluster.follows_now() {
+            return;
+        }
+        let heard = &self.shared.parts.link.heard;
+        let gone: Vec<VolumeName> = heard.read(|heard| {
+            heard
+                .behind
+                .keys()
+                .filter(|volume| {
+                    !state.volumes.contains_key(*volume)
+                        && !state.making.contains_key(*volume)
+                        && !heard.dropped.contains(*volume)
+                })
+                .cloned()
+                .collect()
+        });
+        for volume in gone {
+            let ordered = !heard
+                .unanswered(&|order| {
+                    matches!(order, Order::Drop { volume: of, removed: true } if *of == volume)
+                })
+                .is_empty();
+            if ordered {
+                continue;
+            }
+            if let LettingGo::By(order) = self.shared.letting_go(&volume, true) {
+                tracing::info!(%volume, "a disk this worker's storage server does not serve is removed: it is let go");
                 self.shared.parts.link.order(order);
             }
         }
@@ -4770,7 +4979,32 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Keeps held.json as the worker holds now: its bytes and generation
     /// taken under the guard, the file written once the guard is let go.
+    /// Notes as served every volume of a held machine that its storage
+    /// server says is warm; says whether any was not noted yet.
+    pub(super) fn mark_served(&self) -> bool {
+        let warm = self.parts.link.heard.read(|heard| heard.warm.clone());
+        let mut held = lock(&self.held);
+        let mut added = false;
+        for entry in held.0.values_mut() {
+            let serving: Vec<VolumeName> = entry
+                .volumes
+                .iter()
+                .filter(|volume| warm.contains(*volume))
+                .cloned()
+                .collect();
+            added |= entry.served.add(&serving);
+        }
+        added
+    }
+
+    /// Keeps what this worker holds, what its storage server has served noted
+    /// first: a volume served and not noted would not be named to a new store.
+    /// Every write of it before a machine can write its disks is synced: a
+    /// start's and a plug's at once, one in a held-still window as the window
+    /// ends (an arriving machine, whose disks the record has left by the
+    /// worker they came from, which no new store refuses).
     fn keep_held(&self, keeping: durable::Keeping) {
+        self.mark_served();
         let (bytes, generation, left) = {
             let held = lock(&self.held);
             (
@@ -4974,6 +5208,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// here: what this opens takes no write until it is resumed.
     async fn warm_as(&self, id: &MachineId, disks: &[Disk], held: bool) -> anyhow::Result<()> {
         let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
+        self.until_heard(
+            WARMING,
+            "the storage server to say its store is known",
+            |_| false,
+            |heard| !heard.warms_wait(),
+        )
+        .await?;
         let behind = self.behind();
         if let Some((volume, live)) = volumes
             .iter()
@@ -6435,6 +6676,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     running.boots = boots;
                     running.telling = None;
                     running.begun = Arc::new(AtomicBool::new(false));
+                    running.after.send_replace(Moment::None);
                     running.library_checked = Arc::default();
                     running.given = Given::default();
                     running.altered = alter::Altered::default();
@@ -7358,6 +7600,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             telling.await;
             beginning.answered();
             answering.store(true, Ordering::Release);
+            moment_told(&machine, &after, &told_orders).await;
+            // A machine carried on had begun already: once its services have
+            // heard, it runs, without waiting for the library's check.
+            let report = match (begun.load(Ordering::Acquire), report) {
+                (true, Some((cluster, running))) => {
+                    cluster.register(running);
+                    None
+                }
+                (_, report) => report,
+            };
             if let Some(library) = library {
                 match crate::services::library::ensure(&machine, &mut told_orders, &library).await {
                     Ok(_) => library_checked.store(true, Ordering::Release),
@@ -7365,10 +7617,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         tracing::warn!(%machine, "the machine's init library could not be checked: {error:#}");
                     }
                 }
-            }
-            let moment = after.lock().ok().and_then(|mut after| after.take());
-            if let Some(moment) = moment {
-                crate::services::hooks::tell(&machine, &mut told_orders, moment).await;
             }
             begun.store(true, Ordering::Release);
             if let Some((cluster, running)) = report {
@@ -7849,9 +8097,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     true => None,
                     false => crate::services::hooks::after_start(state, id, wanted.from.as_ref()),
                 };
-                if let Ok(mut after) = running.after.lock() {
-                    *after = moment;
-                }
+                let holds = moment
+                    .is_some_and(|moment| self.shared.guests.hear(wanted.begin.as_deref(), moment));
+                let since = Instant::now();
+                running
+                    .after
+                    .send_replace(moment.map_or(Moment::None, |moment| Moment::Waiting {
+                        moment,
+                        since,
+                        holds,
+                    }));
                 self.sockets_insert(id, &running.socket);
                 self.running = Some(running);
                 if straight {
@@ -8399,6 +8654,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
         let was = running.phase;
         if was == Phase::Running && found.begin.is_some() && held_for == HeldFor::Point {
+            // The moment of the start before it is told first, by this
+            // capture when nothing has begun to tell it: once, in order.
+            moment_told(id, &running.after, &running.orders).await;
             crate::services::hooks::tell(
                 id,
                 &mut running.orders,
@@ -10486,6 +10744,16 @@ fn steps(frozen: &[LayerName], here: Option<&LayerName>, named: &LayerName) -> V
         .and_then(|here| frozen.iter().position(|layer| layer == here))
         .map_or(&[][..], |at| &frozen[at + 1..]);
     after.iter().chain([named]).cloned().collect()
+}
+
+/// Whether a storage server served `volume` here before: so held for a
+/// machine, or held for none, which this worker cannot tell (the safe side).
+fn served_before(held: &BTreeMap<MachineId, HeldMachine>, volume: &VolumeName) -> bool {
+    let mut holding = held
+        .values()
+        .filter(|machine| machine.volumes.contains(volume))
+        .peekable();
+    holding.peek().is_none() || holding.any(|machine| machine.served.has(volume))
 }
 
 fn idle_volumes(

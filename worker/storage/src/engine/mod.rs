@@ -27,7 +27,9 @@ pub use cluster::{
     Segment, Told, Use, Volume, VolumeName,
 };
 pub use disk::{Chunks, Disk};
-pub use engine::{DropFor, Engine, Followed, InUse, Refused, Released, Tail};
+pub use engine::{
+    DropFor, Engine, Followed, InUse, Marks, Refused, Released, STOP_WAITS_MOST, Tail,
+};
 pub use import::Imported;
 pub use layer::NewestCheckpoint;
 pub use layer::{KEPT_FOR_FOLLOWER_MOST, LOG_BOUND_PERCENT, LogStats};

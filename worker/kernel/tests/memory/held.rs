@@ -1,6 +1,6 @@
 use std::sync::mpsc;
 
-use virtax_host_module::{Control, PAGE, Storage};
+use virtax_host_module::{PAGE, Storage};
 
 use crate::abi::{self, Plain};
 use crate::common::{forgotten, freeze, frozen_layer, mapped, read_out, removed};
@@ -130,7 +130,7 @@ fn a_freeze_while_written_is_held_mid_call_leaves_no_page_it_took_writable_into_
     const SIZE: u64 = 4096;
     const RUNS: usize = 4096;
     let run = std::process::id();
-    let control = Control::open().expect("the host module is loaded");
+    let control = crate::common::open().expect("the host module is loaded");
     let (region, mapping) = mapped(&control, SIZE, &[], &format!("held-{run}"));
     for page in (0..SIZE).step_by(2) {
         mapping.write(page, 0x11);

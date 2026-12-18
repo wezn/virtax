@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# release/glibc-needed on programs whose version needs readelf says: the highest version of the C library any of them
+# needs, a weak need left out, versions compared as versions and not as words.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cat >"$work/readelf" <<'READELF'
+#!/bin/sh
+case "$3" in
+*worker)
+    printf '%s\n' "  0x0020: Version: 1  File: libc.so.6  Cnt: 3" \
+        "  0x01c0:   Name: GLIBC_2.34  Flags: none  Version: 2" \
+        "  0x01d0:   Name: GLIBC_2.39  Flags: WEAK  Version: 22" \
+        "  0x01e0:   Name: GLIBC_2.9  Flags: none  Version: 5" ;;
+*vmm)
+    printf '%s\n' "  0x0010: Version: 1  File: libm.so.6  Cnt: 1" "  0x0030:   Name: GLIBC_2.29  Flags: none  Version: 3" ;;
+esac
+READELF
+chmod +x "$work/readelf"
+said=$(PATH="$work:$PATH" "$here/glibc-needed" "$work/worker" "$work/vmm")
+[ "$said" = 2.34 ] || { echo "glibc-needed said '$said', not 2.34: the weak 2.39 counts, or 2.9 was compared as a word" >&2; exit 1; }
+said=$(PATH="$work:$PATH" "$here/glibc-needed" "$work/none")
+[ -z "$said" ] || { echo "glibc-needed said '$said' of a program that needs no version" >&2; exit 1; }
+echo "release/glibc-needed: ok"

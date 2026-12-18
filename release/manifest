@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Writes a build's manifest.json, which virtax-install reads first: the version, the commit and the branch it is made
 # from (source_ref: main for a release, a preview's own branch), the cluster build, the host module's source and
-# package, the guest's proof, what the build knows and the rules it applies (VIRTAX_APPLIES, as JSON).
+# package, the guest's proof, what the build knows, the rules it applies (VIRTAX_APPLIES, as JSON) and the C library
+# its programs need at the least (VIRTAX_GLIBC, when given).
 #
 # usage: release/manifest PATH VERSION COMMIT SOURCE_REF CLUSTER GUEST_LIBRARY GUEST_SOURCE GUEST_FILES GUEST_CHANGE
 #                         HOST_MODULE_SOURCE HOST_MODULE_DEB
@@ -32,9 +33,15 @@ manifest = {
     "guest_source": source,
     "guest_files": files,
     "guest_change": change,
-    "knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports", "own.evpn", "common.reserved"],
+    "knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports", "own.evpn", "common.reserved", "own.api_listen"],
     "applies": json.loads(os.environ["VIRTAX_APPLIES"]),
 }
+# The C library the programs need at the least (release/glibc-needed), when the build says it.
+glibc = os.environ.get("VIRTAX_GLIBC", "")
+if glibc:
+    if not re.fullmatch(r"[0-9]+\.[0-9]+", glibc):
+        sys.exit(f"release: {glibc!r} is not a version of the C library: manifest.json is not written")
+    manifest["glibc"] = glibc
 with open(path, "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")

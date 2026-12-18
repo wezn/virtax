@@ -69,7 +69,7 @@ fn page_of(page: u64) -> Vec<u8> {
 #[ignore = "needs root and the host module loaded"]
 fn the_mapping_way_lays_bytes_and_zeros_in_the_own_layer_and_the_vmm_then_sees_them() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let base = below(&control, run);
     let name = format!("mapped-way-{run}");
     let (region, worker) = mapped(&control, PAGES, std::slice::from_ref(&base), &name);
@@ -119,7 +119,7 @@ fn the_mapping_way_lays_bytes_and_zeros_in_the_own_layer_and_the_vmm_then_sees_t
 #[ignore = "needs root and the host module loaded"]
 fn write_lays_bytes_and_zeros_in_the_own_layer_before_any_vmm_runs_it() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let base = below(&control, run);
     let before = control.held().unwrap();
     let name = format!("write-{run}");
@@ -233,7 +233,7 @@ fn write_lays_bytes_and_zeros_in_the_own_layer_before_any_vmm_runs_it() {
 #[ignore = "needs root and the host module loaded"]
 fn a_move_called_off_leaves_nothing_in_the_module_on_either_worker() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let start = control.held().unwrap();
 
     let (source, machine) = mapped(&control, PAGES, &[], &format!("leaving-{run}"));
@@ -371,7 +371,7 @@ fn lay_page(address: &crate::mapping::Address, page: u64, bytes: Option<&[u8]>) 
 #[ignore = "needs root and the host module loaded"]
 fn the_last_lays_again_what_round_0_laid_without_a_page_fault() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let base = below(&control, run);
     let name = format!("last-faults-{run}");
     let (region, worker) = mapped(&control, PAGES, std::slice::from_ref(&base), &name);
@@ -451,14 +451,18 @@ fn the_module_says_the_abi_number_this_build_knows() {
 /// A memory taken open, as a vmm built ahead of a move's last takes it, is
 /// laid into with write() while taken; the taker's mapping sees each page
 /// laid; once the taker seals it, write() is refused, and the seal returns
-/// only after every write() begun before it has ended.
+/// only once no write() it let through still lays: what the taker's mapping
+/// reads as soon as the seal returns is every byte of the last write let
+/// through, and of no other. (When a write() returns to its caller is not
+/// that: it hands its answer back after its laying has ended, and the seal
+/// may return in between.)
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_memory_taken_open_is_laid_into_until_its_taker_seals_it_and_the_seal_waits_for_writes_in_flight()
  {
     const SIZE: u64 = 64 * MIB / PAGE;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let region = control
         .create(Bytes(SIZE * PAGE), &[], &own())
         .unwrap()
@@ -488,18 +492,18 @@ fn a_memory_taken_open_is_laid_into_until_its_taker_seals_it_and_the_seal_waits_
         0x32,
         "and the page laid again in its place, mapped before"
     );
-    let whole = vec![0x33u8; (SIZE * PAGE) as usize];
-    let started = std::time::Instant::now();
+    // Whole writes of the region, each with the other of two stamps, so that
+    // a write still laying when the seal returned would leave pages of both.
+    let stamps = [0x41u8, 0x42].map(|stamp| vec![stamp; (SIZE * PAGE) as usize]);
     let writes = std::sync::Mutex::new(Vec::new());
-    let sealed_at = std::thread::scope(|scope| {
-        let (control, region, whole, writes) = (&control, &region, &whole, &writes);
+    let seen = std::thread::scope(|scope| {
+        let (control, region, stamps, writes) = (&control, &region, &stamps, &writes);
         let writer = scope.spawn(move || {
-            loop {
-                let began = started.elapsed();
-                let answer = control.write(&region.name, Bytes(0), whole).unwrap();
-                let ended = started.elapsed();
+            for turn in 0.. {
+                let stamp = &stamps[turn % 2];
+                let answer = control.write(&region.name, Bytes(0), stamp).unwrap();
                 let refused = matches!(answer, Err(WriteFailure::RegionInUse(_)));
-                writes.lock().unwrap().push((began, ended, refused));
+                writes.lock().unwrap().push((stamp[0], refused));
                 if refused {
                     break;
                 }
@@ -507,22 +511,35 @@ fn a_memory_taken_open_is_laid_into_until_its_taker_seals_it_and_the_seal_waits_
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(vmm.memory.seal().unwrap(), virtax_host_module::Sealed::Now);
-        let sealed_at = started.elapsed();
+        // Read at once, while the writer may still be on its way out of its
+        // last write: each page's one byte, or None for a page of mixed bytes.
+        let seen: Vec<Option<u8>> = (0..SIZE)
+            .map(|index| {
+                let page = vmm.page(index);
+                page.iter().all(|byte| *byte == page[0]).then_some(page[0])
+            })
+            .collect();
         writer.join().unwrap();
-        sealed_at
+        seen
     });
     let writes = writes.into_inner().unwrap();
-    let laid: Vec<_> = writes.iter().filter(|(_, _, refused)| !refused).collect();
-    assert!(
-        !laid.is_empty(),
-        "writes were laid before the seal: {writes:?}"
+    let laid: Vec<u8> = writes
+        .iter()
+        .filter(|(_, refused)| !refused)
+        .map(|(stamp, _)| *stamp)
+        .collect();
+    let last = *laid
+        .last()
+        .unwrap_or_else(|| panic!("writes were laid before the seal: {writes:?}"));
+    let other = seen.iter().filter(|page| **page != Some(last)).count();
+    assert_eq!(
+        other,
+        0,
+        "what the vmm read as the seal returned holds every byte of the last write let through ({last:#x}, the {}th), and {other} of {SIZE} pages hold other bytes",
+        laid.len()
     );
     assert!(
-        laid.iter().all(|(_, ended, _)| *ended <= sealed_at),
-        "the seal returned only after every write laid had ended: sealed at {sealed_at:?}, {writes:?}"
-    );
-    assert!(
-        writes.last().is_some_and(|(_, _, refused)| *refused),
+        writes.last().is_some_and(|(_, refused)| *refused),
         "after the seal write() is refused"
     );
     assert!(
@@ -534,7 +551,7 @@ fn a_memory_taken_open_is_laid_into_until_its_taker_seals_it_and_the_seal_waits_
     );
     assert_eq!(
         vmm.page(SIZE - 1)[100],
-        0x33,
+        last,
         "the taker sees what was laid before the seal"
     );
     assert_eq!(
@@ -543,9 +560,8 @@ fn a_memory_taken_open_is_laid_into_until_its_taker_seals_it_and_the_seal_waits_
         "sealing again changes nothing and says so"
     );
     println!(
-        "virtax-try: {} writes of 64 MiB laid into a memory taken open; the seal at {:.0} ms returned after the last of them ended, and write() was refused after it",
-        laid.len(),
-        sealed_at.as_secs_f64() * 1000.0
+        "virtax-try: {} writes of 64 MiB laid into a memory taken open; as the seal returned the vmm read every byte of the last of them, and write() was refused after it",
+        laid.len()
     );
     drop(vmm);
     drop(taken);

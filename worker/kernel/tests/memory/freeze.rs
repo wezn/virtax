@@ -1,4 +1,4 @@
-use virtax_host_module::{Control, PAGE, Storage};
+use virtax_host_module::{PAGE, Storage};
 
 use crate::common::{
     Base, forgotten, freeze, frozen_layer, mapped, pages, read_out, removed, stamped, striped,
@@ -10,7 +10,7 @@ use crate::common::{
 fn freeze_and_written_hold_while_threads_write() {
     const BUSY: u64 = 4096;
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let storage = Storage::open().unwrap();
     let base = Base::imported(&control, "busy", BUSY);
     let threads = threads();
@@ -111,7 +111,7 @@ fn freeze_and_written_hold_while_threads_write() {
 #[ignore = "needs root and the host module loaded"]
 fn freeze_holds_a_running_machine_briefly() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let storage = Storage::open().unwrap();
     let threads = threads();
     let sizes: Vec<u64> = std::env::var("VIRTAX_TRY_FREEZE_MIB")
@@ -179,7 +179,7 @@ fn freeze_holds_a_running_machine_briefly() {
 #[ignore = "needs root and the host module loaded"]
 fn a_region_is_frozen_forty_times_and_reads_every_page_from_the_layer_it_was_written_in() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let (mut region, mapping) = mapped(&control, 64, &[], &format!("deep-{run}"));
     let mut shared = Vec::new();
     for round in 0..40u8 {
@@ -216,7 +216,7 @@ fn minor_faults() -> i64 {
 #[ignore = "needs root and the host module loaded"]
 fn a_freeze_of_a_region_mapped_mostly_read_only_is_brief_and_costs_few_faults_after() {
     let run = std::process::id();
-    let control = Control::open().unwrap();
+    let control = crate::common::open().unwrap();
     let mib: u64 = std::env::var("VIRTAX_TRY_FREEZE_MIB")
         .ok()
         .and_then(|sizes| sizes.split(',').next().and_then(|mib| mib.parse().ok()))

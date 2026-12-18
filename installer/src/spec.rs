@@ -24,6 +24,9 @@ pub struct ClusterSpec {
     pub worker: Vec<WorkerNode>,
     #[serde(default)]
     pub ingress: Vec<IngressNode>,
+    /// A single node's network, set by the installer when every node is on one host: never in the file.
+    #[serde(skip)]
+    pub single_node: Option<crate::one_host::SingleNode>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -261,6 +264,8 @@ pub struct ControlNode {
     pub listen: Option<IpAddr>,
     /// Console HTTP listen socket (defaults to `<listen>:7480`)
     pub console_listen: Option<SocketAddr>,
+    /// The address and port the API also listens at for callers (vx, the SDKs), beside port 7400 of `listen`
+    pub api_listen: Option<SocketAddr>,
 }
 
 impl ControlNode {
@@ -273,6 +278,14 @@ impl ControlNode {
                     self.name, self.at
                 )
             }),
+        }
+    }
+
+    /// Where callers reach this control node's API: `api_listen`, else port 7400 of `listen`.
+    pub fn api_listen_addr(&self) -> Result<SocketAddr> {
+        match self.api_listen {
+            Some(addr) => Ok(addr),
+            None => Ok(SocketAddr::new(self.listen_ip()?, virtax_control_api::PORT)),
         }
     }
 
@@ -325,6 +338,12 @@ pub struct WorkerNode {
     pub stretches: Vec<String>,
     /// This host's endpoint in an EVPN fabric (`evpn = { as = ..., endpoint = "..." }`)
     pub evpn: Option<WorkerEvpn>,
+    /// On a single node, the spans of ports the host's address gives out (`--public-ports LO-HI`): never in the file
+    #[serde(skip)]
+    pub public_ports: Vec<String>,
+    /// On a single node, reading the single node's pinned maps (`--single-node-pins`): never in the file
+    #[serde(skip)]
+    pub single_node: bool,
     /// Storage configuration (NVMe-oF namespaces or file-backed pools)
     pub storage: WorkerStorageSpec,
 }
@@ -402,6 +421,7 @@ pub struct WorkerStorageSpec {
     pub chunk: Option<u64>,
     pub queues: Option<NonZeroU16>,
     /// Seconds the storage server keeps pushing unpushed writes to the pool on shutdown (defaults to 100)
+    #[serde(alias = "push_before_stop")]
     pub push_before_stop_seconds: Option<u64>,
     /// Shared NVMe-oF TCP target (required when any pool uses `nguid`)
     pub target: Option<NvmeTargetSpec>,
@@ -446,6 +466,9 @@ pub struct IngressNode {
     /// Optional network interfaces to attach edge eBPF programs to (`--edge`)
     #[serde(default)]
     pub edge: Vec<String>,
+    /// On a single node, set apart in its namespace with pins of its own: never in the file
+    #[serde(skip)]
+    pub set_apart: bool,
 }
 
 impl IngressNode {
@@ -477,7 +500,16 @@ impl ClusterSpec {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let spec: Self = toml::from_str(text).context("failed to parse TOML")?;
+        let mut file: toml::Table = toml::from_str(text).context("failed to parse TOML")?;
+        let spec: Self = match crate::cluster_part::says_any(&file) {
+            false => toml::from_str(text).context("failed to parse TOML")?,
+            true => {
+                crate::cluster_part::fill(&mut file)?;
+                toml::Value::Table(file)
+                    .try_into()
+                    .context("failed to parse TOML")?
+            }
+        };
         spec.validate()?;
         Ok(spec)
     }
@@ -506,7 +538,16 @@ impl ClusterSpec {
             check_unique_name(&mut names, &node.name, "control")?;
             check_non_empty(&node.ssh, "control.ssh", &node.name)?;
             check_non_empty(&node.at, "control.at", &node.name)?;
-            node.console_listen_addr()?;
+            let console = node.console_listen_addr()?;
+            if let Some(api) = node.api_listen
+                && virtax_cluster::configuration::clash(api, console)
+            {
+                bail!(
+                    "control '{}' api_listen {api} cannot be bound beside the console beside it at {console}: both take port {}; give api_listen another address or port, or leave it out",
+                    node.name,
+                    api.port()
+                );
+            }
         }
 
         // Track (from, to, worker_name, pool_name) per normalized NVMe namespace NGUID so no two
@@ -516,6 +557,7 @@ impl ClusterSpec {
         for node in &self.worker {
             check_unique_name(&mut names, &node.name, "worker")?;
             check_non_empty(&node.ssh, "worker.ssh", &node.name)?;
+            check_push_before_stop(&node.name, node.storage.push_before_stop_seconds)?;
             if let Some(outside) = &node.outside {
                 check_non_empty(outside, "worker.outside", &node.name)?;
                 if outside.chars().any(char::is_whitespace) {
@@ -679,8 +721,77 @@ impl ClusterSpec {
             }
         }
 
+        self.check_example_names()
+    }
+
+    /// Refuses a name the file gives for the API, the console or the sign-in's console that is one kept for examples:
+    /// such a name is the starter's, left as it was, and never reaches the cluster.
+    fn check_example_names(&self) -> Result<()> {
+        let hostname = |table: &Option<toml::Value>| {
+            table
+                .as_ref()
+                .and_then(|table| table.get("hostname"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        };
+        let sign_in = self
+            .cluster
+            .sign_in
+            .as_ref()
+            .and_then(|table| table.get("console"))
+            .and_then(toml::Value::as_str)
+            .and_then(|console| reqwest::Url::parse(console).ok())
+            .and_then(|url| url.host_str().map(str::to_owned));
+        let named = [
+            ("[cluster.api] hostname", hostname(&self.cluster.api)),
+            (
+                "[cluster.console] hostname",
+                hostname(&self.cluster.console),
+            ),
+            ("[cluster.sign_in] console", sign_in),
+        ];
+        for (place, name) in named {
+            let Some(name) = name else {
+                continue;
+            };
+            if let Some(kept) = kept_for_examples(&name) {
+                bail!(
+                    "{place} is {name:?}, a name kept for examples ({kept}) that no cluster is reached at: give the cluster's own name in DNS, or leave the line out"
+                );
+            }
+        }
         Ok(())
     }
+
+    /// What is said, and not refused, of an ingress node that answers DNS under a name kept for examples: nothing
+    /// depends on the name until a zone is delegated to it, and leaving the line out would end the DNS it answers.
+    pub fn example_name_warnings(&self) -> Vec<String> {
+        self.ingress
+            .iter()
+            .filter_map(|node| Some((&node.name, &node.dns.as_ref()?.name)))
+            .filter(|(_, name)| kept_for_examples(name).is_some())
+            .map(|(node, name)| {
+                format!(
+                    "ingress '{node}' answers DNS as {name:?}, a name kept for examples: the zones the cluster answers name a server nobody reaches; give the name that is delegated to this address"
+                )
+            })
+            .collect()
+    }
+}
+
+/// The names kept for examples that `name` is or lies under: example.com, example.org, example.net, and every name
+/// under .example, .test or .invalid.
+pub(crate) fn kept_for_examples(name: &str) -> Option<&'static str> {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    for kept in ["example.com", "example.org", "example.net"] {
+        if name == kept || name.ends_with(&format!(".{kept}")) {
+            return Some(kept);
+        }
+    }
+    let last = name.rsplit('.').next().unwrap_or("");
+    [".example", ".test", ".invalid"]
+        .into_iter()
+        .find(|kept| kept[1..] == *last)
 }
 
 /// Every worker's endpoint in a fabric, its own table with the cluster part, judged as its own
@@ -779,6 +890,22 @@ fn check_move_still(still: Option<f64>, at_most: Option<f64>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The most `push_before_stop` a worker's storage server takes: the 120
+/// seconds virtax-storage.service gives it to stop, less its engine's own
+/// stop and its ending. The server itself refuses more when it reads its
+/// configuration, so a file that says more is refused here, before any
+/// change, and not by a worker that does not start again.
+const PUSH_BEFORE_STOP_MOST_SECONDS: u64 = 100;
+
+fn check_push_before_stop(worker: &str, seconds: Option<u64>) -> Result<()> {
+    match seconds {
+        Some(seconds) if seconds > PUSH_BEFORE_STOP_MOST_SECONDS => bail!(
+            "worker '{worker}' says push_before_stop = {seconds}: it is at most {PUSH_BEFORE_STOP_MOST_SECONDS} seconds, since virtax-storage.service gives the storage server 120 seconds to stop and its engine's own stop takes up to 10 more. A release before 0.1.15 took it and cut it short; from 0.1.15 the storage server refuses it and does not start. Set it to {PUSH_BEFORE_STOP_MOST_SECONDS} or less"
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn check_unique_name(names: &mut BTreeSet<String>, name: &str, role: &str) -> Result<()> {
