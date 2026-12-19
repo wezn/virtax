@@ -109,35 +109,8 @@ fn start(
 }
 
 const GIB: u64 = 1 << 30;
-const SIZE: &str = "echo $(nproc) processors, $(free -m | awk '/Mem:/ {print $2}') MiB";
-
-async fn until(console: &mut Console, vm: &Vm, cpus: u32, memory: u64) -> String {
-    let started = Instant::now();
-    let mib = memory >> 20;
-    let prefix = format!("size-42 {cpus} processors, ");
-    loop {
-        let seen = console.run(vm, SIZE, "size").await;
-        let size = vm.size();
-        // Linux subtracts reserved memory from MemTotal. Leave room for
-        // that overhead, while still detecting a missed 1 GiB resize.
-        let online = seen
-            .split_once(&prefix)
-            .and_then(|(_, value)| value.strip_suffix(" MiB"))
-            .and_then(|value| value.parse::<u64>().ok());
-        if (size.cpus, size.memory) == (cpus, memory)
-            && online.is_some_and(|total| (mib.saturating_sub(256)..=mib).contains(&total))
-        {
-            return seen;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "expected {cpus} processors and {mib} MiB, observed {seen:?} and VMM size {} / {} MiB",
-            size.cpus,
-            size.memory >> 20
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
+const SIZE: &str =
+    "echo $(nproc) $(free -m | awk '/Mem:/ {print $2}') $(cat /sys/devices/system/cpu/online)";
 
 async fn resize(vm: &Arc<Vm>, cpus: u8, size: u64) -> Duration {
     let asked = Instant::now();
@@ -151,16 +124,70 @@ async fn resize(vm: &Arc<Vm>, cpus: u8, size: u64) -> Duration {
     asked.elapsed()
 }
 
+/// What the machine itself says of its size: processors running, MiB of
+/// memory and the list of processors online.
+#[derive(Debug, PartialEq)]
+struct Said {
+    processors: u8,
+    mib: u64,
+    online: String,
+}
+
+async fn said(console: &mut Console, vm: &Vm) -> Said {
+    let line = console.run(vm, SIZE, "size").await;
+    let words: Vec<&str> = line
+        .trim_start_matches("virtax-try: size-42")
+        .split_whitespace()
+        .collect();
+    let [processors, mib, online] = words[..] else {
+        panic!("the machine said {line:?}");
+    };
+    Said {
+        processors: processors.parse().expect("a count of processors"),
+        mib: mib.parse().expect("MiB"),
+        online: online.to_owned(),
+    }
+}
+
+fn online(processors: u8) -> String {
+    match processors {
+        1 => "0".to_owned(),
+        processors => format!("0-{}", processors - 1),
+    }
+}
+
+/// The machine's memory as the kernel counts it: what the vmm gives it, less
+/// at most 128 MiB the kernel keeps for itself.
+fn fits(mib: u64, memory: u64) -> bool {
+    mib <= memory >> 20 && mib + 128 >= memory >> 20
+}
+
+/// Waits up to 20 s for the machine to say it has `cpus` processors online
+/// and `memory`, and asserts that it does and that the vmm says the same.
 async fn show(
     console: &mut Console,
     vm: &Arc<Vm>,
     held: &std::fs::File,
     when: &str,
-    processors: u32,
+    cpus: u8,
     memory: u64,
 ) {
-    let seen = until(console, vm, processors, memory).await;
     let size = vm.size();
+    assert_eq!(
+        (size.cpus, size.memory),
+        (u32::from(cpus), memory),
+        "{when}: the vmm's processors and memory"
+    );
+    let started = Instant::now();
+    let seen = loop {
+        let seen = said(console, vm).await;
+        let there =
+            seen.processors == cpus && seen.online == online(cpus) && fits(seen.mib, memory);
+        if there || started.elapsed() > Duration::from_secs(20) {
+            break seen;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
     let blocks = console
         .run(
             vm,
@@ -168,17 +195,28 @@ async fn show(
             "blocks",
         )
         .await;
-    let cpus = console
-        .run(vm, "cat /sys/devices/system/cpu/online", "online")
-        .await;
     let allocated = std::os::unix::fs::MetadataExt::blocks(
         &held.metadata().expect("the memory's file has metadata"),
     ) * 512;
     println!(
-        "\nvirtax-try: {when}: the vmm has {} processors and {} MiB; the machine says {seen}; {blocks}; online processors {cpus}; the host holds {} MiB for its memory",
+        "\nvirtax-try: {when}: the vmm has {} processors and {} MiB; the machine says {} processors ({} online) and {} MiB; {blocks}; the host holds {} MiB for its memory",
         size.cpus,
         size.memory >> 20,
+        seen.processors,
+        seen.online,
+        seen.mib,
         allocated >> 20
+    );
+    assert_eq!(
+        (seen.processors, seen.online.as_str()),
+        (cpus, online(cpus).as_str()),
+        "{when}: the processors the machine has online"
+    );
+    assert!(
+        fits(seen.mib, memory),
+        "{when}: the machine says {} MiB, given {} MiB",
+        seen.mib,
+        memory >> 20
     );
 }
 
