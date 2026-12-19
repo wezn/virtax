@@ -18,6 +18,10 @@ if [ "$(uname -s)" != Linux ]; then
     exit 1
 fi
 arch=$("$here/linux-arch")
+if [ -f "$out/manifest.json" ] && [ "$("$here/linux-arch" "$out")" != "$arch" ]; then
+    echo "release: $out already contains a build for a different Linux architecture" >&2
+    exit 1
+fi
 machine=$(uname -m)
 case "$arch" in
     arm64) image=Image ;;

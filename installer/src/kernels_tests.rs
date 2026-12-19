@@ -216,6 +216,26 @@ fn every_worker_the_preflight_finds_wrong_is_named_in_one_refusal() {
 }
 
 #[test]
+fn a_worker_needing_a_newer_kernel_is_told_its_own_debian_package() {
+    let check = crate::up::install_node_function("kernel_new_enough").expect("worker check");
+    for (machine, deb) in [("aarch64", "arm64"), ("x86_64", "amd64")] {
+        let output = Command::new("sh")
+            .arg("-ec")
+            .arg(format!(
+                "osrelease=/dev/null\nuname() {{ echo {machine}; }}\n{check}kernel_new_enough 6.12"
+            ))
+            .output()
+            .expect("preflight runs");
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            message.contains(&format!("linux-image-{deb})")),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn all_nodes_must_match_the_release_and_workers_need_four_kib_pages() {
     let legacy = r#"{"version":"old","guest_library":"g"}"#;
     let arm = r#"{"version":"new","guest_library":"g","linux_arch":"arm64"}"#;

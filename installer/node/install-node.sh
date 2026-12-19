@@ -976,6 +976,11 @@ take_back_single_node() {
 # Whether kernel $1 is new enough for the host module, saying where a newer one comes from when it is not. POSIX sh,
 # as module_buildable, which calls it.
 kernel_new_enough() {
+    # Debian's kernel package names differ from uname and the release names.
+    case $(uname -m) in
+        aarch64) debian_arch=arm64 ;;
+        *) debian_arch=amd64 ;;
+    esac
     if [ "$(printf '%s\n' 6.17 "${1%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
         # shellcheck source=/dev/null
         ids=" $(. "${osrelease:-/etc/os-release}" 2>/dev/null && echo "${ID:-} ${ID_LIKE:-}") "
@@ -983,7 +988,7 @@ kernel_new_enough() {
         *" amzn "*) hint="Amazon Linux 2023 ships 6.18 as its kernel6.18 package" ;;
         *" rhel "*) hint="RHEL 10 and the distributions built on it ship 6.12, so a newer one comes only from outside them, such as ELRepo's kernel-ml" ;;
         *" fedora "*) hint="Fedora 43 and later ship one: bring the host up to date (sudo dnf upgrade --refresh) and restart it" ;;
-        *) hint="start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (with trixie-backports in apt's sources: apt install -t trixie-backports linux-image-amd64)" ;;
+        *) hint="start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (with trixie-backports in apt's sources: apt install -t trixie-backports linux-image-$debian_arch)" ;;
         esac
         echo "this host runs kernel $1, and the host module needs 6.17 or later: $hint" >&2
         return 1
@@ -1068,7 +1073,7 @@ module_buildable() {
     # mappings, which a kernel has only when something it carries selects them (vmwgfx does): a distribution's generic
     # kernel has them, a cloud or minimal flavour may not.
     if [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
-        missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be, such as Debian's linux-image-cloud-amd64: the distribution's generic kernel has it)"
+        missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be, such as Debian's linux-image-cloud-$debian_arch: the distribution's generic kernel has it)"
     fi
     if [ ! -f "$headers" ] && ! apt_has "linux-headers-$running"; then
         missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have: the build needs the kernel's build directory at /lib/modules/$running/build, as the kernel's own build made it, with the compiler that built the kernel; a distribution whose archive keeps only its newest kernel's headers, as a rolling one does, wants the host started on that kernel first)"
