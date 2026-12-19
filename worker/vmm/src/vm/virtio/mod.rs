@@ -723,6 +723,11 @@ impl Transport {
         if self.held.is_none() && self.running() {
             match self.backend.quiesce() {
                 Ok(positions) => self.held = Some(positions),
+                Err(error) if error.downcast_ref::<vhost_user::InFlight>().is_some() => {
+                    tracing::error!(error = format!("{error:#}"), device = %self.label.name, "the machine's state is not taken: a block's storage server did not answer what it took; the block goes on, joined again, from the last request the machine was answered");
+                    self.lost = true;
+                    return Err(error);
+                }
                 Err(error) if self.label.kind == saved::Kind::Block => {
                     tracing::error!(error = format!("{error:#}"), device = %self.label.name, "a block's queues cannot be stopped; it goes on from the last request the machine was answered");
                     self.lost = true;

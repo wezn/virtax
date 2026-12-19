@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use vm_memory::GuestAddress;
+use vm_memory::{Bytes, GuestAddress};
 
 use super::*;
 
@@ -313,4 +313,119 @@ fn a_device_is_shown_by_its_kind_and_name_and_the_only_one_of_its_kind_by_its_na
     assert_eq!(shown(saved::Kind::Block, "root"), "block root");
     assert_eq!(shown(saved::Kind::Vsock, "vsock"), "vsock");
     assert_eq!(shown(saved::Kind::Balloon, "balloon"), "balloon");
+}
+
+/// Where each activation of a device started its ring 0: how it was
+/// activated, its next available and next used index.
+type Starts = Arc<std::sync::Mutex<Vec<(Activated, u16, u16)>>>;
+
+/// A backend that keeps where each of its activations starts ring 0, and,
+/// while refusing, will not stop for requests still in flight.
+struct Remembering(Starts, Arc<AtomicBool>);
+
+impl Backend for Remembering {
+    fn id(&self) -> u16 {
+        2
+    }
+    fn class(&self) -> u32 {
+        0x01_8000
+    }
+    fn features(&self) -> u64 {
+        1 << 32
+    }
+    fn queues(&self) -> u16 {
+        1
+    }
+    fn queue_size(&self) -> u16 {
+        256
+    }
+    fn read_config(&self, _offset: u64, data: &mut [u8]) {
+        data.fill(0);
+    }
+    fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
+        let queue = &activation.queues[0].as_ref().expect("ring 0").queue;
+        self.0
+            .lock()
+            .unwrap()
+            .push((activation.activated, queue.next_avail(), queue.next_used()));
+        Ok(())
+    }
+    fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err(vhost_user::InFlight::for_tests().into());
+        }
+        Ok(vec![None])
+    }
+    fn reset(&mut self) {}
+}
+
+fn remembering(memory: &GuestMemoryMmap, refusing: bool) -> (Transport, Starts) {
+    let routes = Arc::new(Routes::new(crate::vm::vm_with_irqchip()).expect("routes"));
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let device = Transport::new(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("root"),
+        },
+        Box::new(Remembering(
+            starts.clone(),
+            Arc::new(AtomicBool::new(refusing)),
+        )),
+        routes,
+        Arc::new(Windows(Vec::new())),
+        memory.clone(),
+        0xe000_0000,
+        8,
+    )
+    .expect("a transport");
+    (device, starts)
+}
+
+/// A save refused because a block's storage server did not answer what it
+/// took leaves no state, and the machine, resumed, goes on: the block from
+/// the last request it was answered, on a new session.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_save_refused_for_requests_in_flight_leaves_the_block_going_on_from_what_was_answered() {
+    let memory = memory();
+    let (mut device, starts) = remembering(&memory, true);
+    started(&mut device, 0x1000);
+    memory.write_obj(7u16, GuestAddress(0x2002)).unwrap();
+    memory.write_obj(4u16, GuestAddress(0x3002)).unwrap();
+    let refused = device.save().expect_err("no state is taken");
+    assert!(refused.downcast_ref::<vhost_user::InFlight>().is_some());
+    assert!(device.lost(), "the block is to be joined again");
+    device.thaw();
+    device.repair();
+    assert!(!device.lost() && device.running(), "it goes on");
+    assert_eq!(
+        starts.lock().unwrap().last().copied(),
+        Some((Activated::AfterPause, 4, 4)),
+        "from the last request the machine was answered"
+    );
+}
+
+/// A block whose storage server went away with no save (it restarted, or
+/// its link broke) while the machine wrote: the device goes on from the
+/// used index in the machine's memory, so each request the machine gave
+/// and was not answered is asked again, once, and none it was answered is.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_block_whose_link_broke_while_the_machine_wrote_asks_again_exactly_what_was_not_answered() {
+    let memory = memory();
+    let (mut device, starts) = remembering(&memory, false);
+    started(&mut device, 0x1000);
+    memory
+        .write_obj(7u16, GuestAddress(0x2002))
+        .expect("the machine gave 7 requests");
+    memory
+        .write_obj(4u16, GuestAddress(0x3002))
+        .expect("and was answered 4");
+    device.repair();
+    assert!(device.running() && !device.lost(), "the device goes on");
+    assert_eq!(
+        *starts.lock().unwrap(),
+        [(Activated::ByDriver, 0, 0), (Activated::AfterPause, 4, 4)],
+        "requests 4, 5 and 6 are asked again; 0 to 3 are not"
+    );
 }
