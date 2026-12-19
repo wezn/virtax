@@ -116,6 +116,35 @@ fn keeping(at: IpAddr, answer: impl Fn(&Asked) -> Answer + Send + Sync + 'static
     }
 }
 
+/// Set for a test run in a process of its own by [`alone`].
+const ALONE: &str = "VIRTAX_IMAGES_REUSE_ALONE";
+
+/// Runs the test `name` of this module in a process of its own, where no
+/// other test fetches. The transports are kept for the last policies fetched
+/// under, process-wide (reach.go's keptPolicies): tests running beside a
+/// counting one, each under a policy of its own, would push its transport out
+/// and close the connection it counts.
+fn alone(name: &str) {
+    let ran = std::process::Command::new(std::env::current_exe().expect("the test knows itself"))
+        .args([
+            "--exact",
+            &format!("reuse_tests::{name}"),
+            "--ignored",
+            "--quiet",
+            "--test-threads",
+            "1",
+        ])
+        .env(ALONE, "1")
+        .output()
+        .expect("the test runs in a process of its own");
+    assert!(
+        ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("1 passed"),
+        "{name} in a process of its own: {}\n{}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
+
 fn policy(cluster: &[&str]) -> Public {
     Public::new(
         Vec::new(),
@@ -131,6 +160,15 @@ fn refused(failed: &Result<u64, UrlError>) -> bool {
 
 #[test]
 fn fetches_under_one_policy_share_a_connection_and_another_policy_is_judged_anew() {
+    alone("fetches_under_one_policy_share_a_connection_and_another_policy_is_judged_anew_alone");
+}
+
+#[test]
+#[ignore = "run by its own test in a process of its own"]
+fn fetches_under_one_policy_share_a_connection_and_another_policy_is_judged_anew_alone() {
+    if std::env::var_os(ALONE).is_none() {
+        return;
+    }
     let here = keeping(IpAddr::V4(PUBLIC_HERE), |_| Answer::ok(b"kept"));
     let url = format!("http://{PUBLIC_HERE}:{}/disk", here.port);
     let one = policy(&["192.0.2.0/24"]);
@@ -166,6 +204,15 @@ fn fetches_under_one_policy_share_a_connection_and_another_policy_is_judged_anew
 
 #[test]
 fn a_redirect_on_a_shared_transport_dials_and_judges_the_host_it_names() {
+    alone("a_redirect_on_a_shared_transport_dials_and_judges_the_host_it_names_alone");
+}
+
+#[test]
+#[ignore = "run by its own test in a process of its own"]
+fn a_redirect_on_a_shared_transport_dials_and_judges_the_host_it_names_alone() {
+    if std::env::var_os(ALONE).is_none() {
+        return;
+    }
     let refused_there = keeping(IpAddr::V4(Ipv4Addr::LOCALHOST), |_| Answer::ok(b"secret"));
     let allowed_there = keeping(IpAddr::V4(PUBLIC_THERE), |_| Answer::ok(b"there"));
     let (to_refused, to_allowed) = (
@@ -277,6 +324,18 @@ fn connections(asked: &[Asked]) -> usize {
 
 #[test]
 fn image_fetches_under_one_policy_share_a_connection_and_each_carries_its_own_credential_or_none() {
+    alone(
+        "image_fetches_under_one_policy_share_a_connection_and_each_carries_its_own_credential_or_none_alone",
+    );
+}
+
+#[test]
+#[ignore = "run by its own test in a process of its own"]
+fn image_fetches_under_one_policy_share_a_connection_and_each_carries_its_own_credential_or_none_alone()
+ {
+    if std::env::var_os(ALONE).is_none() {
+        return;
+    }
     let registry = a_registry();
     let image = ImageName::new(format!(
         "{}/test/image:latest",
