@@ -133,7 +133,7 @@ impl Console {
     }
 }
 
-async fn phase(changes: &mut tonic::Streaming<ChangesAnswer>) -> machine::Phase {
+async fn told(changes: &mut tonic::Streaming<ChangesAnswer>) -> Busy {
     match changes
         .message()
         .await
@@ -141,9 +141,13 @@ async fn phase(changes: &mut tonic::Streaming<ChangesAnswer>) -> machine::Phase 
         .expect("the changes go on")
         .holding
     {
-        Some(changes_answer::Holding::Busy(busy)) => busy.phase(),
+        Some(changes_answer::Holding::Busy(busy)) => *busy,
         other => panic!("expected the machine, got {other:?}"),
     }
+}
+
+async fn phase(changes: &mut tonic::Streaming<ChangesAnswer>) -> machine::Phase {
+    told(changes).await.phase()
 }
 
 #[tokio::test]
@@ -398,9 +402,26 @@ async fn boots_a_machine_and_follows_what_it_does() {
 
     let restarts: u32 =
         optional("VIRTAX_TRY_RESTARTS").map_or(1, |restarts| restarts.parse().unwrap());
+    let mut boots = match vmm
+        .holding(HoldingRequest::default())
+        .await
+        .unwrap()
+        .into_inner()
+        .holding
+    {
+        Some(holding_answer::Holding::Busy(busy)) => busy.boots,
+        other => panic!("expected the machine, got {other:?}"),
+    };
     for _ in 0..restarts {
         console.type_line("reboot -f").await;
-        assert_eq!(phase(&mut changes).await, machine::Phase::Running);
+        let restarted = told(&mut changes).await;
+        assert_eq!(restarted.phase(), machine::Phase::Running);
+        assert_eq!(
+            restarted.boots,
+            boots + 1,
+            "a restart is told as one boot more"
+        );
+        boots = restarted.boots;
         let up = console.wait(UP, BOOT).await;
         println!("\nvirtax-try: restarted itself in the same vmm: {up}");
     }
